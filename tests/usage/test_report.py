@@ -127,7 +127,8 @@ def test_linked_entries_subtract_before_filters_even_across_date_boundaries(conn
     assert old["summary"]["requests"] == 4
 
 
-def test_local_day_boundaries_not_utc_day(conn):
+def test_local_day_boundaries_not_utc_day(conn, monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
     add(conn, "last-before", when="2026-10-08T15:59:59Z")
     add(conn, "first-after", when="2026-10-08T16:00:00+00:00")
     add(conn, "outside", when="2026-10-02T15:59:59Z")
