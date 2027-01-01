@@ -143,14 +143,17 @@ jobs:
               gh release edit "$TAG" --draft=false
             fi
           else
-            EXTRA_ARGS=()
-            if [ "$PUBLISH" != "true" ]; then
-              EXTRA_ARGS+=(--draft)
+            if [ "$PUBLISH" = "true" ]; then
+              gh release create "$TAG" \
+                --title "$TITLE" \
+                --notes-file "$RUNNER_TEMP/release-notes.md" \
+                "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt
+            else
+              gh release create "$TAG" \
+                --title "$TITLE" \
+                --notes-file "$RUNNER_TEMP/release-notes.md" \
+                --draft \
+                "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt
             fi
-            gh release create "$TAG" \
-              --title "$TITLE" \
-              --notes-file "$RUNNER_TEMP/release-notes.md" \
-              "${EXTRA_ARGS[@]}" \
-              "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt
           fi
           gh release view "$TAG" --json tagName,name,isDraft,isLatest,url,assets
