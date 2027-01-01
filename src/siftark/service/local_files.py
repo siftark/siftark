@@ -56,7 +56,7 @@ class LocalFiles:
     def import_manual_file(
         self,
         file_path: str | Path,
-        url: str,
+        url: str = "",
         *,
         note: str | None = None,
         display_name: str | None = None,
@@ -82,7 +82,17 @@ class LocalFiles:
         if len(data) > self.max_bytes:
             raise ImportFileError("too_large")
 
-        identity = parse_identity(url)  # IdentityError 透传（调用方如实展示）
+        raw_url = (url or "").strip()
+        if raw_url:
+            identity = parse_identity(raw_url)  # IdentityError 透传（调用方如实展示）
+        else:
+            digest = hashlib.sha256(data).hexdigest()
+            synthetic = f"local-file:{digest}"
+            identity = UrlIdentity(
+                submitted_url=synthetic,
+                resolved_page_url=None,
+                identity=CanonicalIdentity("web", synthetic, None),
+            )
         capture_id = new_ulid()
         with self.session() as (conn, queue):
             submit = queue.submit(identity, note=note)
@@ -94,171 +104,223 @@ class LocalFiles:
             queue.transition(job_id, JobState.PROBING)
 
             writer = CaptureWriter(self.root, resource_id, capture_id)
-            records = []
-            article = None
-            doc_result = ExtractResult(blocks=[])
-            empty_tables = []
-            if path.suffix.lower() == ".md":
-                md_text = data.decode("utf-8", errors="replace")
-                records.append(
-                    writer.write_artifact(
-                        "source_text",
-                        "source-text.md",
-                        data,
-                        mime="text/markdown",
-                    )
-                )
-                doc_result = markdown_to_blocks(md_text)
-                first = doc_result.blocks[0] if doc_result.blocks else None
-                title = display_name or (
-                    first.text[:300] if first and first.kind == "heading" else path.stem
-                )
-                missing = []
-            else:
-                html_text = data.decode("utf-8", errors="replace")
-                records.append(
-                    writer.write_artifact("source_html", "source.html", data, mime="text/html")
-                )
-                try:
-                    article = extract_article(html_text, identity.submitted_url)
-                    doc_result = extract_document(html_text, base_url=identity.submitted_url)
-                except Exception:  # noqa: BLE001 — readability 对畸形 HTML 的各种抛法
-                    article = None
-                from siftark.service.quality_check import scan_empty_tables
-
-                empty_tables = scan_empty_tables(html_text)
-                if article is None:
-                    # 提取失败：保留原始 HTML（已写），正文缺失如实标注
-                    title = display_name or path.stem
-                    missing = ["extract_failed"]
-                else:
-                    title = article.title or display_name or path.stem
+            try:
+                records = []
+                article = None
+                doc_result = ExtractResult(blocks=[])
+                empty_tables = []
+                if path.suffix.lower() == ".md":
+                    md_text = data.decode("utf-8", errors="replace")
                     records.append(
                         writer.write_artifact(
                             "source_text",
                             "source-text.md",
-                            article.content_md,
+                            data,
                             mime="text/markdown",
                         )
                     )
-                    missing = []
-            if not doc_result.blocks and "extract_failed" not in missing:
-                missing.append("extract_failed")
-            if doc_result.dropped_blocks:
-                missing.append(f"blocks_truncated:{doc_result.dropped_blocks}")
-            if empty_tables:
-                missing.append("empty_tables")
-            body_ok = bool(doc_result.blocks) and not missing
-            coverage_mode = "full_text" if body_ok else "partial_deep_read"
-            captured_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            manifest = {
-                "schema_version": 1,
-                "resource_id": resource_id,
-                "capture_id": capture_id,
-                "submitted_url": identity.submitted_url,
-                "resolved_page_url": identity.resolved_page_url,
-                "canonical_identity": {
-                    "platform": identity.identity.platform,
-                    "native_id": identity.identity.native_id,
-                    "part_id": identity.identity.part_id,
-                },
-                "content_type": "article",
-                "access_state": "authenticated",
-                "captured_at": captured_at,
-                "published_at": None,
-                "provenance": {
-                    "adapter": "ego_browser",
-                    "adapter_revision": "manual",
-                    "method": "manual_import",
-                },
-                "coverage": {
-                    "mode": coverage_mode,
-                    "complete": body_ok,
-                    "missing": missing,
-                },
-                "permissions": self.engine.effective_permissions(None).to_json(),
-                "artifacts": [
-                    {
-                        "kind": r.kind,
-                        "path": r.path,  # write_artifact 已保证 captures/<cid>/ 前缀
-                        "mime": r.mime,
-                        "bytes": r.bytes,
-                        "sha256": r.sha256,
-                        "model_revision": None,
-                        "prompt_version": None,
-                    }
-                    for r in records
-                ],
-                "relations": [],
-            }
-            writer.write_manifest(manifest)
-            writer.finish()
-            try:
-                conn.execute("BEGIN")
-                conn.execute(
-                    "INSERT INTO captures (capture_id, resource_id, submitted_url, "
-                    "resolved_page_url, captured_at, access_state, adapter, "
-                    "adapter_revision, coverage_mode, coverage_complete, missing, "
-                    "published_at, dir) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        capture_id,
-                        resource_id,
-                        identity.submitted_url,
-                        identity.resolved_page_url,
-                        captured_at,
-                        "authenticated",
-                        "ego_browser",
-                        "manual",
-                        manifest["coverage"]["mode"],
-                        1 if manifest["coverage"]["complete"] else 0,
-                        json.dumps(manifest["coverage"]["missing"]),
-                        None,
-                        f"objects/{resource_id}/captures/{capture_id}",
-                    ),
-                )
-                for r in records:
-                    # path 形态与 web pipeline 一致：captures/<cid>/... 相对
-                    # resource 目录（drill verify 按此前缀解析）
-                    conn.execute(
-                        "INSERT INTO artifacts (artifact_id, capture_id, kind, path, "
-                        "mime, bytes, sha256) VALUES (?,?,?,?,?,?,?)",
-                        (new_ulid(), capture_id, r.kind, r.path, r.mime, r.bytes, r.sha256),
+                    doc_result = markdown_to_blocks(md_text)
+                    first = doc_result.blocks[0] if doc_result.blocks else None
+                    title = display_name or (
+                        first.text[:300] if first and first.kind == "heading" else path.stem
                     )
-                conn.execute(
-                    "UPDATE resources SET title=COALESCE(?, title), "
-                    "content_type='article' WHERE resource_id=?",
-                    (title, resource_id),
-                )
-                conn.execute(
-                    "UPDATE jobs SET capture_id=? WHERE job_id=?",
-                    (capture_id, job_id),
-                )
-                # 与网页获取共用结构块和派生集合，代码/列表/表格不再漏索引。
-                stats = write_blocks(
-                    conn,
-                    capture_id,
-                    doc_result.blocks,
-                    basis="extract-v1:manual_import",
-                )
-                from siftark.service.quality_check import (
-                    QualityInput,
-                    evaluate_capture_quality,
+                    missing = []
+                else:
+                    html_text = data.decode("utf-8", errors="replace")
+                    records.append(
+                        writer.write_artifact("source_html", "source.html", data, mime="text/html")
+                    )
+                    try:
+                        article = extract_article(html_text, identity.submitted_url)
+                        doc_result = extract_document(html_text, base_url=identity.submitted_url)
+                    except Exception:  # noqa: BLE001 — readability 对畸形 HTML 的各种抛法
+                        article = None
+                    from siftark.service.quality_check import scan_empty_tables
+
+                    empty_tables = scan_empty_tables(html_text)
+                    if article is None:
+                        # 提取失败：保留原始 HTML（已写），正文缺失如实标注
+                        title = display_name or path.stem
+                        missing = ["extract_failed"]
+                    else:
+                        title = article.title or display_name or path.stem
+                        records.append(
+                            writer.write_artifact(
+                                "source_text",
+                                "source-text.md",
+                                article.content_md,
+                                mime="text/markdown",
+                            )
+                        )
+                        missing = []
+                if not doc_result.blocks and "extract_failed" not in missing:
+                    missing.append("extract_failed")
+                if doc_result.dropped_blocks:
+                    missing.append(f"blocks_truncated:{doc_result.dropped_blocks}")
+                if empty_tables:
+                    missing.append("empty_tables")
+                body_ok = bool(doc_result.blocks) and not missing
+                coverage_mode = "full_text" if body_ok else "partial_deep_read"
+                captured_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                manifest = {
+                    "schema_version": 1,
+                    "resource_id": resource_id,
+                    "capture_id": capture_id,
+                    "submitted_url": identity.submitted_url,
+                    "resolved_page_url": identity.resolved_page_url,
+                    "canonical_identity": {
+                        "platform": identity.identity.platform,
+                        "native_id": identity.identity.native_id,
+                        "part_id": identity.identity.part_id,
+                    },
+                    "content_type": "article",
+                    "access_state": "authenticated",
+                    "captured_at": captured_at,
+                    "published_at": None,
+                    "provenance": {
+                        "adapter": "ego_browser",
+                        "adapter_revision": "manual",
+                        "method": "manual_import",
+                    },
+                    "coverage": {
+                        "mode": coverage_mode,
+                        "complete": body_ok,
+                        "missing": missing,
+                    },
+                    "permissions": self.engine.effective_permissions(None).to_json(),
+                    "artifacts": [
+                        {
+                            "kind": r.kind,
+                            "path": r.path,  # write_artifact 已保证 captures/<cid>/ 前缀
+                            "mime": r.mime,
+                            "bytes": r.bytes,
+                            "sha256": r.sha256,
+                            "model_revision": None,
+                            "prompt_version": None,
+                        }
+                        for r in records
+                    ],
+                    "relations": [],
+                }
+                from siftark.objects.layout import reject_symlinked_ancestors
+                from siftark.service.capture_journal import (
+                    ARTICLE_PUBLISH_PENDING_DIR,
+                    capture_publish_lock,
+                    recover_pending_journal,
+                    write_pending_journal,
                 )
 
-                evaluate_capture_quality(
-                    conn,
-                    QualityInput(
+                with capture_publish_lock(self.root):
+                    old_manifest_bytes: bytes | None = None
+                    previous_capture_id: str | None = None
+                    if writer.manifest_path.exists() or writer.manifest_path.is_symlink():
+                        reject_symlinked_ancestors(self.root, writer.manifest_path)
+                        if writer.manifest_path.is_symlink():
+                            raise ValueError("unsafe_manifest")
+                        old_manifest_bytes = writer.manifest_path.read_bytes()
+                        prev_doc = json.loads(old_manifest_bytes)
+                        if isinstance(prev_doc, dict) and isinstance(
+                            prev_doc.get("capture_id"), str
+                        ):
+                            previous_capture_id = prev_doc["capture_id"]
+                    journal_path = write_pending_journal(
+                        self.root,
+                        ARTICLE_PUBLISH_PENDING_DIR,
+                        resource_id=resource_id,
                         capture_id=capture_id,
-                        fetch_state="ok",
-                        extract_result=doc_result,
-                        document_count=stats.written + stats.reused,
-                        baseline_missing=missing,
-                        empty_table_hints=empty_tables,
-                    ),
-                )
-                conn.commit()
+                        previous_capture_id=previous_capture_id,
+                        created_resource=False,
+                        old_manifest_bytes=old_manifest_bytes,
+                    )
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute(
+                            "INSERT INTO captures (capture_id, resource_id, submitted_url, "
+                            "resolved_page_url, captured_at, access_state, adapter, "
+                            "adapter_revision, coverage_mode, coverage_complete, missing, "
+                            "published_at, dir) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                capture_id,
+                                resource_id,
+                                identity.submitted_url,
+                                identity.resolved_page_url,
+                                captured_at,
+                                "authenticated",
+                                "ego_browser",
+                                "manual",
+                                manifest["coverage"]["mode"],
+                                1 if manifest["coverage"]["complete"] else 0,
+                                json.dumps(manifest["coverage"]["missing"]),
+                                None,
+                                f"objects/{resource_id}/captures/{capture_id}",
+                            ),
+                        )
+                        for r in records:
+                            # path 形态与 web pipeline 一致：captures/<cid>/... 相对
+                            # resource 目录（drill verify 按此前缀解析）
+                            conn.execute(
+                                "INSERT INTO artifacts (artifact_id, capture_id, kind, path, "
+                                "mime, bytes, sha256) VALUES (?,?,?,?,?,?,?)",
+                                (
+                                    new_ulid(),
+                                    capture_id,
+                                    r.kind,
+                                    r.path,
+                                    r.mime,
+                                    r.bytes,
+                                    r.sha256,
+                                ),
+                            )
+                        conn.execute(
+                            "UPDATE resources SET title=COALESCE(?, title), "
+                            "content_type='article' WHERE resource_id=?",
+                            (title, resource_id),
+                        )
+                        conn.execute(
+                            "UPDATE jobs SET capture_id=? WHERE job_id=?",
+                            (capture_id, job_id),
+                        )
+                        # 与网页获取共用结构块和派生集合，代码/列表/表格不再漏索引。
+                        stats = write_blocks(
+                            conn,
+                            capture_id,
+                            doc_result.blocks,
+                            basis="extract-v1:manual_import",
+                        )
+                        from siftark.service.quality_check import (
+                            QualityInput,
+                            evaluate_capture_quality,
+                        )
+
+                        evaluate_capture_quality(
+                            conn,
+                            QualityInput(
+                                capture_id=capture_id,
+                                fetch_state="ok",
+                                extract_result=doc_result,
+                                document_count=stats.written + stats.reused,
+                                baseline_missing=missing,
+                                empty_table_hints=empty_tables,
+                            ),
+                        )
+                        writer.write_manifest(manifest)
+                        writer.finish()
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        with suppress(Exception):
+                            recover_pending_journal(
+                                conn,
+                                self.root,
+                                ARTICLE_PUBLISH_PENDING_DIR,
+                                capture_id=capture_id,
+                            )
+                        raise
+                    with suppress(OSError):
+                        journal_path.unlink(missing_ok=True)
             except Exception:
-                conn.rollback()
+                with suppress(ValueError, sqlite3.Error):
+                    queue.transition(job_id, JobState.CANCELLED)
                 raise
             queue.transition(job_id, JobState.METADATA_SAVED)
             queue.transition(job_id, JobState.CONTENT_SAVED)
@@ -503,7 +565,7 @@ class LocalFiles:
                 # 状态的尽力登记，发布晚于提交与其语义一致，也免去"失败恢复旧
                 # manifest"在并发同资源导入下覆盖他人成功版本的竞态。
                 try:
-                    conn.execute("BEGIN")
+                    conn.execute("BEGIN IMMEDIATE")
                     conn.execute(
                         "INSERT INTO captures (capture_id, resource_id, submitted_url, "
                         "resolved_page_url, captured_at, access_state, adapter, "
@@ -626,7 +688,7 @@ class LocalFiles:
     def import_video_file(
         self,
         file_path: str | Path,
-        url: str,
+        url: str = "",
         *,
         note: str | None = None,
         platform: str | None = None,
@@ -653,9 +715,20 @@ class LocalFiles:
         reason = validate_media_file(path)
         if reason is not None:
             raise ImportFileError(reason)
-        identity, hash_fallback = resolve_import_identity(
-            url, platform=platform, content_sha256_fn=lambda: sha256_file(path)
-        )
+        raw_url = (url or "").strip()
+        if raw_url:
+            identity, hash_fallback = resolve_import_identity(
+                raw_url, platform=platform, content_sha256_fn=lambda: sha256_file(path)
+            )
+        else:
+            digest = sha256_file(path)
+            synthetic = f"local-file:{digest}"
+            identity = UrlIdentity(
+                submitted_url=synthetic,
+                resolved_page_url=None,
+                identity=CanonicalIdentity(platform or "web", synthetic, None),
+            )
+            hash_fallback = True
         with self.session() as (conn, queue):
             submit = queue.submit(identity, note=note)
             persist_capture_note(conn, submit.resource_id, note)

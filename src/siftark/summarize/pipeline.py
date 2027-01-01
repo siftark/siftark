@@ -1013,6 +1013,7 @@ def summarize_resource(
         dropped_points=dropped_strs,
         number_warnings=warnings,
         extraction_rev=inp.extraction_revision,
+        generation=generation,
     )
     if not outcome.ok:
         return _exit(outcome)

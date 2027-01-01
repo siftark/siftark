@@ -100,6 +100,12 @@ impl Desk {
         self.epoch += 1;
         self.notice = None;
         self.exported = None;
+        self.export_target = None;
+        self.editing_note_id = None;
+        if self.panel == Some(Panel::Export) {
+            self.panel = None;
+            self.details_for = None;
+        }
         self.preview = None;
         self.unplaced = false;
         self.expanded = false;
@@ -114,7 +120,7 @@ impl Desk {
         self.resume_detail_scroll = None;
         let scope_key = Self::article_scope(&target.id, target.capture.as_deref().unwrap_or(""));
         self.set_draft_scope(scope_key, window, cx);
-        self.load_split_article(target, None, false);
+        self.load_split_article(target, None, false, false);
         cx.notify();
     }
     pub(super) fn show(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
@@ -149,6 +155,9 @@ impl Desk {
         self.note_capture = None;
         self.details_for = None;
         self.exported = None;
+        self.export_target = None;
+        self.editing_note_id = None;
+        self.renaming_topic_id = None;
         self.epoch += 1;
         self.panel = None;
         self.notice = None;
@@ -201,17 +210,20 @@ impl Desk {
         self.ai.reset_turn();
         self.ai.editor = None;
         if !matches!(route, Route::Settings(_)) {
-            self.ai.tab = AiTab::Models;
+            self.ai.tab = self.pending_ai_tab.unwrap_or(AiTab::Models);
+        } else if let Some(target_tab) = self.pending_ai_tab.take() {
+            self.ai.tab = target_tab;
         }
         let key = match &route {
             Route::Chat(id) => format!("chat/{id}"),
             Route::Restart { session, .. } => format!("restart/{session}"),
             Route::Read(..) | Route::Beside(..) | Route::Surrounding(..) => String::from("opening"),
-            Route::Shelf(..)
-                if self.split_viewport && self.split_selected.is_some() && !self.ask_list_scope =>
-            {
-                let target = self.split_selected.as_ref().unwrap();
-                Self::article_scope(&target.id, target.capture.as_deref().unwrap_or(""))
+            Route::Shelf(..) if self.split_viewport && !self.ask_list_scope => {
+                if let Some(target) = self.split_selected.as_ref() {
+                    Self::article_scope(&target.id, target.capture.as_deref().unwrap_or(""))
+                } else {
+                    format!("topic/{}", route.topic().unwrap_or(""))
+                }
             }
             _ => format!("topic/{}", route.topic().unwrap_or("")),
         };

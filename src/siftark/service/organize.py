@@ -235,7 +235,7 @@ def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
     """
     joined = conn.in_transaction
     if not joined:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield
     except BaseException:
@@ -451,6 +451,8 @@ def add_tag(conn: sqlite3.Connection, resource_id: str, tag: str | None) -> TagR
     text = (tag or "").strip()
     if not text:
         return None
+    if _TAG_SEP in text:
+        raise ValueError("tag cannot contain control separator character \\x1f")
     with _transaction(conn):
         _require_resource(conn, resource_id)
         existing = conn.execute(_TAG_EXISTS_SQL, (resource_id, text)).fetchone()
@@ -508,7 +510,7 @@ WITH ranked AS (
              PARTITION BY resource_id
              ORDER BY capture_id IN (
                  SELECT capture_id FROM documents WHERE TRIM(text) <> ''
-             ) DESC, captured_at DESC, capture_id
+             ) DESC, captured_at DESC, capture_id DESC
          ) AS position
   FROM captures
 ), annotations AS (

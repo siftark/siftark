@@ -479,6 +479,218 @@ class TestPartialWriteDiscipline:
         assert not (outcome.capture_dir.parent.parent / "manifest.json").exists()
         assert _count(db[0], "captures") == 0
 
+    def test_failed_refetch_db_commit_restores_previous_manifest(
+        self, db, policy_obj, tmp_path, load_fixture, submit_web, monkeypatch
+    ):
+        """CDX-BUG-04: failed DB registration on web refetch restores prior manifest.json."""
+        result = submit_web()
+        conn, queue = db
+        first = run_capture(
+            db, policy_obj, tmp_path, make_transport(load_fixture("article.html")), result=result
+        )
+        assert first.state is JobState.COMPLETED
+        manifest_path = tmp_path / "objects" / result.resource_id / "manifest.json"
+        old_bytes = manifest_path.read_bytes()
+
+        j2 = queue.new_job(result.resource_id)
+        monkeypatch.setattr(
+            "siftark.adapters.web.pipeline.register_article_capture",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("db fail")),
+        )
+        second = capture_web_page(
+            conn,
+            queue,
+            j2,
+            library_root=tmp_path,
+            policy=policy_obj,
+            transport=make_transport(load_fixture("article.html")),
+        )
+        assert second.state is JobState.RETRYABLE_FAILURE
+        assert manifest_path.read_bytes() == old_bytes
+
+    def test_second_service_cannot_delete_inflight_publish_originals(
+        self, db, policy_obj, tmp_path, load_fixture, submit_web, monkeypatch
+    ):
+        """Codex #3: capture_publish_lock blocks concurrent recovery until DB commit."""
+        import threading
+
+        from siftark.adapters.web import pipeline as web_pipeline
+        from siftark.service import ClipService, LibraryConfig
+
+        recovery_done = threading.Event()
+        recovery_errors: list[BaseException] = []
+        blocked_while_inflight: list[bool] = []
+        orig_register = web_pipeline.register_article_capture
+        t_rec_holder: list[threading.Thread] = []
+
+        def run_second_service_recovery():
+            try:
+                other = ClipService(LibraryConfig(tmp_path))
+                other.recover_pending_browser_x(lock=True, strict=True)
+            except BaseException as exc:  # pragma: no cover
+                recovery_errors.append(exc)
+            finally:
+                recovery_done.set()
+
+        def paused_register(*args, **kwargs):
+            t_rec = threading.Thread(target=run_second_service_recovery)
+            t_rec_holder.append(t_rec)
+            t_rec.start()
+            # Recovery must stay blocked on capture_publish_lock while publish is uncommitted
+            blocked_while_inflight.append(not recovery_done.wait(timeout=0.25))
+            writer = kwargs["writer"]
+            assert (writer.capture_dir / "source.html").is_file()
+            return orig_register(*args, **kwargs)
+
+        monkeypatch.setattr(web_pipeline, "register_article_capture", paused_register)
+        result = submit_web()
+        conn, _queue = db
+        outcome = run_capture(
+            db,
+            policy_obj,
+            tmp_path,
+            make_transport(load_fixture("article.html")),
+            result=result,
+        )
+        assert len(t_rec_holder) == 1
+        t_rec_holder[0].join(timeout=5.0)
+
+        assert blocked_while_inflight == [True]
+        assert recovery_errors == []
+        assert recovery_done.is_set()
+        assert outcome.state is JobState.COMPLETED
+        cap_dir = outcome.capture_dir
+        assert cap_dir is not None and (cap_dir / "source.html").is_file()
+        assert (cap_dir / "source-text.md").is_file()
+        assert _count(conn, "captures") == 1
+
+    def test_failed_rollback_preserves_pending_journal_and_holds_lock(
+        self, db, policy_obj, tmp_path, load_fixture, submit_web, monkeypatch
+    ):
+        """B4: failed manifest rollback keeps pending journal on disk and holds lock."""
+        from contextlib import contextmanager
+
+        from siftark.adapters.web import pipeline as web_pipeline
+        from siftark.adapters.web.fetch import FileHeaders
+        from siftark.objects import writer as writer_mod
+        from siftark.service import capture_journal as cj_mod
+
+        # Case 1: article refetch rollback failure preserves pending journal
+        result = submit_web()
+        conn, queue = db
+        first = run_capture(
+            db, policy_obj, tmp_path, make_transport(load_fixture("article.html")), result=result
+        )
+        assert first.state is JobState.COMPLETED
+        j2 = queue.new_job(result.resource_id)
+        pending_dir = tmp_path / cj_mod.ARTICLE_PUBLISH_PENDING_DIR
+        before = set(pending_dir.iterdir()) if pending_dir.exists() else set()
+
+        orig_atomic = writer_mod.atomic_write_bytes
+        manifest_writes = [0]
+
+        def failing_atomic(path, data):
+            if path.name == "manifest.json":
+                manifest_writes[0] += 1
+                if manifest_writes[0] >= 2:
+                    raise OSError("disk full during rollback")
+            return orig_atomic(path, data)
+
+        monkeypatch.setattr(
+            web_pipeline,
+            "register_article_capture",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("db fail")),
+        )
+        monkeypatch.setattr(writer_mod, "atomic_write_bytes", failing_atomic)
+        second = capture_web_page(
+            conn,
+            queue,
+            j2,
+            library_root=tmp_path,
+            policy=policy_obj,
+            transport=make_transport(load_fixture("article.html")),
+        )
+        assert second.state is JobState.RETRYABLE_FAILURE
+        assert manifest_writes[0] == 2
+        after = set(pending_dir.iterdir()) if pending_dir.exists() else set()
+        assert len(after - before) == 1, "pending journal must remain on disk after rollback error"
+
+        # Case 2: file-only registration holds capture_publish_lock through rollback
+        lock_events: list[str] = []
+        orig_lock = cj_mod.capture_publish_lock
+
+        @contextmanager
+        def tracking_lock(root):
+            lock_events.append("enter")
+            with orig_lock(root):
+                try:
+                    yield
+                finally:
+                    lock_events.append("exit")
+
+        orig_restore = web_pipeline._restore_manifest_if_uncommitted
+
+        def tracking_restore(*args, **kwargs):
+            lock_events.append("rollback")
+            return orig_restore(*args, **kwargs)
+
+        monkeypatch.setattr(cj_mod, "capture_publish_lock", tracking_lock)
+        monkeypatch.setattr(web_pipeline, "_restore_manifest_if_uncommitted", tracking_restore)
+        monkeypatch.setattr(writer_mod, "atomic_write_bytes", orig_atomic)
+        conn.execute(
+            "CREATE TEMP TRIGGER fail_file_capture BEFORE INSERT ON captures "
+            "WHEN NEW.coverage_mode = 'metadata_only' "
+            "BEGIN SELECT RAISE(ABORT, 'file insert fail'); END"
+        )
+        r_file = submit_web("https://files.example.com/doc.pdf")
+        queue.transition(r_file.job_id, JobState.PROBING)
+        file_out = web_pipeline._register_file_only_capture(
+            conn,
+            queue,
+            r_file.job_id,
+            resource_id=r_file.resource_id,
+            library_root=tmp_path,
+            submitted_url="https://files.example.com/doc.pdf",
+            fetch_url="https://files.example.com/doc.pdf",
+            resolved_page_url_fallback=None,
+            file_headers=FileHeaders(
+                200,
+                "https://files.example.com/doc.pdf",
+                {"content-type": "application/pdf"},
+                "head",
+            ),
+            permissions_json='{"asr":false,"vision":false,"cloud_processing":false}',
+        )
+        assert file_out.state is JobState.RETRYABLE_FAILURE
+        assert lock_events == ["enter", "rollback", "exit"]
+
+    def test_post_commit_journal_unlink_oserror_keeps_completed(
+        self, db, policy_obj, tmp_path, load_fixture, submit_web, monkeypatch
+    ):
+        """Post-commit pending_file unlink OSError must not misreport a committed capture."""
+        from pathlib import Path
+
+        from siftark.service import capture_journal as cj_mod
+
+        orig_unlink = Path.unlink
+        pending_dir = (tmp_path / cj_mod.ARTICLE_PUBLISH_PENDING_DIR).resolve()
+        blocked = [0]
+
+        def failing_unlink(self, missing_ok=False):
+            if self.parent.resolve() == pending_dir and self.suffix == ".json":
+                blocked[0] += 1
+                raise OSError("EPERM removing journal")
+            return orig_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        result = submit_web()
+        outcome = run_capture(
+            db, policy_obj, tmp_path, make_transport(load_fixture("article.html")), result=result
+        )
+        assert blocked[0] == 1
+        assert outcome.state is JobState.COMPLETED
+        assert _count(db[0], "captures") == 1
+
 
 class TestImageDegradation:
     def test_all_images_failed_still_completed_with_missing(

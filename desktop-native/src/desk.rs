@@ -8,7 +8,7 @@ use gpui_component::{
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -56,11 +56,20 @@ enum Pending {
     TxSettings,
     TxProbe,
     TxSave,
+    TxEndpointSave,
+    SearchSettings,
+    SearchSettingsSave,
     OpenSampleVault,
     SetLibraryRoot(PathBuf),
     McpConfig,
     EmbeddingStatus,
+    EmbeddingPoll,
     DownloadEmbeddings,
+    CancelEmbeddings,
+    ReindexEmbeddings,
+    BackupCreate,
+    BackupVerify,
+    BackupRestore,
 }
 
 #[derive(Default)]
@@ -114,10 +123,14 @@ pub struct Desk {
     pub reading: Option<ReadingSet>,
     pub first_passage: Option<FirstPassage>,
     pub new_topic: Entity<InputState>,
+    pub topic_rename_input: Entity<InputState>,
+    pub renaming_topic_id: Option<String>,
     pub title_input: Entity<InputState>,
     pub tag_input: Entity<InputState>,
     pub exported: Option<PathBuf>,
     pub note: Entity<TextareaState>,
+    pub note_edit: Entity<TextareaState>,
+    pub editing_note_id: Option<String>,
     pub response: Entity<TextareaState>,
     pub revealed: bool,
     pub review_hint: bool,
@@ -126,22 +139,53 @@ pub struct Desk {
     pub hit_note: Option<String>,
     pub composer: Entity<TextareaState>,
     pub file: Option<PathBuf>,
+    pub drop_queue: Vec<PathBuf>,
     pub intent: &'static str,
     pub web: bool,
     pub ai: AiState,
+    pub pending_ai_tab: Option<AiTab>,
     pub tx_settings: Option<TranscriptionSettings>,
     pub tx_probe: Option<LocalAsrProbe>,
-    pub tx_confirm_open: bool,
+    pub tx_dirty: bool,
+    pub tx_endpoint_input: Entity<InputState>,
+    pub tx_key_input: Entity<InputState>,
+    pub search_settings: Option<SearchSettings>,
+    pub search_provider: String,
+    pub search_url_input: Entity<InputState>,
+    pub search_key_input: Entity<InputState>,
     pub mcp_config: Option<McpConfig>,
     pub mcp_client: String,
     pub embedding_status: Option<EmbeddingStatus>,
+    pub hf_endpoint_input: Entity<InputState>,
     pub downloading_embeddings: bool,
+    pub sample_partial_error: bool,
     pub in_session_sample: bool,
+    pub action_keep_audio: HashSet<String>,
+    pub usage_currency: String,
+    pub usage_timezone: String,
+    pub editing_price: Option<(String, String, String)>,
+    pub price_input: Entity<InputState>,
+    pub price_output: Entity<InputState>,
+    pub price_cache: Entity<InputState>,
+    pub backup_status: Option<String>,
+    pub last_backup_dir: Option<PathBuf>,
+    pub upgrade_target: Option<UpgradeTarget>,
+    pub upgrading_vault: bool,
+    pub shelf_unread: bool,
+    pub shelf_pinned: bool,
+    pub shelf_tag: Option<String>,
+    pub shelf_sort: &'static str,
+    pub shelf_order: &'static str,
+    pub search_platform: Option<String>,
+    pub search_read_status: Option<&'static str>,
+    pub search_tag: Option<String>,
+    pub removed_resources: Vec<(String, String)>,
     pub last_focus: Option<Value>,
     pub steps: bool,
     pub limit_edits: Option<Limits>,
     pub expanded: bool,
     pub original: bool,
+    pub last_original_mode: bool,
     pub parallel: bool,
     pub chat_scroll: ScrollHandle,
     pub preview: Option<Figure>,
@@ -156,6 +200,8 @@ pub struct Desk {
     _subscriptions: Vec<Subscription>,
     bridge_task: Option<Task<()>>,
     poll: Option<Task<()>>,
+    nav_poll: Option<Task<()>>,
+    embedding_poll: Option<Task<()>>,
     debounce: Option<Task<()>>,
     drafts: HashMap<String, String>,
     draft_key: String,
@@ -196,11 +242,29 @@ impl Desk {
             cx.new(|cx| TextareaState::new(window, cx).placeholder("每行一条链接，最多 20 条…"));
         let purpose = input("为什么收藏它？（选填）", window, cx);
         let new_topic = input("新专题名称", window, cx);
+        let topic_rename_input = input("输入新名称", window, cx);
         let title_input = input("自定义标题", window, cx);
         let tag_input = input("新标签", window, cx);
         let note = cx.new(|cx| TextareaState::new(window, cx).placeholder("记下你的想法…"));
+        let note_edit = cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑笔记内容…"));
         let response =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("用自己的话写下你记得的意思…"));
+        let tx_endpoint_input = input("http://127.0.0.1:8000/v1", window, cx);
+        let tx_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选 API Key")
+                .masked(true)
+        });
+        let search_url_input = input("https://searx.example.com", window, cx);
+        let search_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API Key（留空保留已有或用环境变量）")
+                .masked(true)
+        });
+        let hf_endpoint_input = input("可选镜像（例如 https://hf-mirror.com）", window, cx);
+        let price_input = input("输入/百万", window, cx);
+        let price_output = input("输出/百万", window, cx);
+        let price_cache = input("缓存/百万", window, cx);
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
@@ -328,7 +392,11 @@ impl Desk {
             reading: None,
             first_passage: None,
             new_topic,
+            topic_rename_input,
+            renaming_topic_id: None,
             note,
+            note_edit,
+            editing_note_id: None,
             response,
             revealed: false,
             review_hint: false,
@@ -342,22 +410,53 @@ impl Desk {
             hit_note: None,
             composer,
             file: None,
+            drop_queue: vec![],
             intent: if sample { "site_entry" } else { "page" },
             web: false,
             ai: AiState::default(),
+            pending_ai_tab: None,
             tx_settings: None,
             tx_probe: None,
-            tx_confirm_open: false,
+            tx_dirty: false,
+            tx_endpoint_input,
+            tx_key_input,
+            search_settings: None,
+            search_provider: String::new(),
+            search_url_input,
+            search_key_input,
             mcp_config: None,
             mcp_client: "claude_desktop".into(),
             embedding_status: None,
+            hf_endpoint_input,
             downloading_embeddings: false,
+            sample_partial_error: false,
             in_session_sample: false,
+            action_keep_audio: HashSet::new(),
+            usage_currency: "USD".into(),
+            usage_timezone: String::new(),
+            editing_price: None,
+            price_input,
+            price_output,
+            price_cache,
+            backup_status: None,
+            last_backup_dir: None,
+            upgrade_target: None,
+            upgrading_vault: false,
+            shelf_unread: false,
+            shelf_pinned: false,
+            shelf_tag: None,
+            shelf_sort: "created",
+            shelf_order: "desc",
+            search_platform: None,
+            search_read_status: None,
+            search_tag: None,
+            removed_resources: vec![],
             last_focus: None,
             steps: false,
             limit_edits: None,
             expanded: false,
             original: false,
+            last_original_mode: false,
             parallel: false,
             chat_scroll: ScrollHandle::new(),
             preview: None,
@@ -372,6 +471,8 @@ impl Desk {
             _subscriptions: subscriptions,
             bridge_task,
             poll: None,
+            nav_poll: None,
+            embedding_poll: None,
             debounce: None,
             drafts: HashMap::new(),
             draft_key: "topic/".into(),
@@ -379,6 +480,7 @@ impl Desk {
         if connect_on_start {
             s.refresh_nav();
             s.load();
+            s.schedule_nav_poll(cx);
         }
         s
     }
@@ -418,6 +520,8 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.poll = None;
+        self.nav_poll = None;
+        self.embedding_poll = None;
         self.debounce = None;
         self.bridge_task = None;
         self.pending.clear();
@@ -428,13 +532,66 @@ impl Desk {
         self.sample = sample;
         self.connected = true;
         self.nav = Nav::default();
+        self.panel = None;
+        self.preview = None;
+        self.exported = None;
+        self.export_target = None;
+        self.file = None;
+        self.drop_queue.clear();
+        self.details_for = None;
+        self.note_at = None;
+        self.note_capture = None;
+        self.hit_note = None;
+        self.editing_note_id = None;
+        self.renaming_topic_id = None;
+        self.editing_price = None;
+        self.drafts.clear();
+        self.note_drafts.clear();
+        self.review_drafts.clear();
+        self.action_keep_audio.clear();
+        self.removed_resources.clear();
+        self.backup_status = None;
+        self.last_backup_dir = None;
+        self.upgrade_target = None;
+        self.upgrading_vault = false;
+        self.last_focus = None;
+        self.sample_partial_error = false;
+        self.ai.editor = None;
+        self.ai.reset_turn();
+        self.ai.clear_choices();
+        self.ai.tab = AiTab::Models;
         self.mcp_config = None;
         self.embedding_status = None;
+        self.downloading_embeddings = false;
         self.tx_settings = None;
         self.tx_probe = None;
+        self.tx_dirty = false;
+        self.search_settings = None;
+        self.shelf_unread = false;
+        self.shelf_pinned = false;
+        self.shelf_tag = None;
+        self.search_platform = None;
+        self.search_read_status = None;
+        self.search_tag = None;
         self.past.clear();
         self.future.clear();
         self.clear_split();
+        for field in [
+            &self.address,
+            &self.purpose,
+            &self.new_topic,
+            &self.topic_rename_input,
+            &self.title_input,
+            &self.tag_input,
+        ] {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.note
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.note_edit
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.response
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.composer.update(cx, |input, cx| {
             input.set_placeholder(
                 if sample {
@@ -450,6 +607,38 @@ impl Desk {
         self.intent = if sample { "site_entry" } else { "page" };
         self.refresh_nav();
         self.show(Route::Today(0, 0), window, cx);
+        self.schedule_nav_poll(cx);
+    }
+
+    pub(super) fn schedule_nav_poll(&mut self, cx: &mut Context<Self>) {
+        if self.sample {
+            self.nav_poll = None;
+            return;
+        }
+        self.nav_poll = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(12))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if !s.sample && s.connected && !s.busy() {
+                    s.refresh_nav();
+                }
+                s.schedule_nav_poll(cx);
+            });
+        }));
+    }
+
+    pub(super) fn schedule_embedding_poll(&mut self, cx: &mut Context<Self>) {
+        self.embedding_poll = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = this.update(cx, |s, _| {
+                if s.connected && !s.sample {
+                    s.request("embedding_status", json!({}), Pending::EmbeddingPoll);
+                }
+            });
+        }));
     }
 
     fn request(&mut self, op: &str, args: Value, kind: Pending) -> u64 {
@@ -577,6 +766,7 @@ impl Desk {
         target: Target,
         cursor: Option<String>,
         keep_scroll: bool,
+        silent_refresh: bool,
     ) {
         let req_id = self.request(
             "article",
@@ -604,12 +794,15 @@ impl Desk {
         if !keep_scroll {
             self.detail_scroll = ScrollHandle::new();
         }
-        self.split_article = SplitDetail::Loading;
+        // Keep the currently rendered article and inline WKWebView alive during 900ms polls.
+        if !silent_refresh || !matches!(self.split_article, SplitDetail::Ready(_)) {
+            self.split_article = SplitDetail::Loading;
+        }
     }
     pub(super) fn reload_split_article(&mut self) {
         if let Some(target) = self.split_selected.clone() {
             let cursor = self.split_cursor.clone();
-            self.load_split_article(target, cursor, true);
+            self.load_split_article(target, cursor, true, true);
         }
     }
     pub(super) fn load_split_vault(&mut self, kind: String, cursor: Option<String>) {
@@ -662,7 +855,46 @@ impl Desk {
     fn load(&mut self) {
         self.poll = None;
         self.current = 0;
-        if let Some((op, args)) = self.route.request() {
+        if let Some((op, mut args)) = self.route.request() {
+            match &self.route {
+                Route::Shelf(..) => {
+                    if let Some(obj) = args.as_object_mut() {
+                        if self.shelf_unread {
+                            obj.insert("unread_only".into(), json!(true));
+                        }
+                        if self.shelf_pinned {
+                            obj.insert("pinned_only".into(), json!(true));
+                        }
+                        if let Some(tag) = &self.shelf_tag {
+                            obj.insert("tag".into(), json!(tag));
+                        }
+                        obj.insert("sort".into(), json!(self.shelf_sort));
+                        obj.insert("order".into(), json!(self.shelf_order));
+                    }
+                }
+                Route::Search(q, ..) if !q.is_empty() => {
+                    if let Some(obj) = args.as_object_mut() {
+                        if let Some(plat) = &self.search_platform {
+                            obj.insert("platform".into(), json!(plat));
+                        }
+                        if let Some(rs) = self.search_read_status {
+                            obj.insert("read_status".into(), json!(rs));
+                        }
+                        if let Some(tag) = &self.search_tag {
+                            obj.insert("tag".into(), json!(tag));
+                        }
+                    }
+                }
+                Route::Settings(_) => {
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.insert("currency".into(), json!(self.usage_currency));
+                        if !self.usage_timezone.is_empty() {
+                            obj.insert("timezone".into(), json!(self.usage_timezone));
+                        }
+                    }
+                }
+                _ => {}
+            }
             self.current = self.request(op, args, Pending::Load);
         } else {
             self.page = Page::Static

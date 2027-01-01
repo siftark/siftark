@@ -24,7 +24,7 @@ from siftark.policy.default import DEFAULT_POLICY_DICT
 from siftark.render import FakeRenderer, TableView, ViewSpec
 
 #: 假 DNS 解析结果：TEST-NET-3（公网保留段，绝不命中内网清单）
-_PUBLIC_ADDR = ["203.0.113.10"]
+_PUBLIC_ADDR = ["93.184.216.34"]
 
 #: GOAT 冻结 fixtures 根
 GOAT_DIR = Path(__file__).parent.parent / "fixtures" / "r03" / "goat"

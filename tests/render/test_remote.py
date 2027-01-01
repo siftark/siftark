@@ -70,7 +70,7 @@ def fake_chrome(tmp_path: Path) -> str:
 def _renderer(fake_chrome: str, runner: FakeRunner) -> ChromeCliRenderer:
     return ChromeCliRenderer(
         fake_chrome,
-        resolver=lambda host: ["203.0.113.10"],
+        resolver=lambda host: ["93.184.216.34"],
         runner=runner,
     )
 
@@ -115,7 +115,7 @@ class TestCommandShape:
                      "--disable-sync", "--no-proxy-server"):
             assert flag in cmd
         # DNS 钉扎：导航 host 钉到已过闸解析地址（关 DNS 重绑 TOCTOU）
-        assert "--host-resolver-rules=MAP goat.226556.xyz 203.0.113.10" in cmd
+        assert "--host-resolver-rules=MAP goat.226556.xyz 93.184.216.34" in cmd
         # 隔离会话：一次性 user-data-dir（非用户 profile），用后即删
         udd = next(a for a in cmd if a.startswith("--user-data-dir=")).split("=", 1)[1]
         assert "Library/Application Support" not in udd
@@ -125,7 +125,7 @@ class TestCommandShape:
 
     def test_ip_literal_url_has_no_pin_rule(self, public_guard, fake_chrome):
         runner = FakeRunner()
-        url = "https://[2001:db8::1]/report"  # 公网文档段 IPv6 字面量
+        url = "https://[2606:2800:220:1:248:1893:25c8:1946]/report"  # 公网 IPv6 字面量
         result = render_page(url, renderer=_renderer(fake_chrome, runner), guard=public_guard)
         assert result.status == STATUS_PARTIAL
         cmd = runner.calls[0]
@@ -160,7 +160,7 @@ class TestGateBeforeLaunch:
         """渲染器侧解析（钉扎候选）命中内网 → 硬拒，不启动 Chrome。"""
         runner = FakeRunner()
         renderer = ChromeCliRenderer(
-            fake_chrome, resolver=lambda host: ["203.0.113.10", "192.168.0.5"], runner=runner
+            fake_chrome, resolver=lambda host: ["93.184.216.34", "192.168.0.5"], runner=runner
         )
         result = render_page(PUBLIC_URL, renderer=renderer, guard=public_guard)
         assert result.status == STATUS_POLICY_REFUSED

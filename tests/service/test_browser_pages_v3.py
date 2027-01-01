@@ -377,7 +377,7 @@ def test_rejected_single_media_downgrades_preserving_text_and_note_and_truncated
             {
                 "ordinal": 1,
                 "role": "remote_image",
-                "url": "https://cdn.example.org/~alice/chart.png",
+                "url": "https://cdn.example.org/chart.png?token=SECRET",
                 "alt": "问题图片",
             }
         ],

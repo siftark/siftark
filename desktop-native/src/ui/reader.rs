@@ -17,8 +17,34 @@ fn time_jump_url(pb: &Playback, ms: u64, extra_prefixes: &[String]) -> Option<St
     if !pb.supports_time || !is_allowed_external_url(&pb.watch_url, extra_prefixes) {
         return None;
     }
-    let sep = if pb.watch_url.contains('?') { '&' } else { '?' };
-    Some(format!("{}{sep}t={}", pb.watch_url, ms / 1000))
+    let (main, frag) = match pb.watch_url.split_once('#') {
+        Some((m, f)) => (m, Some(f)),
+        None => (pb.watch_url.as_str(), None),
+    };
+    let sep = if main.contains('?') { '&' } else { '?' };
+    let secs = ms / 1000;
+    Some(match frag {
+        Some(f) => format!("{main}{sep}t={secs}#{f}"),
+        None => format!("{main}{sep}t={secs}"),
+    })
+}
+
+fn clean_x_block_text(raw: &str, role: Option<&str>) -> String {
+    if !matches!(role, Some("quote" | "reply")) {
+        return raw.to_owned();
+    }
+    let mut lines = raw.lines();
+    let Some(first) = lines.next() else {
+        return raw.to_owned();
+    };
+    let head = first.trim();
+    let is_raw_url_header = (head.starts_with("引用帖 ") || head.starts_with("作者回复"))
+        && (head.contains("https://") || head.contains("http://"));
+    if is_raw_url_header {
+        let rest: Vec<&str> = lines.collect();
+        return rest.join("\n").trim().to_owned();
+    }
+    raw.to_owned()
 }
 
 impl Ui<'_, '_> {
@@ -124,20 +150,40 @@ impl Ui<'_, '_> {
             &b.parts
         };
         let label = |text: &String| {
-            Label::new(text.clone())
-                .selectable(true)
+            let cleaned = clean_x_block_text(text, b.x_role.as_deref());
+            let (md_text, styles) = if b.kind == "code_block" {
+                (cleaned, Vec::new())
+            } else {
+                parse_inline_md(&cleaned, p)
+            };
+            let is_table = b.kind != "code_block"
+                && md_text.trim_start().starts_with('|')
+                && md_text.trim_end().ends_with('|');
+            let base = if styles.is_empty() {
+                Label::new(md_text)
+                    .selectable(true)
+                    .w_full()
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .child(StyledText::new(md_text).with_highlights(styles))
+                    .into_any_element()
+            };
+            div()
                 .w_full()
                 .text_size(px(if head { 19. } else { 16. }))
                 .line_height(px(if head { 31. } else { 29. }))
                 .text_color(rgb(p.text))
                 .when(head, |e| e.font_weight(FontWeight::SEMIBOLD))
-                .when(b.kind == "code_block", |e| {
+                .when(b.kind == "code_block" || is_table, |e| {
                     e.font_family("Menlo")
                         .text_size(px(13.))
                         .line_height(px(22.))
                         .bg(rgb(p.soft))
                         .p(px(10.))
                 })
+                .child(base)
         };
         let exact_time = b.time_precision.as_deref() == Some("exact");
         let extra_prefixes = &self.d.nav.features.external_url_prefixes;
@@ -255,6 +301,7 @@ impl Ui<'_, '_> {
                     self.small_icon(id, name, label_text, act)
                 }
             };
+        let show_meta_pos = focus || bookmark || b.ms.is_some();
         let toolbar = row()
             .gap(px(2.))
             .h(px(if focus { 27. } else { 24. }))
@@ -271,7 +318,9 @@ impl Ui<'_, '_> {
                     .border_color(rgb(p.line))
                     .invisible()
                     .group_hover("paragraph", |s| s.visible())
-                    .child(type_size(11.5, p.hint).flex_shrink_0().child(position));
+                    .when(!show_meta_pos, |el| {
+                        el.child(type_size(11.5, p.hint).flex_shrink_0().child(position))
+                    });
                 #[cfg(feature = "ui-test")]
                 let e = e.child(audit_visible_probe("paragraph-toolbar"));
                 e
@@ -500,13 +549,24 @@ impl Ui<'_, '_> {
                 .child(self.button(
                     "parallel-text",
                     if self.d.parallel {
-                        "只看原文"
+                        "退出双语"
                     } else {
                         "双语对照"
                     },
                     Act::ParallelText,
                     self.d.parallel,
-                )),
+                ))
+                .when(!self.d.sample && self.d.nav.ai_ready, |e| {
+                    e.child(self.button(
+                        "retranslate",
+                        "重新翻译",
+                        Act::Command(
+                            "translate",
+                            json!({"capture": a.capture, "force_retranslate": true}),
+                        ),
+                        false,
+                    ))
+                }),
             Translation::TooLong => {
                 bar.child(type_size(13., p.muted).child("全文较长，暂时只能阅读原文。"))
             }
@@ -514,16 +574,18 @@ impl Ui<'_, '_> {
                 bar.child(type_size(13., p.muted).child("体验库仅读取本机内容。"))
             }
             _ if !self.d.nav.ai_ready => bar
-                .child(type_size(13., p.muted).child("翻译全文需要允许云端处理。"))
+                .child(type_size(13., p.muted).child(
+                    "尚未配置可用翻译模型（支持公网或本机回环 Ollama / LM Studio / oMLX）。",
+                ))
                 .child(self.button(
                     "settings-for-translation",
                     "AI 设置",
-                    Act::Go(Route::Settings(30)),
+                    Act::OpenSettings(AiTab::Models),
                     false,
                 )),
-            Translation::Queued => {
-                bar.child(type_size(13., p.muted).child("正在翻译全文，完成后自动显示译文。"))
-            }
+            Translation::Queued => bar
+                .child(glyph("loader-circle", 13., p.accent))
+                .child(type_size(13., p.muted).child("正在后台分段翻译全文，完成后自动刷新显示…")),
             Translation::Available | Translation::Failed { .. } => bar
                 .child(type_size(13., p.muted).child(
                     if let Translation::Failed { reason } = translation {
@@ -950,9 +1012,18 @@ impl Ui<'_, '_> {
                                     row()
                                         .gap(px(7.))
                                         .flex_wrap()
-                                        .when_some(a.author_handle.as_deref(), |e, h| {
-                                            e.child(type_size(12.5, p.muted).child(format!("@{h}")))
-                                        })
+                                        .when_some(
+                                            a.author_handle.as_deref().filter(|h| {
+                                                let at = format!("@{h}");
+                                                !x_display_name.eq_ignore_ascii_case(&at)
+                                                    && !x_display_name.eq_ignore_ascii_case(h)
+                                            }),
+                                            |e, h| {
+                                                e.child(
+                                                    type_size(12.5, p.muted).child(format!("@{h}")),
+                                                )
+                                            },
+                                        )
                                         .child(self.source_chip(source_kind, source_label))
                                         .when_some(first, |e, v| {
                                             e.child(
@@ -1046,6 +1117,18 @@ impl Ui<'_, '_> {
                     );
                 while idx < a.docs.len() && a.docs[idx].x_role.as_deref() == Some("quote") {
                     let b = &a.docs[idx];
+                    let shown = if self.d.original {
+                        &b.text
+                    } else {
+                        b.translated.as_ref().unwrap_or(&b.text)
+                    };
+                    if b.before.is_empty()
+                        && b.after.is_empty()
+                        && clean_x_block_text(shown, b.x_role.as_deref()).is_empty()
+                    {
+                        idx += 1;
+                        continue;
+                    }
                     quote_card = quote_card.child(
                         col()
                             .id(("read-block", idx))
@@ -1103,6 +1186,18 @@ impl Ui<'_, '_> {
                     && a.docs[idx].x_post.as_deref() == post_id
                 {
                     let b = &a.docs[idx];
+                    let shown = if self.d.original {
+                        &b.text
+                    } else {
+                        b.translated.as_ref().unwrap_or(&b.text)
+                    };
+                    if b.before.is_empty()
+                        && b.after.is_empty()
+                        && clean_x_block_text(shown, b.x_role.as_deref()).is_empty()
+                    {
+                        idx += 1;
+                        continue;
+                    }
                     reply_group = reply_group.child(
                         col()
                             .id(("read-block", idx))
@@ -1174,7 +1269,7 @@ impl Ui<'_, '_> {
             .when(is_bookmark && !self.split_mode, |e| {
                 e.child(row().mb(px(12.)).child(self.button(
                     "vault-detail",
-                    "X 深度资料",
+                    self.vault_label().to_owned(),
                     Act::Go(Route::Vault(
                         Some(a.target(None)),
                         "thread".into(),
@@ -1606,12 +1701,66 @@ impl Ui<'_, '_> {
                 })
             })
             .when_some(a.next.clone(), |e, cursor| {
+                let next_act = if self.split_mode && matches!(self.d.page, Page::Shelf(_)) {
+                    Act::SplitPage(a.target(None), cursor)
+                } else {
+                    Act::Go(self.d.reader_route(a.target(None), Some(cursor)))
+                };
                 e.child(row().justify_center().mt(px(18.)).child(self.button(
                     "next-text",
                     "接着读",
-                    Act::Go(self.d.reader_route(a.target(None), Some(cursor))),
+                    next_act,
                     false,
                 )))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Playback, clean_x_block_text, time_jump_url};
+
+    #[test]
+    fn clean_x_block_text_strips_standalone_and_prefixed_url_headers() {
+        assert_eq!(
+            clean_x_block_text("引用帖 https://x.com/gridlab/status/920002", Some("quote")),
+            ""
+        );
+        assert_eq!(
+            clean_x_block_text(
+                "引用帖 https://x.com/gridlab/status/920002\n正文内容",
+                Some("quote")
+            ),
+            "正文内容"
+        );
+        assert_eq!(
+            clean_x_block_text(
+                "作者回复 1 https://x.com/u/status/1\n补充说明",
+                Some("reply")
+            ),
+            "补充说明"
+        );
+        assert_eq!(
+            clean_x_block_text("引用帖 https://x.com/gridlab/status/920002", Some("main")),
+            "引用帖 https://x.com/gridlab/status/920002"
+        );
+    }
+
+    #[test]
+    fn time_jump_url_inserts_t_before_fragment() {
+        let pb = Playback {
+            provider: "youtube".into(),
+            video_id: "abc123".into(),
+            part: None,
+            watch_url: "https://www.youtube.com/watch?v=abc123#section".into(),
+            supports_time: true,
+            poster: None,
+            embed_url: None,
+            time_param: None,
+        };
+        assert_eq!(
+            time_jump_url(&pb, 42_500, &[]).as_deref(),
+            Some("https://www.youtube.com/watch?v=abc123&t=42#section")
+        );
     }
 }

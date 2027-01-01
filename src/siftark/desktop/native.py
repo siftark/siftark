@@ -19,8 +19,6 @@ def launch(root: str | None, *, sample: bool) -> int:
             for cand in (
                 target / "release" / "siftark-desktop",
                 target / "debug" / "siftark-desktop",
-                target / "release" / "super-clip",
-                target / "debug" / "super-clip",
             )
             if cand.is_file()
         ),

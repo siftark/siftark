@@ -613,6 +613,7 @@ mod tests {
                 embed_rules: vec![],
                 library_root: "/Users/example/Documents/Siftark Library".into(),
                 sample: false,
+                vault_label: String::new(),
             },
             model: "deepseek-flash".into(),
             ai_ready,
@@ -1663,6 +1664,9 @@ mod tests {
                 d.page = Page::Settings(Usage {
                     config: None,
                     currency: "CNY".into(),
+                    timezone: "Asia/Shanghai".into(),
+                    default_timezone: "Asia/Shanghai".into(),
+                    prices: vec![],
                     trend: vec![],
                     summary: Counts {
                         requests: 0,
@@ -1698,12 +1702,17 @@ mod tests {
                     revision: "af95f2c4".into(),
                     path: "/Users/example/Library/Application Support/Siftark/models".into(),
                     size_mb: 0.0,
+                    approx_size_label: "~1.2 GB".into(),
                     mode: "fts_only".into(),
                     message: "当前使用关键词检索 (FTS5)，可按需下载离线语义模型。".into(),
+                    job: EmbeddingJob::default(),
                 });
                 d.page = Page::Settings(Usage {
                     config: None,
                     currency: "USD".into(),
+                    timezone: "Asia/Shanghai".into(),
+                    default_timezone: "Asia/Shanghai".into(),
+                    prices: vec![],
                     trend: vec![],
                     summary: Counts {
                         requests: 0,

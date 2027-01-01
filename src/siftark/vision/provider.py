@@ -25,10 +25,17 @@ from siftark.policy import (
     require_permission,
 )
 from siftark.policy.chat import valid_model_id
-from siftark.policy.network import FETCH_EXTERNAL
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    ResponseTooLarge,
+    make_pinned_client,
+    read_bounded_bytes,
+)
 from siftark.policy.secrets import SecretRefError
 
 __all__ = ["DeepSeekVisionProvider", "VisionError"]
+
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 #: 视觉错误类别（封闭集，脱敏）
 VISION_ERROR_CATEGORIES: frozenset[str] = frozenset(
@@ -121,28 +128,52 @@ class DeepSeekVisionProvider:
             ],
         }
         try:
-            NetworkGuard(self.policy, resolver=self._resolver).check_url(
-                self.endpoint, FETCH_EXTERNAL
-            )
-            with httpx.Client(transport=self._transport) as client:
-                response = client.post(
-                    self.endpoint,
-                    json=payload,
-                    headers={"Authorization": f"Bearer {key}"},
+            guard = NetworkGuard(self.policy, resolver=self._resolver)
+            guard.check_url(self.endpoint, FETCH_EXTERNAL)
+            headers = {"Authorization": f"Bearer {key}", "Accept-Encoding": "identity"}
+            client = (
+                make_pinned_client(
+                    guard,
+                    timeout=timeout_s,
+                    headers={"Accept-Encoding": "identity"},
+                    follow_redirects=False,
+                )
+                if self._transport is None
+                else httpx.Client(
+                    transport=self._transport,
+                    trust_env=False,
+                    follow_redirects=False,
                     timeout=timeout_s,
                 )
+            )
+            with (
+                client,
+                client.stream(
+                    "POST",
+                    self.endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout_s,
+                ) as response,
+            ):
+                status = response.status_code
+                if not 200 <= status < 300:
+                    if status in (401, 403):
+                        raise VisionError("key_invalid", status=status)
+                    raise VisionError("upstream_error", status=status)
+                try:
+                    raw = read_bounded_bytes(
+                        response, _MAX_RESPONSE_BYTES, label="vision"
+                    )
+                except ResponseTooLarge as exc:
+                    raise VisionError("upstream_error", detail="response_too_large") from exc
         except httpx.TimeoutException as exc:
             raise VisionError("timeout", detail=type(exc).__name__) from exc
         except httpx.HTTPError as exc:
             raise VisionError("upstream_error", detail=type(exc).__name__) from exc
-        status = response.status_code
-        if not 200 <= status < 300:
-            if status in (401, 403):
-                raise VisionError("key_invalid", status=status)
-            raise VisionError("upstream_error", status=status)
         try:
-            doc = response.json()
-        except (json.JSONDecodeError, ValueError) as exc:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise VisionError("decode_error") from exc
         # 同构解析：choices[0].message.content（含分段形态）
         from siftark.summarize.llm import OmlxLlmProvider

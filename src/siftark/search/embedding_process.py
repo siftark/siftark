@@ -18,6 +18,25 @@ IDLE_SECONDS = 60.0
 REQUEST_TIMEOUT = 120.0
 
 
+_SAFE_WORKER_ERRORS: frozenset[str] = frozenset(
+    {
+        "weights_changed",
+        "bad_json",
+        "wrong_dim",
+        "invalid_revision",
+        "missing_revision",
+        "worker_exited",
+        "worker_closed",
+        "worker_cooldown",
+        "reply_too_large",
+        "inference_failed",
+        "model_not_found",
+        "cache_missing",
+        "oom",
+    }
+)
+
+
 class EmbeddingWorkerError(RuntimeError):
     """Sanitized local inference/transport failure."""
 
@@ -144,6 +163,9 @@ class EmbeddingProcess:
         if not isinstance(reply, dict) or reply.get("id") != request["id"]:
             raise EmbeddingWorkerError("invalid_reply")
         if reply.get("ok") is not True:
+            err_code = reply.get("error")
+            if isinstance(err_code, str) and err_code in _SAFE_WORKER_ERRORS:
+                raise EmbeddingWorkerError(err_code)
             raise EmbeddingWorkerError("inference_failed")
         return reply
 
@@ -200,6 +222,10 @@ class EmbeddingProcess:
                 self._retry_after = time.monotonic() + 30.0
                 if isinstance(exc, TimeoutError):
                     raise TimeoutError("embedding_timeout") from None
+                if isinstance(exc, EmbeddingWorkerError):
+                    raise
+                if isinstance(exc, json.JSONDecodeError):
+                    raise EmbeddingWorkerError("bad_json") from None
                 raise EmbeddingWorkerError("embedding_unavailable") from None
 
     def embed(self, texts: list[str]) -> list[list[float]]:

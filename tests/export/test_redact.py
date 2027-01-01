@@ -236,3 +236,73 @@ def test_url_userinfo_with_tilde_redacted_in_string_and_bundle(tmp_path: Path):
     assert "o'brien" not in markdown
     assert find_leaks(bundle_dict, cfg.library_root) == []
     assert find_leaks(markdown, cfg.library_root) == []
+
+
+def test_modern_tokens_home_paths_pem_userinfo_json_sig_and_multi_encoding():
+    from siftark.export.public_text import url_has_credentials
+
+    samples = [
+        "AKIAIOSFODNN7EXAMPLE",
+        "".join(("AIza", "SyD-EXAMPLEKEY12345678901234567890")),
+        "".join(("xoxb-", "123456789012-", "1234567890123-", "abcdefghijklmnopqr")),
+        "".join(("github_pat_", "11ABCDEFG0123456789_", "abcdefghijklmnop")),
+        "".join(("hf_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef")),
+        "".join(("sk-proj-", "1234567890abcdefghijklmnop")),
+        "".join(("ghp_", "1234567890abcdefghijklmnop")),
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature1234",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----",
+        "ftp://alice:s3cr3tpass@example.com/path",
+        "postgres://alice:s3cr3tpass@db.example.com/app",
+        '{"apiKey": "mysecretvalue123456"}',
+        "https://example.com/img?sig=deadbeef1234567890",
+        "token%25253Dsupersecret123456",
+        "https://example.com/a%25253Ftoken%25253Dsupersecret123456",
+        "/Users/alice/Documents/secret-notes.md",
+        "/home/alice/.ssh/id_rsa",
+    ]
+    for sample in samples:
+        assert find_leaks(sample, ROOT), f"missed leak: {sample}"
+        cleaned = redact_string(sample, ROOT)
+        assert cleaned != sample, f"not redacted: {sample}"
+        assert find_leaks(cleaned, ROOT) == [], f"residual leak: {sample} -> {cleaned}"
+        assert redact_string(cleaned, ROOT) == cleaned, f"not idempotent: {cleaned}"
+
+    assert url_has_credentials("https://example.com/img?sig=deadbeef1234567890") is True
+    assert url_has_credentials("https://example.com/a%25253Ftoken%25253Dsupersecret123456") is True
+
+
+def test_tilde_prose_and_strikethrough_not_mangled():
+    from siftark.export.public_text import url_has_credentials
+
+    prose = "Latency dropped to ~12ms and ~50% lower CPU. This is ~~deprecated~~ text."
+    assert redact_string(prose, ROOT) == prose
+    assert find_leaks(prose, ROOT) == []
+    assert find_leaks("Summary ~50% speedup", ROOT) == []
+
+    # Public /~user/ URLs must not be treated as local home paths or credentials.
+    user_url = "https://cs.stanford.edu/~karpathy/blog.html"
+    assert redact_string(user_url, ROOT) == user_url
+    assert find_leaks(user_url, ROOT) == []
+    assert url_has_credentials(user_url) is False
+    assert find_leaks("read ~alice/.ssh/id_rsa", ROOT)
+    assert find_leaks("read ~/.secrets/x", ROOT)
+
+
+def test_redaction_and_markdown_escape_are_linear_on_long_inputs():
+    import time
+
+    from siftark.export.markdown import _display
+
+    adversarial = [
+        "a" * 20_000,
+        "https://example.com/" + "a" * 20_000,
+        "a.b-c+" * 4_000,
+        "a://" * 4_000,
+        "](" + " " * 10_000 + "x",
+        "-----BEGIN PRIVATE KEY----- " * 500,
+    ]
+    t0 = time.perf_counter()
+    for text in adversarial:
+        assert redact_string(text, ROOT) == text or "<redacted>" in redact_string(text, ROOT)
+        _display(text)
+    assert time.perf_counter() - t0 < 1.0

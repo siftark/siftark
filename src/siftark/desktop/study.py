@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import date
 from typing import Annotated, Literal
@@ -44,6 +45,37 @@ def _card(row: sqlite3.Row) -> dict:
     }
 
 
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def _estimate_reading_minutes(cjk_chars: int, other_chars: int) -> int:
+    # CJK reads around ~400 chars/min; Latin/code-heavy text averages ~1,100 chars/min.
+    raw = (cjk_chars / 400.0) + (other_chars / 1100.0)
+    return max(1, int(raw + 0.999))
+
+
+def _row_reading_minutes(db: sqlite3.Connection, row: sqlite3.Row) -> int:
+    cid = row["cid"]
+    total_chars = int(row["chars"] or 0)
+    if not cid or total_chars <= 0:
+        return max(1, (total_chars + 399) // 400)
+    sample_rows = db.execute(
+        """SELECT d.text FROM documents d
+           LEFT JOIN derived_sets x ON x.derivation_id=d.derivation_id AND x.capture_id=d.capture_id
+           WHERE d.capture_id=?
+             AND (d.derivation_id IS NULL OR (x.kind='extraction' AND x.is_current=1))
+             AND coalesce(d.origin,'') NOT IN (SELECT value FROM json_each(?))
+           ORDER BY d.ord LIMIT 12""",
+        (cid, _EXCLUDED),
+    ).fetchall()
+    sample_text = "\n".join(r["text"] for r in sample_rows if r["text"])
+    if not sample_text:
+        return max(1, (total_chars + 399) // 400)
+    cjk_ratio = len(_CJK_RE.findall(sample_text)) / max(1, len(sample_text))
+    cjk_chars = round(total_chars * cjk_ratio)
+    return _estimate_reading_minutes(cjk_chars, total_chars - cjk_chars)
+
+
 def today(
     workspace: Workspace,
     minutes: Literal[0, 5, 15] = 0,
@@ -58,7 +90,8 @@ def today(
         if saved:
             resume = {**_card(saved), "position": (saved["ord"] or 0) + 1}
         options = [row for row in pool if not saved or row["rid"] != saved["rid"]]
-        eligible = [row for row in options if not minutes or row["chars"] <= minutes * 400]
+        est_minutes = {row["rid"]: _row_reading_minutes(db, row) for row in options}
+        eligible = [row for row in options if not minutes or est_minutes[row["rid"]] <= minutes]
         # When the library only has long articles, offer a passage separately.
         # Never present a long article as fitting the selected time budget.
         passage_only = bool(minutes and not eligible and options and not saved)
@@ -74,7 +107,7 @@ def today(
         picks = [
             {
                 **_card(row),
-                "minutes": (row["chars"] + 399) // 400,
+                "minutes": est_minutes[row["rid"]],
                 "read": bool(row["finished"]),
                 "pinned": bool(row["pinned"]),
             }

@@ -246,10 +246,21 @@ def transcribe_long(
                 category = "permission_denied"  # 闸门全局缺失：余段不再白付提取
             else:
                 try:
-                    extract_segment(audio_path, start, end, seg_path)
+                    # Avoid redundant full-file re-extraction when input is already a single WAV.
+                    if (
+                        len(spans) == 1
+                        and start == 0.0
+                        and abs(end - duration_s) < 1e-6
+                        and audio_path.suffix.lower() == ".wav"
+                    ):
+                        target_audio = audio_path
+                    else:
+                        extract_segment(audio_path, start, end, seg_path)
+                        target_audio = seg_path
                     if preflight_check is not None:
                         preflight_check()
-                    result = provider.transcribe(seg_path, language=language)
+                    provider_lang = None if language == "auto" else language
+                    result = provider.transcribe(target_audio, language=provider_lang)
                     if preflight_check is not None:
                         preflight_check()
                 except AsrError as exc:

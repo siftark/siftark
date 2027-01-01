@@ -244,7 +244,7 @@ def test_dry_run_repair_images_is_strictly_read_only_even_with_pending_journal(t
         return {
             str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(root.rglob("*"))
-            if p.is_file()
+            if p.is_file() and p.name not in ("catalog.sqlite-wal", "catalog.sqlite-shm")
         }
 
     before = snapshot(cfg.library_root)

@@ -1,47 +1,30 @@
-"""视频号文件导入兜底（任务卡 P2-WX-3）：手动取得的视频/音频文件入库登记。
+"""Local video/audio file import fallback for manually saved media files.
 
-背景（D6 / P2-WX-0）：视频号自动路线（wx_channels_download，P2-WX-1/2）
-需用户当面批准本地根证书/代理才可安装，未获批前不动。本模块是**无条件
-交付的兜底路线**：用户在客户端侧手动保存的视频/音频文件 → 登记身份 →
-**复制**（非移动，绝不触碰用户原文件）入库根 cache → 停靠
-awaiting_deep_read（D4：无字幕视频默认停授权门，深读转写属 P2-A 管道——
-本模块零语音转写调用路径，测试 grep 断言为程序化证据）。
-
-与 G2（service.import_manual_file，HTML/MD 人工导入）的差异：媒体文件
-不进资料包——manifest.artifacts 恒为空（D2 决策：cache 不进 manifest，
-manifest 双向一致校验只认资料包内文件），文件引用只登记 catalog
-artifacts 行（kind='video_cache'，path 相对库根，同 douyin 适配器模式，
-供 P2-A 深读管道按路径查找媒体）。
-
-身份手动覆盖：identity 模块不认识视频号分享形态（无 weixin_channels
-解析器）。显式给 ``platform='weixin_channels'`` 且 URL 解析出的平台不符
-时，本模块手动构造 CanonicalIdentity：native_id 优先取 URL 最后一个非空
-路径段；提不出则用文件内容 sha256 前 16 位（内容哈希兜底——调用方在
-输出与任务报告中如实注明）。提取规则刻意通用（视频号真实分享形态未经
-本机实测核验，不凭记忆预设，铁律 8）；已知局限与收紧方向见任务报告。
-
-平台枚举：identity.types.PLATFORMS 已收录 weixin_channels（P2-WX-3
-主控决策，向后兼容扩充），_manual_identity() 走正常构造。
+Copies (never moves) a user-provided media file into ``<library>/cache/media/<rid>/``
+and parks the capture job at ``awaiting_deep_read`` without running transcription.
+Platform overrides are driven dynamically by registered platforms / plugins.
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
 import sqlite3
+import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from siftark.contracts.import_formats import VIDEO_MIME_BY_SUFFIX as MIME_BY_SUFFIX
+from siftark.contracts.import_formats import VIDEO_MIME_BY_SUFFIX
 from siftark.file_hash import sha256_and_size, sha256_file
 from siftark.identity import parse as parse_identity
 from siftark.identity.types import CanonicalIdentity, UrlIdentity, known_platforms
 from siftark.jobs import JobNotFound
 from siftark.jobs.ulid import new_ulid
 from siftark.objects.writer import CaptureWriter
-from siftark.plugins import get_platform_plugin
 
 __all__ = [
     "ACCESS_STATE_CLIENT_REQUIRED",
@@ -50,7 +33,6 @@ __all__ = [
     "METHOD_FILE_IMPORT",
     "MISSING_TRANSCRIPT",
     "MIME_BY_SUFFIX",
-    "PLATFORM_WEIXIN_CHANNELS",
     "VIDEO_IMPORT_MAX_BYTES",
     "VIDEO_IMPORT_SUFFIXES",
     "MediaImportResult",
@@ -60,10 +42,16 @@ __all__ = [
     "validate_media_file",
 ]
 
-#: 手动覆盖的目标平台名（identity 模块尚无该平台解析器）
-PLATFORM_WEIXIN_CHANNELS = "weixin_channels"
+#: Supported video/audio suffixes (case-insensitive), extending shared import contract.
+MIME_BY_SUFFIX: dict[str, str] = {
+    **VIDEO_MIME_BY_SUFFIX,
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+}
 
-#: 收下的后缀（视频/音频都收——用户可能只拿到音频）；大小写不敏感
+#: Supported import suffixes
 VIDEO_IMPORT_SUFFIXES: frozenset[str] = frozenset(MIME_BY_SUFFIX)
 
 #: 文件大小上限（2GB；校验走 stat，不整读进内存）
@@ -96,15 +84,50 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ISO_BMFF_BRANDS = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot")
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+
+
+def _has_valid_container_header(path: Path, suffix: str) -> bool:
+    """Fast container magic-byte check rejecting obvious non-media/corrupt files."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if len(head) < 4:
+        return False
+    if suffix in (".mp4", ".mov", ".m4a"):
+        return len(head) >= 8 and head[4:8] in _ISO_BMFF_BRANDS
+    if suffix in (".webm", ".mkv"):
+        return head[:4] == _EBML_MAGIC
+    if suffix in (".ogg", ".opus"):
+        return head[:4] == b"OggS"
+    if suffix == ".wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if suffix == ".flac":
+        return head[:4] == b"fLaC"
+    if suffix == ".mp3":
+        return head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    if suffix == ".aac":
+        if head[0] == 0xFF and (head[1] & 0xF6) == 0xF0:
+            return True
+        return len(head) >= 8 and head[4:8] == b"ftyp"
+    return True
+
+
 def validate_media_file(path: Path) -> str | None:
     """导入前校验；返回拒绝原因（None=通过）。
 
-    原因串即脱敏类别（file_not_found / unsupported_format / empty_file /
-    too_large），不含路径与内容信息。大小走 stat（稀疏大文件也不占内存）。
+    原因串即脱敏类别（symlink_forbidden / file_not_found / unsupported_format /
+    empty_file / too_large / corrupt_media），不含路径与内容信息。
     """
+    if path.is_symlink():
+        return "symlink_forbidden"
     if not path.is_file():
         return "file_not_found"
-    if path.suffix.lower() not in VIDEO_IMPORT_SUFFIXES:
+    suffix = path.suffix.lower()
+    if suffix not in VIDEO_IMPORT_SUFFIXES:
         return "unsupported_format"
     try:
         size = path.stat().st_size
@@ -114,17 +137,26 @@ def validate_media_file(path: Path) -> str | None:
         return "empty_file"
     if size > VIDEO_IMPORT_MAX_BYTES:
         return "too_large"
+    if not _has_valid_container_header(path, suffix):
+        return "corrupt_media"
     return None
 
 
-def _last_path_segment(url: str) -> str | None:
-    """URL 最后一个非空路径段（native_id 候选）；无路径段 → None。"""
+def _derive_native_id_from_url(url: str) -> str | None:
+    """Derive a collision-resistant native_id from URL path and normalized query."""
     try:
         split = urlsplit(url)
     except ValueError:
         return None
     segments = [segment for segment in split.path.split("/") if segment]
-    return segments[-1] if segments else None
+    if not segments:
+        return None
+    last = segments[-1]
+    if split.query:
+        norm_query = urlencode(sorted(parse_qsl(split.query, keep_blank_values=True)))
+        digest = hashlib.sha256(norm_query.encode("utf-8")).hexdigest()[:8]
+        return f"{last}-{digest}"
+    return last
 
 
 def _manual_identity(platform: str, native_id: str) -> CanonicalIdentity:
@@ -156,10 +188,7 @@ def resolve_import_identity(
         return identity, False
     if identity.identity.platform == platform:
         return identity, False
-    plugin = get_platform_plugin(platform)
-    if plugin is None and platform != "youtube":
-        raise ValueError(f"platform {platform!r} is not registered")
-    native_id = _last_path_segment(identity.submitted_url)
+    native_id = _derive_native_id_from_url(identity.submitted_url)
     if native_id is None:
         if content_sha256_fn is None:
             raise ValueError("URL 提不出路径段且未提供内容哈希函数（内容哈希兜底不可用）")
@@ -223,19 +252,41 @@ def register_media_import(
     resource_id: str = row["resource_id"]
     capture_id = new_ulid()
 
-    # ---- 复制（非移动：绝不触碰用户原文件）
+    # ---- Copy atomically without overwriting existing copies or self-copying.
     dest_dir = Path(library_root) / "cache" / "media" / resource_id
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / file_path.name
+    needs_copy = True
+    src_resolved = file_path.resolve()
     if dest.exists():
-        same_content = (
-            dest.stat().st_size == file_path.stat().st_size
-            and sha256_file(dest) == sha256_file(file_path)
-        )
-        if not same_content:
-            dest = dest_dir / f"{file_path.stem}-{capture_id}{file_path.suffix}"
-    shutil.copyfile(file_path, dest)
-    sha, nbytes = sha256_and_size(dest)
+        if dest.resolve() == src_resolved:
+            needs_copy = False
+        else:
+            same_content = (
+                dest.stat().st_size == file_path.stat().st_size
+                and sha256_file(dest) == sha256_file(file_path)
+            )
+            if same_content:
+                needs_copy = False
+            else:
+                dest = dest_dir / f"{file_path.stem}-{capture_id}{file_path.suffix}"
+    if needs_copy:
+        fd, tmp_name = tempfile.mkstemp(prefix=".import-", suffix=".tmp", dir=dest_dir)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copyfile(file_path, tmp_path)
+            src_sha, src_bytes = sha256_and_size(file_path)
+            tmp_sha, tmp_bytes = sha256_and_size(tmp_path)
+            if tmp_sha != src_sha or tmp_bytes != src_bytes:
+                raise OSError("copied media verification mismatch")
+            os.replace(tmp_path, dest)
+            sha, nbytes = tmp_sha, tmp_bytes
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        sha, nbytes = sha256_and_size(dest)
     try:
         cache_rel = dest.resolve().relative_to(Path(library_root).resolve()).as_posix()
     except ValueError:  # 防御：dest 必在库根下；不在则原样记录（如实）

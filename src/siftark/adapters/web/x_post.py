@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import urlencode
 
 import httpx
@@ -32,6 +33,18 @@ class PublicPost:
     documents: ExtractResult
 
 
+def _parse_embed_date(text: str) -> str | None:
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return None
+    for fmt in ("%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
 def fetch_public_post(
     url: str, canonical: str, *, guard: NetworkGuard, transport: httpx.BaseTransport | None
 ) -> PublicPost | None:
@@ -44,7 +57,8 @@ def fetch_public_post(
         max_article_bytes=256 * 1024,
         follow_redirects=False,
     )
-    if reply.truncated or reply.headers.get("content-type", "").split(";")[0] != "application/json":
+    content_type = reply.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if reply.truncated or content_type != "application/json":
         return None
     try:
         data = _Embed.model_validate_json(reply.html)
@@ -74,21 +88,24 @@ def fetch_public_post(
     ):
         return None
     paragraph = tree[0]
-    if any(el.tag not in ("a", "br") for el in paragraph.iterdescendants()):
+    if any(el.tag not in ("a", "br", "span") for el in paragraph.iterdescendants()):
         return None
     for br in paragraph.iter("br"):
         br.tail = "\n" + (br.tail or "")
     text = paragraph.text_content().strip()
     prose = re.sub(r"https?://\S+|pic\.twitter\.com/\S+", "", text).strip()
     if not prose:
+        # Media-only oEmbed carries no pixel bytes; keep returning None so the
+        # job routes to NEEDS_CLIENT (browser clip) per existing contract.
         return None
 
+    published_at = _parse_embed_date(tree[1].text_content())
     author = "@" + profile.rsplit("/", 1)[1]
     headline = " ".join(prose.split())
     article = ExtractedArticle(
         title=f"{author} · {headline[:54]}" + ("…" if len(headline) > 54 else ""),
         author=author,
-        published_at=None,
+        published_at=published_at,
         content_html=data.html,
         content_md=text,
         paragraphs=[text],

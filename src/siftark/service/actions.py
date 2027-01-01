@@ -199,21 +199,34 @@ def _latest_real(jobs: list[JobRow]) -> JobRow | None:
 def _running_job(jobs: list[JobRow]) -> JobRow | None:
     """运行中的**获取**任务（R02-T10：阶段 job 不算——capture 已完成时
     queued 的 summarize/index 不应阻塞 retry/refetch）。"""
-    # Ignore superseded ownerless queues, while genuine older work still owns
-    # its capture even when a newer file was imported in the meantime.
+    # Ignore superseded ownerless queues and stale older non-queued jobs once a
+    # newer capture job has completed, while live-leased jobs still block.
+    now = datetime.now(UTC)
+    saw_completed = False
     for job in reversed(jobs):
-        if job.kind != "capture" or job.state not in RUNNING_STATES:
+        if job.kind != "capture":
             continue
-        if job.state is not JobState.QUEUED:
-            return job
+        if is_duplicate_marker(job.state, job.last_error):
+            continue
+        if job.state is JobState.COMPLETED:
+            saw_completed = True
+            continue
+        if job.state not in RUNNING_STATES:
+            continue
+        has_live_lease = False
         if job.owner and job.lease_expires_at:
             try:
-                if datetime.fromisoformat(
-                    job.lease_expires_at.replace("Z", "+00:00")
-                ) > datetime.now(UTC):
-                    return job
+                has_live_lease = (
+                    datetime.fromisoformat(job.lease_expires_at.replace("Z", "+00:00")) > now
+                )
             except (TypeError, ValueError):
-                pass
+                has_live_lease = False
+        if job.state is JobState.QUEUED:
+            if has_live_lease:
+                return job
+            continue
+        if not saw_completed or has_live_lease:
+            return job
     latest = _latest_real(jobs)
     return latest if latest and latest.state in RUNNING_STATES else None
 
@@ -535,6 +548,9 @@ def regenerate_summary(
     fresh: bool = False,
     auto: bool = False,
     request_gate: Callable[[], None] | None = None,
+    claim_job_id: str | None = None,
+    claim_owner: str | None = None,
+    lease_lost: object | None = None,
 ) -> ActionResult:
     """对指定 capture 重新生成派生摘要（契约 §2.4）。
 
@@ -546,6 +562,8 @@ def regenerate_summary(
     :param provider: LLM provider（orchestrator 语境走 default_llm_provider；
         云端 provider 的 cloud_processing 快照包裹归 orchestrator 挂接层）。
     """
+    from siftark.jobs.queue import LeaseLostError, utc_now_iso
+
     if fresh and auto:
         msg = "fresh 与 auto 互斥：fresh 是显式动作（无预算），auto 是受预算的自动路径"
         raise ValueError(msg)
@@ -598,41 +616,136 @@ def regenerate_summary(
     # ClipService.regenerate_summary 经 _session 短生命周期连接，close
     # 即隐式回滚，无人提交会把计费静默丢掉；本函数管道侧写盘已各自
     # 自 commit，此处自带提交不吞并调用方未决事务。
-    stage_sql = "SELECT job_id FROM jobs WHERE kind='summarize' AND capture_id=? ORDER BY created_at DESC, job_id DESC LIMIT 1"  # noqa: E501
-    stage_job = conn.execute(stage_sql, (capture_id,)).fetchone()
-    stage_job_id: str | None = stage_job["job_id"] if stage_job is not None else None
-    recorder_target: str | None = stage_job_id
+    if claim_job_id is not None:
+        recorder_target: str | None = claim_job_id
+    else:
+        stage_sql = "SELECT job_id FROM jobs WHERE kind='summarize' AND capture_id=? ORDER BY created_at DESC, job_id DESC LIMIT 1"  # noqa: E501
+        stage_job = conn.execute(stage_sql, (capture_id,)).fetchone()
+        recorder_target = stage_job["job_id"] if stage_job is not None else None
     from siftark.summarize.llm import DeepSeekLlmProvider
 
     agent_mode = isinstance(provider, DeepSeekLlmProvider)
+
+    def _lease_is_lost() -> bool:
+        return bool(lease_lost is not None and lease_lost.is_set())
+
+    def _mark_lease_lost() -> None:
+        if lease_lost is not None:
+            lease_lost.set()
+
     if agent_mode and recorder_target:
         from siftark.policy.llm_options import options_for
 
-        conn.execute(
-            "UPDATE jobs SET cost_budget=CASE WHEN cost_calls=0 THEN ? ELSE 8 END "
-            "WHERE job_id=? AND cost_budget IS NULL",
-            (options_for(policy).max_model_calls, recorder_target),
-        )
-        conn.commit()
+        if _lease_is_lost():
+            raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
+        if claim_owner is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                now_iso = utc_now_iso()
+                cur_job = conn.execute(
+                    "SELECT owner, state, lease_expires_at, cost_calls, cost_budget "
+                    "FROM jobs WHERE job_id=?",
+                    (recorder_target,),
+                ).fetchone()
+                if (
+                    cur_job is None
+                    or cur_job["owner"] != claim_owner
+                    or cur_job["state"] != "queued"
+                    or cur_job["lease_expires_at"] is None
+                    or cur_job["lease_expires_at"] < now_iso
+                ):
+                    conn.rollback()
+                    _mark_lease_lost()
+                    raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
+                if cur_job["cost_budget"] is None:
+                    conn.execute(
+                        "UPDATE jobs SET cost_budget=CASE WHEN cost_calls=0 THEN ? ELSE 8 END "
+                        "WHERE job_id=? AND owner=? AND state='queued' "
+                        "AND lease_expires_at IS NOT NULL AND lease_expires_at >= ?",
+                        (
+                            options_for(policy).max_model_calls,
+                            recorder_target,
+                            claim_owner,
+                            now_iso,
+                        ),
+                    )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        else:
+            conn.execute(
+                "UPDATE jobs SET cost_budget=CASE WHEN cost_calls=0 THEN ? ELSE 8 END "
+                "WHERE job_id=? AND cost_budget IS NULL",
+                (options_for(policy).max_model_calls, recorder_target),
+            )
+            conn.commit()
 
     def cost_recorder(n: int) -> None:
+        if _lease_is_lost():
+            raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
         if agent_mode and request_gate is not None:
             request_gate()
         if recorder_target is not None:
-            if agent_mode:
-                current = conn.execute(
-                    "SELECT cost_calls,cost_budget FROM jobs WHERE job_id=?", (recorder_target,)
-                ).fetchone()
-                if current is None or current[0] + n > current[1]:
-                    from siftark.agent.types import AgentError
+            if claim_owner is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    now_iso = utc_now_iso()
+                    cur = conn.execute(
+                        "UPDATE jobs SET cost_calls=cost_calls+?, "
+                        "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                        "WHERE job_id=? AND owner=? AND state='queued' "
+                        "AND lease_expires_at IS NOT NULL AND lease_expires_at >= ? "
+                        "AND (? = 0 OR (cost_budget IS NOT NULL AND cost_calls + ? <= cost_budget))",  # noqa: E501
+                        (
+                            n,
+                            recorder_target,
+                            claim_owner,
+                            now_iso,
+                            1 if agent_mode else 0,
+                            n,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        row_now = conn.execute(
+                            "SELECT owner, state, lease_expires_at FROM jobs WHERE job_id=?",
+                            (recorder_target,),
+                        ).fetchone()
+                        conn.rollback()
+                        if (
+                            row_now is None
+                            or row_now["owner"] != claim_owner
+                            or row_now["state"] != "queued"
+                            or row_now["lease_expires_at"] is None
+                            or row_now["lease_expires_at"] < now_iso
+                        ):
+                            _mark_lease_lost()
+                            raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
+                        from siftark.agent.types import AgentError
 
-                    raise AgentError("budget_exceeded", "本轮 AI 请求达到上限。")
-            conn.execute(
-                "UPDATE jobs SET cost_calls=cost_calls+?, "
-                "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
-                (n, recorder_target),
-            )  # noqa: E501
-            conn.commit()
+                        raise AgentError("budget_exceeded", "本轮 AI 请求达到上限。")
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+            else:
+                if agent_mode:
+                    current = conn.execute(
+                        "SELECT cost_calls,cost_budget FROM jobs WHERE job_id=?",
+                        (recorder_target,),
+                    ).fetchone()
+                    if current is None or current[0] + n > current[1]:
+                        from siftark.agent.types import AgentError
+
+                        raise AgentError("budget_exceeded", "本轮 AI 请求达到上限。")
+                conn.execute(
+                    "UPDATE jobs SET cost_calls=cost_calls+?, "
+                    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
+                    (n, recorder_target),
+                )
+                conn.commit()
 
     llm_cfg = getattr(policy, "llm", None) if policy is not None else None
     outcome = summarize_resource(

@@ -94,6 +94,7 @@ impl Ui<'_, '_> {
         let d = self.d;
         let b = d.book();
         let use_vault = d.nav.features.vault_enabled && d.ai.x_vault;
+        let vault_lbl = self.vault_label();
         let message = if d.chat_ready() {
             b.find(&d.choice().model)
                 .map_or("本机演示".into(), |(p, _)| {
@@ -101,13 +102,13 @@ impl Ui<'_, '_> {
                         "{} 处理问题和{} · {}",
                         p.name,
                         if use_vault && d.ai.notes {
-                            "原文、笔记、X 深度资料"
+                            format!("原文、笔记、{vault_lbl}")
                         } else if use_vault {
-                            "原文、X 深度资料"
+                            format!("原文、{vault_lbl}")
                         } else if d.ai.notes {
-                            "原文、笔记"
+                            "原文、笔记".into()
                         } else {
-                            "原文"
+                            "原文".into()
                         },
                         if d.web {
                             "允许联网"
@@ -206,7 +207,11 @@ impl Ui<'_, '_> {
             .child(fill())
             .when_some(b.find(&c.model), |el, (_, m)| {
                 let used = self.context_parts(m).iter().sum::<usize>();
-                let ratio = used as f64 / m.context as f64;
+                let ratio = if m.context == 0 {
+                    0.0
+                } else {
+                    used as f64 / m.context as f64
+                };
                 let ink = if ratio > 0.85 { p.amber } else { p.muted };
                 el.child(
                     press(
@@ -465,7 +470,7 @@ impl Ui<'_, '_> {
                 if d.nav.features.vault_enabled {
                     choices.push((
                         "x-vault",
-                        "X 深度资料",
+                        self.vault_label(),
                         "允许模型查阅归档中的转写、分镜和仓库资料",
                         b.cloud,
                         d.ai.x_vault,

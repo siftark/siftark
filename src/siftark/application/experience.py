@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -41,10 +40,14 @@ def ai_wait_reason(service: Any) -> tuple[str, str] | None:
     if llm is None:
         return "needs_ai", "正文已保存。设置 AI 后，会自动生成摘要。"
     from siftark.policy.chat import valid_model_id
+    from siftark.policy.secrets import secret_is_available
+    from siftark.summarize.llm import is_local_loopback_llm
 
-    if not valid_model_id(llm.model) or not Path(llm.key_ref).expanduser().is_file():
+    is_local = is_local_loopback_llm(service.policy)
+    key_ok = (is_local and not llm.key_ref) or secret_is_available(llm.key_ref)
+    if not valid_model_id(llm.model) or not key_ok:
         return "needs_ai", "正文已保存。请先完善 AI 设置，摘要会自动继续。"
-    if not service.policy.permissions_default.cloud_processing:
+    if not is_local and not service.policy.permissions_default.cloud_processing:
         return "needs_ai", "正文已保存。请在 AI 设置中允许云端处理，摘要会自动继续。"
     return None
 

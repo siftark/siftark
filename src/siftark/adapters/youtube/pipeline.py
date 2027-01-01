@@ -132,12 +132,116 @@ _LANDINGS: dict[str, tuple[JobState, str]] = {
     "video_removed": (JobState.UNAVAILABLE, "upstream_gone"),
     "geo_blocked": (JobState.UNAVAILABLE, "cdn_refused"),
     "age_restricted": (JobState.UNAVAILABLE, "policy_refused"),
+    "bot_check": (JobState.NEEDS_CLIENT, "needs_client"),
     "rate_limited": (JobState.RETRYABLE_FAILURE, "rate_limited"),
     "network_error": (JobState.RETRYABLE_FAILURE, "network_error"),
     "ytdlp_missing": (JobState.UNAVAILABLE, "internal_error"),
+    "ytdlp_env_broken": (JobState.UNAVAILABLE, "internal_error"),
     "ytdlp_failed": (JobState.RETRYABLE_FAILURE, "internal_error"),
     "subtitle_not_found": (JobState.RETRYABLE_FAILURE, "internal_error"),
 }
+
+
+def _publish_video_capture(
+    conn: sqlite3.Connection,
+    library_root: str | Path,
+    writer: CaptureWriter,
+    manifest: dict[str, Any],
+    *,
+    job_id: str,
+    title: str | None,
+    author: str | None,
+    subtitle_spans: tuple[tuple[int, int, str], ...] = (),
+    origin: str | None = None,
+) -> None:
+    """Write resource manifest with journal rollback so DB failures restore the old manifest."""
+    import json
+    from contextlib import suppress
+
+    from siftark.objects.layout import reject_symlinked_ancestors
+    from siftark.objects.writer import atomic_write_bytes
+    from siftark.service.capture_journal import (
+        ARTICLE_PUBLISH_PENDING_DIR,
+        capture_publish_lock,
+        write_pending_journal,
+    )
+
+    lib_root = Path(library_root)
+    capture_id = manifest["capture_id"]
+    resource_id = manifest["resource_id"]
+    with capture_publish_lock(lib_root):
+        reject_symlinked_ancestors(lib_root, writer.manifest_path)
+        old_manifest_bytes = (
+            writer.manifest_path.read_bytes() if writer.manifest_path.exists() else None
+        )
+        prev_cid: str | None = None
+        if old_manifest_bytes:
+            with suppress(ValueError, json.JSONDecodeError):
+                loaded = json.loads(old_manifest_bytes)
+                if isinstance(loaded, dict) and isinstance(loaded.get("capture_id"), str):
+                    prev_cid = loaded["capture_id"]
+        pending_file = write_pending_journal(
+            lib_root,
+            ARTICLE_PUBLISH_PENDING_DIR,
+            resource_id=resource_id,
+            capture_id=capture_id,
+            previous_capture_id=prev_cid,
+            created_resource=False,
+            old_manifest_bytes=old_manifest_bytes,
+        )
+        try:
+            writer.write_manifest(manifest)
+            writer.finish()
+            register_video_capture(
+                conn,
+                job_id=job_id,
+                manifest=manifest,
+                title=title,
+                author=author,
+                subtitle_spans=subtitle_spans,
+                origin=origin,
+            )
+        except BaseException:
+            import logging
+
+            try:
+                committed = conn.execute(
+                    "SELECT 1 FROM captures WHERE capture_id=?", (capture_id,)
+                ).fetchone()
+                if committed is None and writer.manifest_path.exists():
+                    disk = json.loads(writer.manifest_path.read_bytes())
+                    if disk.get("capture_id") == capture_id:
+                        if old_manifest_bytes is not None:
+                            atomic_write_bytes(writer.manifest_path, old_manifest_bytes)
+                        else:
+                            writer.manifest_path.unlink(missing_ok=True)
+            except Exception as rec_exc:
+                # Leave pending_file on disk so startup/backup recovery completes rollback.
+                logging.getLogger(__name__).warning(
+                    "manifest rollback incomplete for %s (%s); keeping pending journal",
+                    capture_id,
+                    type(rec_exc).__name__,
+                )
+            else:
+                try:
+                    pending_file.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    logging.getLogger(__name__).warning(
+                        "failed to remove pending journal for %s after rollback (%s)",
+                        capture_id,
+                        type(unlink_exc).__name__,
+                    )
+            raise
+        try:
+            pending_file.unlink(missing_ok=True)
+        except OSError as unlink_exc:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "failed to remove pending journal for %s after commit (%s)",
+                capture_id,
+                type(unlink_exc).__name__,
+            )
 
 
 def _adapter_revision(runner: YtDlpRunner) -> str:
@@ -405,12 +509,12 @@ def _capture_metadata_only(
             permissions_json=permissions_json,
             writer=writer,
         )
-        writer.write_manifest(manifest)
-        writer.finish()
-        register_video_capture(
+        _publish_video_capture(
             conn,
+            library_root,
+            writer,
+            manifest,
             job_id=job_id,
-            manifest=manifest,
             title=meta.title,
             author=meta.uploader,
         )
@@ -531,12 +635,12 @@ def _capture_with_subtitle(
             permissions_json=permissions_json,
             writer=writer,
         )
-        writer.write_manifest(manifest)
-        writer.finish()
-        register_video_capture(
+        _publish_video_capture(
             conn,
+            library_root,
+            writer,
+            manifest,
             job_id=job_id,
-            manifest=manifest,
             title=meta.title,
             author=meta.uploader,
             subtitle_spans=tuple((cue.start_ms, cue.end_ms, cue.text) for cue in cues),

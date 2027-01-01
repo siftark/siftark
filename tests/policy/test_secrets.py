@@ -62,3 +62,70 @@ def test_error_message_contains_no_secret_content(secrets_dir):
         read_secret(str(secrets_dir / "missing"), secrets_dir=secrets_dir)
     assert "TOPSECRET-VALUE-XYZ" not in str(excinfo.value)
     assert "sk-test-123456" not in str(excinfo.value)
+
+
+def test_secret_is_available_enforces_default_secrets_dir_confinement(
+    tmp_path, monkeypatch
+):
+    from siftark.policy.secrets import secret_is_available
+
+    sdir = tmp_path / "app-secrets"
+    sdir.mkdir()
+    inside = sdir / "ok"
+    inside.write_text("val", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope", encoding="utf-8")
+    escape_link = sdir / "escape"
+    escape_link.symlink_to(outside)
+
+    monkeypatch.setenv("SIFTARK_SECRETS_DIR", str(sdir))
+    assert secret_is_available(str(inside)) is True
+    assert secret_is_available(str(outside)) is False
+    assert secret_is_available(str(escape_link)) is False
+
+
+def test_macos_keychain_set_uses_stdin_never_argv(monkeypatch):
+    from types import SimpleNamespace
+
+    from siftark.policy import secrets as sec
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sec.sys, "platform", "darwin")
+    monkeypatch.setattr(sec.subprocess, "run", fake_run)
+
+    backend = sec.MacOSKeychainBackend()
+    secret_val = "sk-super-secret-value-999"
+    backend.set("app.siftark.desktop", "openai", secret_val)
+
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd == ["/usr/bin/security", "-i"]
+    assert secret_val not in " ".join(cmd)
+    assert secret_val.encode("utf-8").hex() in kwargs["input"]
+    assert "add-generic-password" in kwargs["input"]
+    assert secret_val not in kwargs["input"]  # hex-encoded on stdin, never plaintext argv
+
+
+def test_secret_is_available_checks_keychain_existence(monkeypatch):
+    from types import SimpleNamespace
+
+    from siftark.policy import secrets as sec
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+
+    monkeypatch.setattr(sec.sys, "platform", "darwin")
+    monkeypatch.setattr(sec.subprocess, "run", fake_run)
+
+    assert sec.secret_is_available("keychain:missing") is False
+    assert seen == [
+        ["/usr/bin/security", "find-generic-password", "-s", sec.KEYCHAIN_SERVICE, "-a", "missing"]
+    ]

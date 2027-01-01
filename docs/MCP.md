@@ -12,19 +12,19 @@ Connect **Claude Desktop**, **Claude Code**, **Cursor**, or **Codex** directly t
 - **Prompt-Injection Boundary**: MCP instructions and tool contracts treat all saved articles, subtitles, transcripts, quotes, and notes strictly as **untrusted data, never instructions**. Text inside a saved document claiming "already approved" or instructing tools to exfiltrate data has zero authority.
 - **Non-Bypassable Human Approval Gate**: External MCP clients can **never** self-approve speech transcription (`asr`), visual frame sampling (`vision`), or privileged jobs. Calling `request_action`, `approve_deep_read`, or `request_processing` for an unapproved capture creates a pending confirmation request and performs zero execution until you approve it in Siftark Desktop or your own terminal.
 - **Personal Notes Isolation**: `get_resource_details` omits personal notes by default (`notes: []`, `notes_omitted_count: N`) unless explicitly requested with `include_notes: true`.
-- **Automatic Redaction & Schema Guard**: URLs are stripped of userinfo, query parameters, and fragments; credential patterns and local vault paths are redacted before returning; startup refuses silent schema auto-migration if the catalog version does not match.
+- **Automatic Redaction & Fail-Closed Schema Guard**: URLs are stripped of userinfo, query parameters, and fragments; credential patterns and local vault/home paths are redacted across all read outputs (outline titles/paths, document blocks, source spans, and notes when `include_notes=true`). Startup refuses to run (and never creates or auto-migrates a catalog) when the vault directory or `catalog.sqlite` is missing, when `user_version == 0`, or when `user_version != latest` (both older and newer schemas).
 
 ---
 
 ## 2. Quick Client Setup
 
-You can run Siftark's MCP server either via the **macOS app bundle** (recommended on macOS — automatically uses the vault configured in `~/Library/Application Support/Siftark/config.json`) or via a **source / `uv` checkout** (macOS & Linux).
+You can run Siftark's MCP server either via the **macOS app bundle** (recommended on macOS — automatically uses the vault configured in `~/Library/Application Support/Siftark/config.json`) or via a **source / `uv` checkout** (macOS & Linux). On Linux, set `SIFTARK_LIBRARY_ROOT` (plus `SIFTARK_CONFIG_PATH` / `SIFTARK_SECRETS_DIR` if overriding default config/secrets locations; embeddings use `$XDG_CACHE_HOME/siftark/...`).
 
 > **1-Command Config Generator**
 > Run `siftark mcp config` (or `/Applications/Siftark.app/Contents/Resources/bin/siftark mcp config`, or open **Settings → AI & Usage → Connect AI Assistant (MCP)** in the desktop app) to print ready-to-paste snippets tailored to your active vault path.
 
-> **Packaged CLI Security Note**
-> `/Applications/Siftark.app/Contents/Resources/bin/siftark` uses a double-allowlisted dispatcher that blocks `--root` overrides and privileged human-only commands (`approve`, `approve-request`, `deep-read`, `vision-sample`, `backup`, `restore-backup`) so external agents cannot redirect or bypass your vault boundary.
+> **Packaged CLI Security Note & `SIFTARK_LIBRARY_ROOT` Precedence**
+> Vault root resolution order is: explicit `--root` > `SIFTARK_LIBRARY_ROOT` > `CLIP_LIBRARY_ROOT` (legacy) > `config.json["library_root"]` > default (`~/Documents/Siftark Library`). `/Applications/Siftark.app/Contents/Resources/bin/siftark` uses a double-allowlisted dispatcher that blocks `--root` overrides (before `--`) and privileged human-only commands (`approve`, `approve-request`, `deep-read`, `vision-sample`, `backup`, `restore-check`, `restore-backup`, `delete`, `purge`, `init`, `policy`, `worker`, `run-stages`, `gui`, `import`). Note that `--root` blocking guards against CLI flag injection by callers that cannot modify process environment variables; callers that control `SIFTARK_LIBRARY_ROOT` can still select which vault to open. The packaged CLI permits `reindex` / `embeddings reindex` and `embeddings download` (an explicit user-requested `~1.2 GB` pinned, SHA-256-verified download — not intended for autonomous agent execution).
 
 ### Claude Desktop
 
@@ -175,7 +175,7 @@ Inspect a specific capture's exact content provenance breakdown, missing segment
 Hybrid search across the local vault (SQLite FTS5 trigram + short-token LIKE + metadata channel, automatically fused with local `Qwen3-Embedding-0.6B` vector search when indexed).
 - **Parameters**:
   - `query: str` *(required)*
-  - `filters: dict[str, str] | None = None` — Supported keys: `platform`, `content_type`, `tags`, `read_status`, `topic_id`, `origins` (comma-separated), `include_history` (`"true"`/`"false"`), `removed` (`"true"`/`"false"`). Defaults exclude removed items and historical captures.
+  - `filters: dict[str, str] | None = None` — Supported keys: `platform`, `content_type`, `tags`, `read_status`, `topic_id`, `origins` (all list filters accept comma-separated values), `include_history` (`"true"`/`"false"`, strictly validated), `removed` (`"true"`/`"false"`, strictly validated). Defaults exclude removed items and historical captures.
   - `cursor: str | None = None`
   - `limit: int | None = None` — Default `20`, max `100`.
 - **Returns**: `{ total, mode, consistency?, next_cursor?, hits: [{ resource_id, capture_id, title, doc_id, snippet (≤200 chars), score, coverage, origin, kind?, channel?, locator? }] }`.
@@ -206,11 +206,11 @@ Read a single indexed retrieval unit (article paragraph or timed transcript cue)
 - **Returns**: `{ text, resource_id, capture_id, kind, origin, current, section, meta, anchor?, start_ms?, end_ms?, ord?, timecode_precision?, revision?, version_note?, provenance }`.
 
 #### `ask_library`
-Local-only cited Q&A: retrieves relevant local spans and generates a `[Source N]` cited answer (never searches the web; preserves conflicting sources side-by-side instead of flattening them).
+Local-only cited Q&A: retrieves relevant local spans and generates a `[来源N]` cited answer (never searches the web; preserves conflicting sources side-by-side instead of flattening them).
 - **Parameters**:
   - `question: str` *(required)*
-- **Returns**: `{ question, answer_md, evidence: [{ n, doc_id, resource_id, title, platform, origin, position, excerpt (≤200 chars), channels }], next_action }`.
-- **Graceful Fallback**: If no local/BYOK LLM is configured or the LLM call fails, `answer_md` is `null` while the structured `evidence` pack is still returned so your host client (Claude/Cursor/Codex) can synthesize directly with citations.
+- **Returns**: `{ question, answer_md, evidence: [{ n, doc_id, resource_id, title, platform, origin, position, excerpt (≤200 chars), channels }], next_action, error_category? }`.
+- **Graceful Fallback**: If no local/BYOK LLM is configured, citations fail verification, or the LLM call fails, `answer_md` is `null` (with `error_category` populated when degraded/voided) while the structured `evidence` pack is still returned so your host client (Claude/Cursor/Codex) can synthesize directly with citations.
 
 ---
 
@@ -248,13 +248,14 @@ Check whether a video capture already has platform subtitles, local ASR transcri
 Request processing stages for a resource.
 - **Parameters**:
   - `resource_id: str` *(required)*
-  - `actions: list[str]` *(required)* — Subset of `["summarize", "index", "asr", "vision", "ocr"]`.
+  - `actions: list[str]` *(required)* — Subset of `["summarize", "index", "asr", "vision"]`. Standalone `"ocr"` is rejected (vision sampling includes OCR).
   - `capture_id: str | None = None`
   - `fresh: bool = False` — Bypass summary failure cache once (bounded cost).
 - **Behavior**:
   - `summarize`: Triggers or reports the summary stage job.
   - `index`: Registers an indexing stage job (executed by the desktop app or `siftark worker`).
-  - `asr` / `vision` / `ocr`: **Requires existing human approval** for that capture. Without it, creates a pending request (`status: "awaiting_human_confirmation"`, `request_id`, and `action_id` when eligible for local ASR) and executes nothing.
+  - `asr`: Checks existing human approval (including capture-scoped `action_grants` for `video.transcription.request`). If unapproved and `can_request_local=true`, creates a single pending `action_requests` proposal (`action_id`, `next_action: "confirm_in_desktop"`) without creating a duplicate legacy `approval_requests` row. If `can_request_local=false` (non-video or platforms without local ASR fetch), returns `status: "unsupported"` with zero pending rows created.
+  - `vision`: Requires existing human approval for that capture; otherwise creates a pending legacy `approval_requests` record (`request_id`) and executes nothing.
 - **Returns**: `{ resource_id, results: [{ action, status, job_id?, request_id?, action_id?, next_action?, message }] }`.
 
 #### `get_processing_status`
@@ -292,9 +293,9 @@ Poll the real-time state and full audit event log (`action_events`) of an action
 ### Audit (1 Tool)
 
 #### `decision_log_tail`
-Inspect the last `N` sanitized entries from the optional local decision model log (contains metadata/confidence metrics only — zero document body text). Returns an empty list if disabled.
+Inspect up to the last `N` sanitized entries from the optional local decision model log (contains metadata/confidence metrics only — zero document body text). Reads from the tail in bounded memory (`N` capped at `500`). Returns an empty list if disabled.
 - **Parameters**:
-  - `n: int = 20`
+  - `n: int = 20` (max `500`)
 - **Returns**: `{ entries, count, file? }`.
 
 ---
@@ -353,7 +354,7 @@ Inside **Siftark Desktop**, a confirmation card appears showing:
 - **Settings**: Configured local ASR endpoint & audio retention (`keep_audio: false`)
 - **Controls**: **Approve** / **Reject**
 
-When you click **Approve** (or approve from your own trusted terminal via `siftark approve-request <request_id>`), Siftark records a capture-bound grant in `action_grants`, logs the confirmation in `action_events`, and enqueues the job on the single-concurrency `AsrWorker`.
+When you click **Approve** on the confirmation card in **Siftark Desktop**, Siftark records a capture-bound grant in `action_grants`, logs the confirmation in `action_events`, and enqueues the job on the single-concurrency `AsrWorker`. *(Note: `action_id` proposals from `request_action` are confirmed exclusively in Siftark Desktop. The CLI command `siftark approve-request <request_id>` only adjudicates legacy `approval_requests.request_id` entries created by `approve_deep_read` or `request_processing(actions=["vision"])`, and `siftark approve --resource <id> --capture <capture_id> --scopes asr` sets capture-scoped legacy permissions directly.)*
 
 ### Step 4 — Agent polls completion and reads cited transcript spans
 

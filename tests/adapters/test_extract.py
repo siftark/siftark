@@ -167,3 +167,57 @@ class TestParagraphs:
         )
         assert f"![无题图]({img})" in no_title.content_md
         assert f'![无题图]({img} "' not in no_title.content_md  # 无 title 不虚构
+
+    def test_li_with_p_and_pre_preserves_content(self):
+        """ADAPT-BUG-02: <p> and <pre> children inside <li> must not be dropped."""
+        import lxml.html
+
+        from siftark.adapters.web.extract import _render_children
+
+        html = (
+            "<div><ul>"
+            "<li><p>First list item wrapped in a paragraph tag with useful details.</p></li>"
+            "<li><p>Second item with code sample.</p><pre><code>print(1)</code></pre></li>"
+            "<li>Plain third item with regular inline text content.</li>"
+            "</ul></div>"
+        )
+        md = _render_children(lxml.html.fromstring(html), URL)
+        assert "- First list item wrapped in a paragraph tag with useful details." in md
+        assert "- Second item with code sample." in md
+        assert "print(1)" in md
+        assert "- Plain third item with regular inline text content." in md
+
+    def test_nested_fence_br_in_pre_and_nested_table(self):
+        """ADAPT-BUG-15: dynamic fence length, <br> -> newline, no nested table row hoisting."""
+        import lxml.html
+
+        from siftark.adapters.web.extract import _render_children
+
+        html = (
+            "<div>"
+            "<pre><code>```md\nhello\n```</code></pre>"
+            "<pre>line1<br/>line2<br/>line3</pre>"
+            "<table><tr><th>K</th><th>V</th></tr>"
+            "<tr><td>outer</td><td><table><tr><td>inner1</td></tr></table></td></tr>"
+            "</table></div>"
+        )
+        md = _render_children(lxml.html.fromstring(html), URL)
+        assert "````\n```md\nhello\n```\n````" in md
+        assert "line1\nline2\nline3" in md
+        table_lines = [line for line in md.splitlines() if line.startswith("|")]
+        assert len(table_lines) == 3  # header + sep + 1 outer row (inner row not hoisted)
+        assert "inner1" in table_lines[2]
+
+    def test_empty_html_and_relative_embed_resolution(self):
+        """ADAPT-BUG-24: empty HTML never crashes; relative embeds resolve against page URL."""
+        empty = extract_article("", URL)
+        assert empty.title == "" and empty.content_md == "" and empty.paragraphs == []
+        html = (
+            "<html><head><title>t</title></head><body><article>"
+            "<p>Long enough article text to make readability keep the container while "
+            "dropping the non-video iframe below so fallback recovery resolves it.</p>"
+            '<iframe src="/embed/demo-player"></iframe>'
+            "</article></body></html>"
+        )
+        md = extract_article(html, "https://blog.example.com/posts/1").content_md
+        assert "<!-- embedded media: https://blog.example.com/embed/demo-player -->" in md

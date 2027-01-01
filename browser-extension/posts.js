@@ -3,13 +3,24 @@
 globalThis.JianPosts = (() => {
   const article = 'article[data-testid="tweet"]';
   const quoted = '[data-testid="quoteTweet"],[data-testid="card.wrapper"],[role="link"]:not(a)';
-  const status = /^\/([A-Za-z0-9_]{1,15})\/status\/([1-9][0-9]{0,19})\/?$/;
+  const X_HOSTS = new Set([
+    "x.com", "www.x.com", "mobile.x.com", "pro.x.com",
+    "twitter.com", "www.twitter.com", "mobile.twitter.com",
+  ]);
+  function isXHost(hostname) {
+    return typeof hostname === "string" && X_HOSTS.has(hostname.toLowerCase().replace(/\.$/, ""));
+  }
+
+  const status = /^\/(?:(i\/web)|([A-Za-z0-9_]{1,15}))\/status\/([1-9][0-9]{0,19})(?:\/(?:photo|video)\/[1-9][0-9]*)?\/?$/;
   function permalink(input) {
     try {
       const url = new URL(input, "https://x.com");
-      if (url.origin !== "https://x.com" || url.username || url.password) return "";
+      if (url.protocol !== "https:" || !isXHost(url.hostname) ||
+          url.username || url.password || (url.port && url.port !== "443")) return "";
       const match = status.exec(url.pathname);
-      return match ? "https://x.com/" + match[1] + "/status/" + match[2] : "";
+      if (!match) return "";
+      const handle = match[1] ? "i" : match[2];
+      return "https://x.com/" + handle + "/status/" + match[3];
     } catch { return ""; }
   }
 
@@ -105,23 +116,38 @@ globalThis.JianPosts = (() => {
 
   // /i/history is shared by several X views. A URL alone cannot authorize a scan.
   function bookmarkRoute(href) {
-    const url = new URL(href);
-    if (url.origin !== "https://x.com" || url.username || url.password) return "";
-    if (/^\/i\/bookmarks(?:\/\d+)?\/?$/.test(url.pathname)) return "bookmarks";
-    return /^\/i\/history\/?$/.test(url.pathname) ? "history" : "";
+    try {
+      const url = new URL(href);
+      if (url.protocol !== "https:" || !isXHost(url.hostname) ||
+          url.username || url.password || (url.port && url.port !== "443")) return "";
+      if (/^\/i\/bookmarks(?:\/\d+)?\/?$/.test(url.pathname)) return "bookmarks";
+      return /^\/i\/history\/?$/.test(url.pathname) ? "history" : "";
+    } catch { return ""; }
   }
 
+  const BOOKMARK_LABEL_RE = /^(书签|書籤|Bookmarks|ブックマーク|북마크|Signets|Marcadores|Lesezeichen|Segnalibri|Favoritos|Закладки|Yer işaretleri|Penanda|Markah|Đánh dấu|บุ๊กมาร์ก|बुकमार्क|الإشارات المرجعية|סימניות|Zakładki|Bladwijzers|Bokmärken|Bogmærker|Kirjanmerkit|Σελιδοδείκτες)$/i;
   function onBookmarks() {
     const route = bookmarkRoute(location.href);
     if (route !== "history") return route === "bookmarks";
     const tab = document.querySelector('[role="tablist"] a[role="tab"][aria-selected="true"]');
-    if (!tab || bookmarkRoute(tab.href || "about:blank") !== "history") return false;
-    const label = tab.textContent.trim();
-    if (!/^(书签|書籤|Bookmarks|ブックマーク)$/i.test(label)) return false;
-    return [...document.querySelectorAll('h1[role="heading"]')].some(
-      heading => heading.textContent.trim() === label &&
-        !heading.closest('article, aside, [hidden], [aria-hidden="true"]')
-    );
+    if (!tab) return false;
+    const tabRoute = bookmarkRoute(tab.href || "about:blank");
+    if (tabRoute !== "history" && tabRoute !== "bookmarks") return false;
+    const textLabel = (tab.textContent || "").trim();
+    const ariaLabel = (tab.getAttribute("aria-label") || "").trim();
+    const matchedLabel = BOOKMARK_LABEL_RE.test(textLabel)
+      ? textLabel
+      : (BOOKMARK_LABEL_RE.test(ariaLabel) ? ariaLabel : "");
+    if (!matchedLabel) {
+      return tabRoute === "bookmarks" || tab.getAttribute("data-testid") === "bookmarks";
+    }
+    return [...document.querySelectorAll('h1[role="heading"]')].some(heading => {
+      if (heading.closest('article, aside, [hidden], [aria-hidden="true"]')) return false;
+      const hText = (heading.textContent || "").trim();
+      const hAria = (heading.getAttribute("aria-label") || "").trim();
+      return hText === matchedLabel || hAria === matchedLabel ||
+        BOOKMARK_LABEL_RE.test(hText) || BOOKMARK_LABEL_RE.test(hAria);
+    });
   }
 
   const tweetIdRe = /^[1-9][0-9]{0,19}$/;
@@ -165,15 +191,27 @@ globalThis.JianPosts = (() => {
     return Boolean(node && node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
   }
 
-  function parseQuote(card) {
-    const q = [...card.querySelectorAll('[data-testid="quoteTweet"]')].find(el => el.closest(article) === card)
+  function findQuoteElement(card) {
+    return [...card.querySelectorAll('[data-testid="quoteTweet"]')].find(el => el.closest(article) === card)
       || [...card.querySelectorAll('[role="link"]:not(a)')].find(el =>
         el.closest(article) === card &&
         el.querySelector('[data-testid="User-Name"],[data-testid="UserName"]') &&
-        el.querySelector('[data-testid="tweetText"]'));
+        el.querySelector('[data-testid="tweetText"], [data-testid="tweetPhoto"] img[src]'))
+      || null;
+  }
+
+  function parseQuote(card) {
+    const q = findQuoteElement(card);
     if (!q || !isVisibleNode(q)) return null;
     const textEl = q.querySelector('[data-testid="tweetText"]');
-    const text = textEl ? visibleText(textEl) : "";
+    const rawText = textEl ? visibleText(textEl) : "";
+    const photos = [];
+    for (const img of q.querySelectorAll('[data-testid="tweetPhoto"] img[src]')) {
+      if (!isVisibleNode(img)) continue;
+      const src = allowedMediaUrl(img.src);
+      if (src) photos.push(src);
+    }
+    const text = rawText || (photos.length ? "[图片]" : "");
     if (!text) return null;
     let url = "";
     let id = "";
@@ -190,12 +228,6 @@ globalThis.JianPosts = (() => {
     }
     const {handle: domHandle, authorName} = authorInfo(q, card);
     const handle = handleRe.test(urlHandle) ? urlHandle : (handleRe.test(domHandle) ? domHandle : "");
-    const photos = [];
-    for (const img of q.querySelectorAll('[data-testid="tweetPhoto"] img[src]')) {
-      if (!isVisibleNode(img)) continue;
-      const src = allowedMediaUrl(img.src);
-      if (src) photos.push(src);
-    }
     const truncated = text.length > 30000;
     return {
       quote: {id: tweetIdRe.test(id) ? id : "", url, handle: handleRe.test(handle) ? handle : "", author_name: authorName, text: text.slice(0, 30000)},
@@ -239,12 +271,13 @@ globalThis.JianPosts = (() => {
 
   function isThreadStop(node) {
     if (!node) return false;
-    const stopRe = /^(Discover more|发现更多|More replies|更多回复|Show probable spam|显示可能垃圾内容)/i;
+    const stopRe = /^(Discover more|发现更多|More replies|更多回复|Show probable spam|显示可能垃圾内容|Show additional replies|显示更多回复)$/i;
     if (!node.querySelector?.(article)) {
+      if (node.closest?.("button, [role=button], a, article")) return false;
       return stopRe.test((node.textContent || "").trim());
     }
-    for (const el of node.querySelectorAll('[role="heading"], span')) {
-      if (el.closest(article)) continue;
+    for (const el of node.querySelectorAll('[role="heading"], h2, h3')) {
+      if (el.closest(article) || el.closest("button, [role=button], a")) continue;
       if (stopRe.test((el.textContent || "").trim())) return true;
     }
     return false;
@@ -261,11 +294,7 @@ globalThis.JianPosts = (() => {
     if (!handle || !tweetIdRe.test(id)) return null;
     const expanded = !button(card, "tweet-text-show-more-link");
     const mainText = textOf(card);
-    const quoteEl = [...card.querySelectorAll('[data-testid="quoteTweet"]')].find(el => el.closest(article) === card)
-      || [...card.querySelectorAll('[role="link"]:not(a)')].find(el =>
-        el.closest(article) === card &&
-        el.querySelector('[data-testid="User-Name"],[data-testid="UserName"]') &&
-        el.querySelector('[data-testid="tweetText"]')) || null;
+    const quoteEl = findQuoteElement(card);
     const parsedQuote = parseQuote(card);
     const mainMedia = mediaFromCard(card, id, quoteEl);
     let hasVideo = mainMedia.hasVideo;
@@ -363,6 +392,12 @@ globalThis.JianPosts = (() => {
 
   function loadedBookmarks(pick) {
     if (!onBookmarks()) return [];
+    const offset = Number.isInteger(pick?.offset) && pick.offset > 0 ? pick.offset : 0;
+    const hasExplicitUrls = Array.isArray(pick?.urls) && pick.urls.length > 0;
+    const limit = Number.isInteger(pick?.limit) && pick.limit > 0
+      ? Math.min(200, pick.limit)
+      : (hasExplicitUrls ? pick.urls.length : (pick?.idsOnly ? 20 : 100));
+    const targetEnd = offset + limit;
     const posts = new Map();
     for (const card of document.querySelectorAll(article)) {
       if (card.closest('aside,[role="complementary"],[data-testid="sidebarColumn"]') ||
@@ -370,9 +405,10 @@ globalThis.JianPosts = (() => {
           !button(card, "removeBookmark") || button(card, "bookmark")) continue;
       const url = urlOf(card);
       if (!url) continue;
-      if (!pick) posts.set(url, {url, preview: textOf(card).slice(0, 84)});
-      else if (pick.idsOnly) posts.set(url, {url});
-      else if (pick.urls.includes(url)) {
+      if (!pick || pick.idsOnly || pick.urls === undefined) {
+        if (pick?.idsOnly) posts.set(url, {url});
+        else posts.set(url, {url, preview: textOf(card).slice(0, 84)});
+      } else if (pick.urls.includes(url)) {
         if (pick.rich) {
           const snapshot = snapshotOf(card, {scope: "card"});
           posts.set(url, snapshot ? {url, snapshot} : {url, text: pick.visibleOnly ? textOf(card) : ""});
@@ -380,9 +416,10 @@ globalThis.JianPosts = (() => {
           posts.set(url, {url, text: pick.visibleOnly ? textOf(card) : ""});
         }
       }
-      if (posts.size === 20) break;
+      if (!hasExplicitUrls && posts.size >= targetEnd) break;
     }
-    return [...posts.values()];
+    const items = [...posts.values()];
+    return hasExplicitUrls ? items : items.slice(offset, targetEnd);
   }
-  return { article, permalink, urlOf, button, ownsText, textOf, snapshotOf, bookmarkRoute, onBookmarks, loadedBookmarks };
+  return { article, isXHost, permalink, urlOf, button, ownsText, textOf, snapshotOf, bookmarkRoute, onBookmarks, loadedBookmarks };
 })();

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 import urllib.error
 import urllib.request
@@ -20,15 +21,30 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from siftark.policy.chat import is_loopback_http_url
 from siftark.policy.local_decision_model import LocalDecisionModelOptions
 
 _LOG = logging.getLogger(__name__)
 
 DECISION_LOG_DIR_NAME = "decisions"  # library/jobs/decisions/<date>.jsonl
+_MAX_DECISION_RESPONSE_BYTES = 64 * 1024
 
 
 class DecisionClientError(Exception):
     """决策模型不可达或应答非法时上抛，调用侧统一按"模型缺席"处理。"""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on any HTTP redirect so loopback-only requests never hop elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        raise DecisionClientError(f"local decision model redirect forbidden ({code})")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _state_sha256(state: str) -> str:
@@ -121,22 +137,30 @@ class LocalDecisionClient:
         自动化 ≥ conf ≥ 0.7 ≈ |p−0.5| ≥ 0.35 ⇒ p ≤ 0.15 或 ≥ 0.85。再加
         p<0.25 限制就只剩"p 极低且模型自评自信"这一最干净子集。
         """
+        base_url = self._options.base_url.strip().rstrip("/")
+        if not is_loopback_http_url(base_url):
+            raise DecisionClientError("local decision model base_url must be loopback")
         body = {
             "state": state,
             "questions": {question_id: {"type": "noul", "instructions": instructions}},
         }
         req = urllib.request.Request(
-            f"{self._options.base_url}/v1/systemone",
+            f"{base_url}/v1/systemone",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
             headers={"content-type": "application/json"},
             method="POST",
         )
         t0 = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self._timeout_s) as resp:
                 if resp.status != 200:
                     raise DecisionClientError(f"local decision model http {resp.status}")
-                payload = json.loads(resp.read().decode("utf-8"))
+                raw = resp.read(_MAX_DECISION_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_DECISION_RESPONSE_BYTES:
+                    raise DecisionClientError("local decision model response too large")
+                payload = json.loads(raw.decode("utf-8"))
+        except DecisionClientError:
+            raise
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             raise DecisionClientError(
                 f"local decision model unreachable: {type(exc).__name__}"
@@ -146,9 +170,14 @@ class LocalDecisionClient:
             answer = payload["answers"][question_id]
             if answer.get("type") != "noul":
                 raise DecisionClientError(f"unexpected answer type: {answer.get('type')!r}")
-            p_true = float(answer["noul"])
+            raw_prob = answer["noul"]
+            if isinstance(raw_prob, bool):
+                raise ValueError("bool probability")
+            p_true = float(raw_prob)
         except (KeyError, TypeError, ValueError) as exc:
             raise DecisionClientError(f"malformed decision response: {type(exc).__name__}") from exc
+        if not math.isfinite(p_true) or not (0.0 <= p_true <= 1.0):
+            raise DecisionClientError("decision probability out of [0, 1] bounds")
         confidence = abs(p_true - 0.5) * 2.0
         # R12 spike 实测判定：只把“最干净子集”标记为自动可跳过
         automatable = confidence >= self._options.confidence_threshold and p_true < 0.25

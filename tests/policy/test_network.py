@@ -52,27 +52,45 @@ class TestFetchExternal:
 
     def test_public_ipv6_literal_allowed(self):
         guard = _guard(resolver=_forbid_resolution)
-        guard.check_url("http://[2001:db8::1]/file", "fetch_external")
+        guard.check_url("http://[2606:2800:220:1:248:1893:25c8:1946]/file", "fetch_external")
 
     @pytest.mark.parametrize(
         "url",
         [
             "http://127.0.0.1/x",
             "http://127.8.9.10/x",
+            "http://127.0.0.1./x",
             "http://0.0.0.0/x",
             "http://10.0.0.1/x",
+            "http://100.64.0.1/x",
+            "http://100.127.255.254/x",
             "http://172.16.0.5/x",
             "http://172.31.255.254/x",
+            "http://192.0.2.1/x",
             "http://192.168.1.1/x",
+            "http://198.18.0.1/x",
+            "http://224.0.0.1/x",
+            "http://240.0.0.1/x",
+            "http://255.255.255.255/x",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::1]:8000/x",
             "http://[::]/x",
             "http://[fc00::12]/x",
             "http://[fe80::1]/x",
+            "http://[ff02::1]/x",
+            "http://[2001:db8::1]/x",
+            "http://[2001::1]/x",
+            "http://[2002:7f00:0001::]/x",
+            "http://[64:ff9b::127.0.0.1]/x",
+            "http://[64:ff9b::169.254.169.254]/x",
+            "http://[64:ff9b:1::1]/x",
             "http://[::ffff:10.0.0.1]/x",
+            "http://[::ffff:100.64.0.1]/x",
             "http://[::ffff:127.0.0.1]/x",
             "http://localhost:8000/x",
+            "http://localhost./x",
             "http://api.localhost/x",
+            "http://api.localhost./x",
         ],
     )
     def test_internal_targets_denied_without_resolution(self, url):
@@ -316,3 +334,64 @@ class TestIpv4AlternateForms:
             assert value is not None, form
             ours = socket.inet_ntoa(value.to_bytes(4, "big"))
             assert ours == socket.inet_ntoa(inet_aton(form)), form
+
+    @pytest.mark.parametrize("bad", ["+127.0.0.1", "1_27.0.0.1", "0x+7f.0.0.1", "0x7_f.0.0.1"])
+    def test_inet_aton_rejects_signs_and_underscores(self, bad):
+        assert _inet_aton_value(bad) is None
+
+
+class TestAllowlistAndPinnedHelpers:
+    @pytest.mark.parametrize(
+        "entry,target",
+        [
+            ("http://169.254.169.254:80", "http://169.254.169.254/latest/meta-data"),
+            ("http://192.168.1.1:8000", "http://192.168.1.1:8000/v1"),
+            ("http://93.184.216.34:8000", "http://93.184.216.34:8000/v1"),
+            ("http://100.64.0.1:8000", "http://100.64.0.1:8000/v1"),
+        ],
+    )
+    def test_non_loopback_allowlist_entries_ignored(self, entry, target):
+        guard = _guard(allowlist=(entry,), resolver=_forbid_resolution)
+        with pytest.raises(NetworkForbidden):
+            guard.check_url(target, "local_model")
+
+    def test_resolve_public_ips_rejects_nat64_and_trailing_dot_localhost(self):
+        guard = _guard(resolver=_forbid_resolution)
+        for host in ("64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::1", "localhost."):
+            with pytest.raises(NetworkForbidden) as excinfo:
+                guard.resolve_public_ips(host, f"http://{host}/")
+            assert excinfo.value.category == "internal_target"
+
+    def test_make_pinned_client_disables_env_and_blocks_internal_redirect(self):
+        import httpx
+
+        from siftark.policy.network import (
+            PinnedHttpTransport,
+            ResponseTooLarge,
+            make_pinned_client,
+            read_bounded_bytes,
+        )
+
+        guard = _guard(resolver=_resolver_returning(PUBLIC_IP))
+        with make_pinned_client(guard, timeout=5.0, headers={"X-Test": "1"}) as client:
+            assert client._trust_env is False
+            assert isinstance(client._transport, PinnedHttpTransport)
+            with pytest.raises(NetworkForbidden) as excinfo:
+                client.get("http://100.64.0.1/secret")
+            assert excinfo.value.category == "internal_target"
+
+        ok = httpx.Response(200, content=b"hello", headers={"Content-Length": "5"})
+        assert read_bounded_bytes(ok, 10, label="body") == b"hello"
+
+        big_cl = httpx.Response(200, content=b"abcdef", headers={"Content-Length": "6"})
+        with pytest.raises(ResponseTooLarge):
+            read_bounded_bytes(big_cl, 5, label="body")
+
+        class _Chunked(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"abc"
+                yield b"def"
+
+        big_stream = httpx.Response(200, stream=_Chunked())
+        with pytest.raises(ResponseTooLarge):
+            read_bounded_bytes(big_stream, 5, label="stream")

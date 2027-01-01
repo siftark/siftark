@@ -52,7 +52,12 @@ import httpx
 from siftark.adapters.web.fetch import USER_AGENT, _redirect_guard_hook
 from siftark.catalog import connect as catalog_connect
 from siftark.jobs.ulid import new_ulid
-from siftark.policy.network import FETCH_EXTERNAL, NetworkForbidden, NetworkGuard
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    NetworkForbidden,
+    NetworkGuard,
+    make_pinned_client,
+)
 
 if TYPE_CHECKING:  # 仅类型标注；运行期不 import orchestrator（避免重链）
     from siftark.service.orchestrator import ClipService
@@ -231,13 +236,23 @@ def _probe(
     current = url
     chain: list[str] = []
     terminal_method = "head"
-    with httpx.Client(
-        transport=service.transport,
-        follow_redirects=False,
-        timeout=_TIMEOUT_S,
-        headers={"User-Agent": USER_AGENT},
-        event_hooks={"request": [_redirect_guard_hook(guard)]},
-    ) as client:
+    if service.transport is not None:
+        client_ctx = httpx.Client(
+            transport=service.transport,
+            follow_redirects=False,
+            timeout=_TIMEOUT_S,
+            trust_env=False,
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+            event_hooks={"request": [_redirect_guard_hook(guard)]},
+        )
+    else:
+        client_ctx = make_pinned_client(
+            guard,
+            timeout=_TIMEOUT_S,
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+            follow_redirects=False,
+        )
+    with client_ctx as client:
         for _hop in range(MAX_REDIRECT_HOPS + 1):
             try:
                 # 逐跳显式闸门（事件钩子同检查为双保险；拒绝即 policy_refused）

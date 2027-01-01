@@ -40,6 +40,8 @@ pub struct Features {
     #[serde(default)]
     pub vault_enabled: bool,
     #[serde(default)]
+    pub vault_label: String,
+    #[serde(default)]
     pub vault_workbench_prefix: Option<String>,
     #[serde(default)]
     pub external_url_prefixes: Vec<String>,
@@ -71,7 +73,6 @@ pub struct Nav {
     pub chats: Vec<Link>,
     pub model: String,
     pub ai_ready: bool,
-    #[allow(dead_code)]
     #[serde(default)]
     pub pending_actions_count: usize,
     pub connections: Option<Connections>,
@@ -675,10 +676,26 @@ pub struct Day {
     pub requests: u64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PriceRow {
+    pub provider: String,
+    pub model: String,
+    pub currency: String,
+    pub input_per_million: Option<String>,
+    pub output_per_million: Option<String>,
+    pub cache_per_million: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct Usage {
     pub config: Option<ModelStatus>,
     pub currency: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub default_timezone: String,
+    #[serde(default)]
+    pub prices: Vec<PriceRow>,
     pub trend: Vec<Day>,
     pub summary: Counts,
     pub days: u32,
@@ -901,6 +918,24 @@ pub struct McpConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct EmbeddingJob {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub percent: u32,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct EmbeddingStatus {
     #[serde(default)]
     pub installed: bool,
@@ -914,9 +949,27 @@ pub struct EmbeddingStatus {
     #[serde(default)]
     pub size_mb: f64,
     #[serde(default)]
+    pub approx_size_label: String,
+    #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub job: EmbeddingJob,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SearchSettings {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub searxng_url: String,
+    #[serde(default)]
+    pub has_key: bool,
+    #[serde(default)]
+    pub key_source: String,
+    #[serde(default)]
+    pub env_var: String,
 }
 
 #[derive(Deserialize)]

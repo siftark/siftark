@@ -57,7 +57,7 @@ impl Ui<'_, '_> {
             Route::History(..) => "全部对话".into(),
             Route::Capture => "新建收藏".into(),
             Route::Inbox(_) => "订阅收件".into(),
-            Route::Vault(..) => "X 深度资料".into(),
+            Route::Vault(..) => self.vault_label().to_owned(),
             Route::Browser(..) => "浏览器剪藏".into(),
             Route::Updates(_) => "合并收件".into(),
             Route::Batch => "批量收藏".into(),
@@ -197,9 +197,28 @@ impl Ui<'_, '_> {
                         "activity",
                         "activity",
                         "整理进度",
-                        None,
+                        (nav.pending_actions_count > 0).then_some(nav.pending_actions_count),
                         Route::Activity(1),
                     ))
+                    .when(nav.pending_actions_count > 0, |e| {
+                        e.child(
+                            press("pending-badge-banner", Act::Go(Route::Activity(1)), self.cx)
+                                .mx(px(4.))
+                                .px(px(9.))
+                                .py(px(5.))
+                                .rounded(px(8.))
+                                .bg(rgb(p.wash))
+                                .hover(move |s| s.opacity(0.88))
+                                .child(
+                                    type_size(11.5, p.accent)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(format!(
+                                            "{} 项操作待确认 →",
+                                            nav.pending_actions_count
+                                        )),
+                                ),
+                        )
+                    })
                     .when(!nav.sources.is_empty(), |e| {
                         e.child(
                             row()
@@ -241,7 +260,11 @@ impl Ui<'_, '_> {
                                     type_size(13., if active { p.text } else { p.ink })
                                         .flex_1()
                                         .truncate()
-                                        .child(s.title.clone())
+                                        .child(if s.id == "x" && s.title == "X" {
+                                            "动态帖".to_owned()
+                                        } else {
+                                            s.title.clone()
+                                        })
                                         .when(active, |e| e.font_weight(FontWeight::MEDIUM)),
                                 )
                                 .child(
@@ -333,13 +356,37 @@ impl Ui<'_, '_> {
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .flex_shrink_0()
-                    .child(fill().child(self.nav_row(
-                        "usage",
-                        "chart-no-axes-column",
-                        "AI 与用量",
-                        None,
-                        Route::Settings(30),
-                    )))
+                    .child(fill().child({
+                        let active = matches!(&self.d.route, Route::Settings(_));
+                        press("usage", Act::OpenSettings(AiTab::Usage), self.cx)
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .h(px(35.))
+                            .flex_shrink_0()
+                            .gap(px(10.))
+                            .px(px(10.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .when(active, |e| {
+                                e.bg(rgb(if p.dark { p.hover } else { p.paper }))
+                                    .border_color(rgb(p.line))
+                            })
+                            .when(!active, |e| e.hover(move |s| s.bg(rgb(p.hover))))
+                            .child(glyph(
+                                "chart-no-axes-column",
+                                16.,
+                                if active { p.text } else { p.muted },
+                            ))
+                            .child(
+                                type_size(13.5, if active { p.text } else { p.ink })
+                                    .flex_1()
+                                    .truncate()
+                                    .child("AI 与用量")
+                                    .when(active, |e| e.font_weight(FontWeight::MEDIUM)),
+                            )
+                    }))
                     .child(self.icon(
                         "appearance",
                         if p.dark { "sun" } else { "moon" },

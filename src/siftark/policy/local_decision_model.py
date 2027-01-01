@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from siftark.policy.chat import is_loopback_http_url
+
 
 class LocalDecisionModelOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
@@ -37,14 +39,10 @@ class LocalDecisionModelOptions(BaseModel):
     @classmethod
     def loopback_only(cls, v: str) -> str:
         """只允许回环地址（铁律 5：本地服务仅回环；模型推理也应如此）。"""
-        lowered = v.lower().strip()
-        if not (
-            lowered.startswith("http://127.0.0.1")
-            or lowered.startswith("http://localhost")
-            or lowered.startswith("http://[::1]")
-        ):
+        cleaned = v.strip()
+        if not is_loopback_http_url(cleaned):
             raise ValueError(f"local_decision_model.base_url must be loopback, got {v!r}")
-        return v
+        return cleaned.rstrip("/")
 
 
 __all__ = ["LocalDecisionModelOptions"]

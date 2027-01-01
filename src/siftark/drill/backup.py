@@ -70,16 +70,25 @@ def backup_library(root: Path, dest: Path) -> BackupReport:
         raise FileNotFoundError(f"库根缺 catalog.sqlite（不是有效库根）: {root}")
     if dest.exists():
         raise FileExistsError(f"备份目标已存在（不覆盖）: {dest}")
+    root_resolved = root.resolve()
+    dest_resolved = dest.resolve()
+    if dest_resolved == root_resolved or dest_resolved.is_relative_to(root_resolved):
+        raise ValueError(f"备份目标不能位于库根内: {dest}")
 
     checkpoint_wal(catalog)
     start = time.monotonic_ns()
     dest.mkdir(parents=True)
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
-        if entry.name in EXCLUDED_TOP_DIRS and entry.is_dir() and not entry.is_symlink():
+        if entry.is_symlink():
+            raise ValueError(f"备份源包含符号链接（拒绝跟随）: {entry.name}")
+        if entry.name in EXCLUDED_TOP_DIRS and entry.is_dir():
             continue
         target = dest / entry.name
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.copytree(entry, target)
+        if entry.is_dir():
+            for node in entry.rglob("*"):
+                if node.is_symlink():
+                    raise ValueError(f"备份源包含符号链接（拒绝跟随）: {node.relative_to(root)}")
+            shutil.copytree(entry, target, symlinks=True)
         else:
             shutil.copy2(entry, target)
 

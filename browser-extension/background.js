@@ -1,7 +1,7 @@
 import "./posts.js";
-import {matchCollector} from "./collectors.js";
+import {matchCollector, metaSelectorsFor} from "./collectors.js";
 import {readRichPage, readTab} from "./capture.js";
-import {allowedUrl, canonicalizeClipUrl} from "./validation.js";
+import {allowedUrl, canonicalizeClipUrl, samePageUrl} from "./validation.js";
 import {drain, enqueue, installBookmarks, native, overview, record, switchSync} from "./outbox.js";
 
 chrome.runtime.onInstalled.addListener(async ({reason}) => {
@@ -26,7 +26,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     return enqueue([{mode: "link", url: canonicalizeClipUrl(info.linkUrl)}]);
   }
   const selection = info.menuItemId === "selection";
-  const isX = new URL(safePageUrl).hostname === "x.com";
+  const isX = JianPosts.isXHost(new URL(safePageUrl).hostname);
   if (selection && !isX) {
     return enqueue([{mode: "selection", url: safePageUrl, title: tab.title?.slice(0, 300),
       text: info.selectionText || ""}]);
@@ -47,7 +47,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
           func: (g, m) => globalThis[g]?.[m]?.(),
           args: [readGlobal, col.readMethod],
         });
-        if (!res?.result?.url || canonicalizeClipUrl(res.result.url) !== safePageUrl) {
+        if (!res?.result?.url || !samePageUrl(res.result.url, info.pageUrl)) {
           return record("unsupported");
         }
         if (res.result.error) return record(res.result.error);
@@ -57,16 +57,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const [page] = await chrome.scripting.executeScript({
         target: {tabId: tab.id},
         func: readRichPage,
-        args: [col?.metaSelectors || null],
+        args: [metaSelectorsFor(info.pageUrl)],
       });
-      if (page?.result?.url !== info.pageUrl) return record("unsupported");
+      if (!samePageUrl(page?.result?.url, info.pageUrl)) return record("unsupported");
       if (page.result.error) return record(page.result.error);
       return enqueue([{mode: "page_rich", ...page.result, url: canonicalizeClipUrl(page.result.url)}]);
     }
     const [page] = await chrome.scripting.executeScript({
       target: {tabId: tab.id}, func: readTab, args: [info.menuItemId]
     });
-    if (page?.result?.url !== info.pageUrl) return record("unsupported");
+    if (!samePageUrl(page?.result?.url, info.pageUrl)) return record("unsupported");
     if (page.result.error) return record(page.result.error);
     const {source, ...body} = page.result;
     return enqueue([{mode: info.menuItemId, ...body, url: source || canonicalizeClipUrl(body.url)}]);
@@ -85,8 +85,15 @@ function collectBookmarks({picked, visibleOnly = false, rich = false, ticket}) {
 async function dispatch(message, sender) {
   if (sender.id !== chrome.runtime.id || sender.tab?.incognito || sender.frameId > 0) return null;
   // Keep the content-script channel write-only and restricted to X permalinks.
-  if (sender.tab && sender.origin === "https://x.com" && sender.frameId === 0 &&
-      new URL(sender.url).origin === sender.origin) {
+  let isTrustedXSender = false;
+  if (sender.tab && sender.frameId === 0 && typeof sender.origin === "string") {
+    try {
+      const originUrl = new URL(sender.origin);
+      isTrustedXSender = originUrl.protocol === "https:" && !originUrl.port &&
+        JianPosts.isXHost(originUrl.hostname) && new URL(sender.url).origin === sender.origin;
+    } catch { isTrustedXSender = false; }
+  }
+  if (isTrustedXSender) {
     if (message.kind === "arm") {
       const {enabled, ticket, visibleOnly = false, richCapture = false, catchUp = false} =
         await chrome.storage.local.get(["enabled", "ticket", "visibleOnly", "richCapture", "catchUp"]);

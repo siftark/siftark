@@ -35,8 +35,8 @@ from siftark.policy import (
     require_permission,
     secret_is_available,
 )
-from siftark.policy.chat import is_loopback_http_url, valid_model_id
-from siftark.policy.network import FETCH_EXTERNAL
+from siftark.policy.chat import LOOPBACK_HOSTS, valid_model_id
+from siftark.policy.network import FETCH_EXTERNAL, make_pinned_client
 from siftark.policy.secrets import SecretRefError
 from siftark.usage.ledger import UsageRecorder
 
@@ -48,6 +48,9 @@ __all__ = [
     "OmlxLlmProvider",
     "DeepSeekLlmProvider",
     "default_llm_provider",
+    "is_local_loopback_llm",
+    "is_loopback_llm_url",
+    "provider_is_local_loopback",
 ]
 
 #: LlmError.category 的封闭集合（脱敏类别，不是上游原文）。
@@ -128,6 +131,68 @@ def _read_llm_key(key_ref: str, secrets_dir: str | Path | None) -> str:
         raise LlmError("key_missing", detail=f"secret ref unusable ({type(exc).__name__})") from exc
 
 
+def is_loopback_llm_url(value: str) -> bool:
+    """Return True iff ``value`` is a clean HTTP/HTTPS URL targeting strict loopback."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or "?" in value
+        or "#" in value
+        or "\\" in value
+        or not value.isprintable()
+        or any(c.isspace() for c in value)
+    ):
+        return False
+    try:
+        url = urlsplit(value)
+        port = url.port
+    except ValueError:
+        return False
+    host = (url.hostname or "").lower()
+    return (
+        url.scheme in ("http", "https")
+        and host in LOOPBACK_HOSTS
+        and url.username is None
+        and url.password is None
+        and port != 0
+    )
+
+
+def is_local_loopback_llm(policy: Policy) -> bool:
+    """Return True iff ``policy.llm`` explicitly targets a verified loopback endpoint."""
+    cfg = getattr(policy, "llm", None)
+    return bool(cfg is not None and cfg.allow_local_http and is_loopback_llm_url(cfg.base_url))
+
+
+def provider_is_local_loopback(provider: object | None, policy: Policy | None = None) -> bool:
+    """Return True iff the outbound ``provider`` itself targets a strict loopback endpoint.
+
+    Never lets a later ``policy.llm.base_url`` switch exempt an already-constructed
+    remote provider from live ``cloud_processing`` checks.
+    """
+    if provider is None:
+        return bool(policy is not None and is_local_loopback_llm(policy))
+    endpoint = getattr(provider, "endpoint", None)
+    if not isinstance(endpoint, str) or not endpoint:
+        caps_fn = getattr(provider, "caps", None)
+        if callable(caps_fn):
+            try:
+                endpoint = caps_fn().endpoint
+            except Exception:
+                return False
+    if not isinstance(endpoint, str) or not is_loopback_llm_url(endpoint):
+        return False
+    if isinstance(provider, OmlxLlmProvider):
+        return True
+    if hasattr(provider, "_is_local_loopback"):
+        return bool(provider._is_local_loopback)
+    bound_policy = getattr(provider, "policy", None)
+    cfg = getattr(bound_policy, "llm", None) if bound_policy is not None else None
+    if cfg is not None:
+        return bool(cfg.allow_local_http and is_loopback_llm_url(cfg.base_url))
+    return False
+
+
 def _post_completion(
     provider, payload: dict, key: str, timeout_s: float, *, detailed_errors: bool = True
 ) -> dict:
@@ -137,8 +202,22 @@ def _post_completion(
     status = None
     doc = None
     headers = {"Authorization": f"Bearer {key}"} if key else {}
+    is_local = isinstance(provider, OmlxLlmProvider) or bool(
+        getattr(provider, "_is_local_loopback", False)
+    )
     try:
-        with httpx.Client(transport=provider._transport, follow_redirects=False) as client:
+        if provider._transport is not None:
+            client_ctx = httpx.Client(
+                transport=provider._transport, follow_redirects=False, trust_env=False
+            )
+        elif is_local:
+            client_ctx = httpx.Client(follow_redirects=False, trust_env=False)
+        else:
+            guard = NetworkGuard(provider.policy, resolver=getattr(provider, "_resolver", None))
+            client_ctx = make_pinned_client(
+                guard, timeout=timeout_s, headers=headers, follow_redirects=False
+            )
+        with client_ctx as client:
             provider.http_requests += 1
             response = client.post(
                 provider.endpoint,
@@ -215,9 +294,18 @@ def _response_result(doc: dict, *, text_only: bool) -> tuple[str, str | None]:
 
 
 def _origin(endpoint: str) -> str:
-    """从任意端点取同源根 ``scheme://host:port``（oMLX 单服务多端点共用）。"""
+    """从任意端点取同源根 ``scheme://host:port``（剥离 userinfo，oMLX 单服务多端点共用）。"""
     parts = urlsplit(endpoint)
-    return f"{parts.scheme}://{parts.netloc}"
+    host = parts.hostname or ""
+    if not host:
+        return f"{parts.scheme}://"
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise LlmError("endpoint_forbidden", detail="invalid endpoint port") from exc
+    netloc_host = f"[{host}]" if ":" in host else host
+    netloc = f"{netloc_host}:{port}" if port is not None else netloc_host
+    return f"{parts.scheme}://{netloc}"
 
 
 #: 回环 host 集（构造期断言用）：LLM 端点必须回环——「本地」从推导升级
@@ -300,7 +388,7 @@ class OmlxLlmProvider:
     # ------------------------------------------------------------------
 
     def _client(self) -> httpx.Client:
-        return httpx.Client(transport=self._transport)
+        return httpx.Client(transport=self._transport, follow_redirects=False, trust_env=False)
 
     @staticmethod
     def _raise_for_status(response: httpx.Response) -> None:
@@ -447,7 +535,7 @@ class DeepSeekLlmProvider:
         if cfg is None or cfg.provider not in {"deepseek", "openai"}:
             raise LlmError("endpoint_forbidden", detail="policy.llm not configured")
         parts = urlsplit(cfg.base_url)
-        is_local_loopback = bool(cfg.allow_local_http and is_loopback_http_url(cfg.base_url))
+        is_local_loopback = bool(cfg.allow_local_http and is_loopback_llm_url(cfg.base_url))
         if not is_local_loopback and parts.scheme != "https":
             raise LlmError("endpoint_forbidden", detail="cloud llm requires https")
         if not valid_model_id(cfg.model):
@@ -481,8 +569,8 @@ class DeepSeekLlmProvider:
 
     def _check_endpoint(self) -> None:
         if self._is_local_loopback:
-            if not is_loopback_http_url(self.endpoint):
-                raise LlmError("endpoint_forbidden", detail="local llm requires loopback http")
+            if not is_loopback_llm_url(self.endpoint):
+                raise LlmError("endpoint_forbidden", detail="local llm requires loopback endpoint")
             return
         NetworkGuard(self.policy, resolver=self._resolver).check_url(self.endpoint, FETCH_EXTERNAL)
 

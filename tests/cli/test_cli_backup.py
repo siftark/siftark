@@ -61,8 +61,21 @@ def test_cli_backup_default_dest_under_archives_base(
     assert "备份完成" in out
     made = [d for d in base.iterdir() if d.is_dir()]
     assert len(made) == 1
-    assert made[0].name.startswith("web-clips-backup-")
+    assert made[0].name.startswith("siftark-backup-")
     assert (made[0] / MANIFEST_NAME).is_file()
+
+
+def test_cli_backup_refuses_nonexistent_source_without_creating_vault(
+    tmp_path: Path, capsys
+) -> None:
+    ghost = tmp_path / "ghost-vault"
+    dest = tmp_path / "backup-dest"
+    rc = main(["backup", "--root", str(ghost), "--dest", str(dest)])
+    assert rc == 1
+    assert not ghost.exists()
+    assert not (ghost / "catalog.sqlite").exists()
+    assert not dest.exists()
+    assert "catalog.sqlite" in capsys.readouterr().err
 
 
 def test_cli_restore_check_ok_then_detects_corruption(

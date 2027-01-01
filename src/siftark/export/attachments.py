@@ -128,6 +128,18 @@ def copy_local_media(
     return outcomes
 
 
+def _has_symlink_segment(base: Path, rel_path: str) -> bool:
+    """Return True if any path segment below ``base`` along ``rel_path`` is a symlink."""
+    cur = base
+    for part in Path(rel_path).parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def _copy_one(
     resource_id: str,
     att: BundleAttachment,
@@ -136,24 +148,39 @@ def _copy_one(
     objects_root: Path,
     target: Path,
 ) -> CopyOutcome:
-    """单附件复制（全部失败路径如实回 note，绝不静默）。"""
+    """单附件复制（严格限定 objects/<resource_id>/ 且拒绝符号链接）。"""
     if _looks_remote(att.path):
         msg = (
             f"附件 {att.artifact_id[:8]}… 的登记路径是远端 URL："
             "导出不下载远端文件（如需内容请先入库再导出）"
         )
         raise ValueError(msg)
+    if safe_target_name(resource_id) is None:
+        return CopyOutcome(att.artifact_id, None, None, "附件登记路径非法（穿越/越界），未复制")
+    resolved_root = root.resolve()
+    raw_objects = resolved_root / "objects"
+    if raw_objects.is_symlink():
+        return CopyOutcome(att.artifact_id, None, None, "附件路径包含符号链接，未复制")
+    raw_res_dir = raw_objects / resource_id
+    if raw_res_dir.is_symlink():
+        return CopyOutcome(att.artifact_id, None, None, "附件路径包含符号链接，未复制")
+    expected_res_dir = (objects_root / resource_id).resolve()
+    if not expected_res_dir.is_relative_to(objects_root) or expected_res_dir == objects_root:
+        return CopyOutcome(att.artifact_id, None, None, "附件登记路径非法（穿越/越界），未复制")
+    raw_base = raw_res_dir if att.path.startswith("captures/") else resolved_root
+    if _has_symlink_segment(raw_base, att.path):
+        return CopyOutcome(att.artifact_id, None, None, "附件路径包含符号链接，未复制")
     try:
         resolved = resolve_artifact_path(root, resource_id, att.path)
     except ValueError:
         return CopyOutcome(
             att.artifact_id, None, None, "附件登记路径非法（穿越/越界），未复制"
         )
-    if not resolved.is_relative_to(objects_root):
+    if not resolved.is_relative_to(expected_res_dir):
         return CopyOutcome(
-            att.artifact_id, None, None, "附件不在 objects/ 库文件内，未复制"
+            att.artifact_id, None, None, "附件不在所属资源 objects/<id>/ 目录内，未复制"
         )
-    if not resolved.is_file():
+    if resolved.is_symlink() or not resolved.is_file():
         return CopyOutcome(att.artifact_id, None, None, "附件文件在库内缺失，未复制")
     base = resolved.name
     kind_part = safe_target_name(att.kind) or "artifact"

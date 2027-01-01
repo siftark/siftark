@@ -1,10 +1,14 @@
-"""网络目标闸门（铁律 5）：外部抓取只许公网；本地模型只许白名单端点。
+"""网络目标闸门（铁律 5）：外部抓取只许公网；本地模型只许回环白名单端点。
 
-内网/回环/云元数据禁止清单（无条件生效——铁律 5 是绝对约束，
+内网/非公网/回环/云元数据禁止清单（无条件生效——铁律 5 是绝对约束，
 policy.network.forbid_internal_targets 即便为 False 也不放宽）：
-localhost 及 *.localhost、127/8、0.0.0.0/8、10/8、172.16/12、
-192.168/16、169.254/16（含 169.254.169.254）、::1、::、fc00::/7、
-fe80::/10，以及解析后命中上述网段的域名（含 IPv4-mapped IPv6）。
+fetch_external 统一复用严格全球可路由公网判定（_ip_is_public），拒绝
+localhost 及 *.localhost（含尾点形态）、127/8、0.0.0.0/8、10/8、
+172.16/12、192.168/16、169.254/16（含 169.254.169.254）、CGNAT
+100.64/10、多播、保留、文档、基准、广播、::1、::、fc00::/7、fe80::/10、
+6to4（2002::/16）、Teredo（2001::/32）、NAT64（64:ff9b::/96 与
+64:ff9b:1::/48），以及解析后命中上述网段的域名（含 IPv4-mapped IPv6）。
+local_service_allowlist 条目本身亦须为严格回环地址。
 
 DNS 解析器可注入（resolver 参数），默认 socket.getaddrinfo；解析失败
 异常原样上抛（属运营错误，不是政策决定）。
@@ -14,8 +18,12 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from urllib.parse import urlsplit
+
+import httpcore
+import httpx
 
 from siftark.policy.engine import Policy
 
@@ -28,15 +36,37 @@ _FORBIDDEN_IPV4 = tuple(
     for net in (
         "0.0.0.0/8",
         "10.0.0.0/8",
+        "100.64.0.0/10",
         "127.0.0.0/8",
         "169.254.0.0/16",
         "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
         "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
     )
 )
 _FORBIDDEN_IPV6 = tuple(
-    ipaddress.ip_network(net) for net in ("::/128", "::1/128", "fc00::/7", "fe80::/10")
+    ipaddress.ip_network(net)
+    for net in (
+        "::/128",
+        "::1/128",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "2001::/32",
+        "2001:db8::/32",
+        "2002::/16",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
 )
+_HEX_DIGITS = frozenset("0123456789abcdef")
+_OCT_DIGITS = frozenset("01234567")
 
 
 class NetworkForbidden(Exception):
@@ -48,19 +78,40 @@ class NetworkForbidden(Exception):
         super().__init__(f"network target forbidden ({category}): {url}")
 
 
+class ResponseTooLarge(ValueError):
+    """HTTP response body exceeded the configured byte bound."""
+
+
 def _default_resolver(host: str) -> list[str]:
     infos = socket.getaddrinfo(host, None)
     return [info[4][0] for info in infos]
 
 
+def _normalize_host(host: str) -> str:
+    """Lowercase and strip at most one trailing FQDN dot."""
+    lowered = host.lower()
+    if lowered.endswith(".") and not lowered.endswith(".."):
+        return lowered[:-1]
+    return lowered
+
+
 def _inet_aton_part(part: str) -> int:
-    """POSIX inet_aton 单段：0x 十六进制 / 0 前导八进制 / 十进制。"""
+    """POSIX inet_aton 单段：0x 十六进制 / 0 前导八进制 / 十进制（禁符号/下划线）。"""
+    if not part or not part.isascii():
+        raise ValueError("invalid inet_aton part")
     p = part.lower()
     if p.startswith("0x"):
-        return int(p[2:], 16)
-    if len(p) > 1 and p.startswith("0"):
-        return int(p, 8)
-    return int(p, 10)
+        digits = p[2:]
+        if not digits or not all(ch in _HEX_DIGITS for ch in digits):
+            raise ValueError("invalid hex inet_aton part")
+        return int(digits, 16)
+    if not part.isdigit():
+        raise ValueError("invalid decimal inet_aton part")
+    if len(part) > 1 and part.startswith("0"):
+        if not all(ch in _OCT_DIGITS for ch in part):
+            raise ValueError("invalid octal inet_aton part")
+        return int(part, 8)
+    return int(part, 10)
 
 
 def _inet_aton_value(host: str) -> int | None:
@@ -93,17 +144,20 @@ def _inet_aton_value(host: str) -> int | None:
 def _literal_ip(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """host → IP 地址对象（含变体形态）；非 IP 字面量返回 None。
+    """host → IP 地址对象（含变体形态与单尾点）；非 IP 字面量返回 None。
 
     变体形态必须在此判定为字面量而非落到 DNS 通道——否则注入式
     resolver 与真实 HTTP 客户端的解析可能分歧（T05 审查观察项：
     guard 放行而客户端连进回环的绕过面）。
     """
+    norm = _normalize_host(host)
+    if not norm:
+        return None
     try:
-        return ipaddress.ip_address(host)
+        return ipaddress.ip_address(norm)
     except ValueError:
         pass
-    value = _inet_aton_value(host)
+    value = _inet_aton_value(norm)
     if value is None:
         return None
     try:
@@ -123,10 +177,33 @@ def _ip_forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def _ip_is_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """严格全球可路由公网地址判定（拒绝 CGNAT 100.64/10、保留段、文档网段等）。"""
+    """严格全球可路由公网地址判定（拒绝 CGNAT、多播、保留、文档、6to4、Teredo、NAT64 等）。"""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
-    return not _ip_forbidden(ip) and ip.is_global and not ip.is_multicast
+    return (
+        not _ip_forbidden(ip)
+        and ip.is_global
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_unspecified
+    )
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return True iff ``host`` is strictly loopback (localhost / *.localhost / loopback IP)."""
+    norm = _normalize_host(host)
+    if not norm:
+        return False
+    if norm == "localhost" or norm.endswith(".localhost"):
+        return True
+    ip = _literal_ip(norm)
+    if ip is None:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -140,12 +217,12 @@ def _effective_port(scheme: str, port: int | None) -> int:
 
 
 def literal_is_internal(host: str) -> bool:
-    """无 DNS 的内网判定：IP 字面量（含变体形态）/ localhost 等价名。"""
-    ip = _literal_ip(host)
+    """无 DNS 的内网/非公网判定：IP 字面量（含变体与尾点）/ localhost 等价名。"""
+    norm = _normalize_host(host)
+    ip = _literal_ip(norm)
     if ip is not None:
-        return _ip_forbidden(ip)
-    name = host.lower()
-    return name == "localhost" or name.endswith(".localhost")
+        return not _ip_is_public(ip)
+    return norm == "localhost" or norm.endswith(".localhost")
 
 
 class NetworkGuard:
@@ -176,7 +253,7 @@ class NetworkGuard:
         if parts.scheme not in ("http", "https"):
             raise NetworkForbidden("scheme_forbidden", url)
         host = parts.hostname
-        if not host:
+        if not host or host.endswith(".."):
             raise NetworkForbidden("invalid_target", url)
         if purpose == LOCAL_MODEL:
             try:
@@ -184,25 +261,28 @@ class NetworkGuard:
             except ValueError:
                 raise NetworkForbidden("invalid_target", url) from None
             if self._allowlisted(host, port, parts.scheme):
-                return  # 白名单精确 host:port 命中：local_model 唯一放行口
+                return  # 回环白名单精确 host:port 命中：local_model 唯一放行口
             # 白名单未命中即拒；类别用无 DNS 的字面量判定，local_model 不触发解析
             if literal_is_internal(host):
                 raise NetworkForbidden("internal_target", url)
             raise NetworkForbidden("not_allowlisted", url)
-        # fetch_external：只许公网；白名单端点（回环）同样拒绝
+        # fetch_external：只许公网；白名单端点（回环）与非公网地址同样拒绝
         if self._host_is_internal(host):
             raise NetworkForbidden("internal_target", url)
 
     def resolve_public_ips(self, host: str, url: str) -> list[str]:
         """解析并校验全部目标 IP 均为公网，返回去重保序列表（用于连接绑定）。"""
-        ip = _literal_ip(host)
+        norm = _normalize_host(host)
+        if not norm or host.endswith(".."):
+            raise NetworkForbidden("invalid_target", url)
+        ip = _literal_ip(norm)
         if ip is not None:
             if not _ip_is_public(ip):
                 raise NetworkForbidden("internal_target", url)
             return [str(ip)]
-        if literal_is_internal(host):
+        if literal_is_internal(norm):
             raise NetworkForbidden("internal_target", url)
-        addrs = list(self._resolver(host.lower()))
+        addrs = list(self._resolver(norm))
         if not addrs:
             raise NetworkForbidden("internal_target", url)
         seen: set[str] = set()
@@ -221,30 +301,216 @@ class NetworkGuard:
         return result
 
     def _allowlisted(self, host: str, port: int | None, scheme: str) -> bool:
-        want = (host, _effective_port(scheme, port))
+        norm_host = _normalize_host(host)
+        if not _is_loopback_host(norm_host):
+            return False
+        want = (norm_host, _effective_port(scheme, port))
         for entry in self.policy.network.local_service_allowlist:
-            entry_parts = urlsplit(entry)
+            try:
+                entry_parts = urlsplit(entry)
+                entry_port_raw = entry_parts.port
+            except ValueError:
+                continue
             if entry_parts.scheme not in ("http", "https"):
+                continue
+            if entry_parts.username is not None or entry_parts.password is not None:
                 continue
             entry_host = entry_parts.hostname
             if not entry_host:
                 continue
-            entry_port = _effective_port(entry_parts.scheme, entry_parts.port)
-            if (entry_host, entry_port) == want:
+            norm_entry_host = _normalize_host(entry_host)
+            if not _is_loopback_host(norm_entry_host):
+                continue
+            entry_port = _effective_port(entry_parts.scheme, entry_port_raw)
+            if (norm_entry_host, entry_port) == want:
                 return True
         return False
 
     def _host_is_internal(self, host: str) -> bool:
-        ip = _literal_ip(host)
+        norm = _normalize_host(host)
+        ip = _literal_ip(norm)
         if ip is not None:
-            return _ip_forbidden(ip)  # 字面量（含变体）：直接判定，不走 DNS
-        if literal_is_internal(host):  # localhost 等价名
+            return not _ip_is_public(ip)  # 字面量（含变体与尾点）：直接判定，不走 DNS
+        if literal_is_internal(norm):  # localhost 等价名
             return True
-        for addr in self._resolver(host.lower()):
+        addrs = list(self._resolver(norm))
+        if not addrs:
+            return True
+        for addr in addrs:
             try:
                 ip = ipaddress.ip_address(addr)
             except ValueError:
                 return True  # 解析产物不是 IP：fail-closed，按内网拒绝
-            if _ip_forbidden(ip):
+            if not _ip_is_public(ip):
                 return True
         return False
+
+
+class _PinnedHttpBackend(httpcore.SyncBackend):
+    """Connect strictly to guard-validated public IP literals (DNS-rebinding safe)."""
+
+    def __init__(
+        self,
+        guard: NetworkGuard,
+        *,
+        deadline: float | None = None,
+        host_check: Callable[[str, int], None] | None = None,
+    ) -> None:
+        self._guard = guard
+        self._deadline = deadline
+        self._host_check = host_check
+
+    def _remaining_timeout(self, timeout: float | None) -> float | None:
+        if self._deadline is None:
+            return timeout
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise httpcore.ConnectTimeout("total budget exceeded")
+        return min(timeout, remaining) if timeout is not None else remaining
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ) -> httpcore.NetworkStream:
+        raw_host = host.strip("[]")
+        url_host = f"[{raw_host}]" if ":" in raw_host else raw_host
+        scheme = "https" if port == 443 else "http"
+        if self._host_check is not None:
+            self._host_check(raw_host, port)
+        self._remaining_timeout(timeout)
+        ips = self._guard.resolve_public_ips(raw_host, f"{scheme}://{url_host}")
+        last_error: Exception | None = None
+        for ip in ips:
+            eff_timeout = self._remaining_timeout(timeout)
+            try:
+                return super().connect_tcp(
+                    ip,
+                    port,
+                    timeout=eff_timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise NetworkForbidden("internal_target", f"{scheme}://{url_host}")
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options=None,
+    ) -> httpcore.NetworkStream:
+        if self._host_check is not None:
+            raise NetworkForbidden("disallowed_media_host", "unix://")
+        raise NetworkForbidden("internal_target", "unix://")
+
+
+class PinnedHttpTransport(httpx.HTTPTransport):
+    """HTTP/HTTPS transport with DNS-rebinding protection and preserved TLS SNI."""
+
+    def __init__(
+        self,
+        guard: NetworkGuard,
+        *,
+        verify: bool | str = True,
+        deadline: float | None = None,
+        max_connections: int = 8,
+        max_keepalive_connections: int = 0,
+        host_check: Callable[[str, int], None] | None = None,
+    ) -> None:
+        super().__init__(
+            verify=verify,
+            trust_env=False,
+            limits=httpx.Limits(
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive_connections,
+            ),
+        )
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=verify, trust_env=False),
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+            http1=True,
+            http2=False,
+            retries=0,
+            network_backend=_PinnedHttpBackend(guard, deadline=deadline, host_check=host_check),
+        )
+
+
+def make_pinned_client(
+    guard: NetworkGuard,
+    *,
+    timeout: float = 30.0,
+    headers: Mapping[str, str] | None = None,
+    follow_redirects: bool = False,
+    verify: bool | str = True,
+    deadline: float | None = None,
+    max_connections: int = 8,
+    max_keepalive_connections: int = 0,
+    host_check: Callable[[str, int], None] | None = None,
+) -> httpx.Client:
+    """Build an ``httpx.Client`` pinned to guard-verified public IPs with ``trust_env=False``."""
+
+    def _guard_hook(request: httpx.Request) -> None:
+        guard.check_url(str(request.url), FETCH_EXTERNAL)
+
+    return httpx.Client(
+        transport=PinnedHttpTransport(
+            guard,
+            verify=verify,
+            deadline=deadline,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+            host_check=host_check,
+        ),
+        timeout=timeout,
+        headers=dict(headers) if headers is not None else None,
+        follow_redirects=follow_redirects,
+        trust_env=False,
+        event_hooks={"request": [_guard_hook]},
+    )
+
+
+def read_bounded_bytes(
+    resp: httpx.Response,
+    max_bytes: int,
+    *,
+    label: str = "response",
+) -> bytes:
+    """Read at most ``max_bytes`` from ``resp``, raising ``ResponseTooLarge`` on overflow."""
+    if max_bytes < 0:
+        raise ValueError(f"{label} max_bytes must be non-negative")
+    declared = resp.headers.get("content-length")
+    if declared:
+        try:
+            declared_len = int(declared.split(",")[0].strip())
+        except ValueError:
+            declared_len = None
+        if declared_len is not None and declared_len > max_bytes:
+            raise ResponseTooLarge(f"{label} exceeds {max_bytes} bytes")
+    buf = bytearray()
+    for chunk in resp.iter_bytes():
+        if len(buf) + len(chunk) > max_bytes:
+            raise ResponseTooLarge(f"{label} exceeds {max_bytes} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+__all__ = [
+    "FETCH_EXTERNAL",
+    "LOCAL_MODEL",
+    "VALID_PURPOSES",
+    "NetworkForbidden",
+    "NetworkGuard",
+    "PinnedHttpTransport",
+    "ResponseTooLarge",
+    "literal_is_internal",
+    "make_pinned_client",
+    "read_bounded_bytes",
+]

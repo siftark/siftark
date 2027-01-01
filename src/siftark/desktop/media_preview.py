@@ -170,7 +170,7 @@ def _prefers_contain(path: Path, kind: str) -> bool:
             if w <= 0 or h <= 0:
                 return True
             ratio = w / h
-            return ratio >= 1.5 or ratio < 0.85
+            return ratio > 2.1 or ratio < 0.85
     except Exception:  # noqa: BLE001 — fall back safely to uncropped Contain
         return True
 

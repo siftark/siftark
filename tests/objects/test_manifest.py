@@ -276,6 +276,20 @@ class TestForbiddenPatterns:
             "Bearer abcdefghijk",
             "Set-Cookie: sid=1",
             "password=hunter2",
+            "AKIAIOSFODNN7EXAMPLE",
+            "".join(("sk-proj-", "1234567890abcdefghijklmnop")),
+            "".join(("ghp_", "1234567890abcdefghijklmnop")),
+            "".join(("AIza", "SyD-EXAMPLEKEY12345678901234567890")),
+            "".join(("xoxb-", "123456789012-", "1234567890123-", "abcdefghijklmnopqr")),
+            "".join(("github_pat_", "11ABCDEFG0123456789_", "abcdefghijklmnop")),
+            "".join(("hf_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef")),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature1234",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "ftp://alice:s3cr3tpass@example.com/path",
+            "postgres://alice:s3cr3tpass@db.example.com/app",
+            '{"apiKey": "mysecretvalue123456"}',
+            "https://example.com/img?sig=deadbeef1234567890",
+            "token%25253Dsecret123",
         ],
     )
     def test_forbidden_value_shapes_rejected(self, text):
@@ -289,9 +303,11 @@ class TestForbiddenPatterns:
             )
 
     def test_valid_manifest_not_killed(self, build_manifest):
-        """合法字段（provenance.adapter 正常值等）不误杀。"""
+        """合法字段（provenance.adapter 正常值、TypeScript 类型标注等）不误杀。"""
         validate_manifest(sample_manifest(build_manifest))
         check_forbidden_patterns({"adapter": "bilibili", "method": "platform_subtitle"})
+        check_forbidden_patterns({"provenance": {"method": "token: string"}})
+        check_forbidden_patterns({"provenance": {"method": "password: foo"}})
 
     def test_forbidden_message_does_not_echo_value(self, build_manifest):
         manifest = build_manifest(submitted_url="https://x.example/v?token=TOPSECRET123")

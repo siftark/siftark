@@ -31,6 +31,7 @@ vecindex 与（P3-4）混合排序代码。
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -70,25 +71,71 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 EMBEDDING_HF_REPO = "Qdrant/Qwen3-Embedding-0.6B-onnx"
 EMBEDDING_HF_REVISION = "af95f2c416ffe9379369ad64f9113e865db6112c"
-USER_EMBEDDING_CACHE_DIR = Path("~/Library/Application Support/Siftark/models/qwen3-embedding-0.6b")
+def _default_user_embedding_cache_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path("~/Library/Application Support/Siftark/models/qwen3-embedding-0.6b")
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg) if xdg else Path("~/.cache")
+    return base / "siftark" / "models" / "qwen3-embedding-0.6b"
+
+
+USER_EMBEDDING_CACHE_DIR = _default_user_embedding_cache_dir()
 LEGACY_EMBEDDING_CACHE_DIR = Path("~/.cache/fastembed")
 
 EMBEDDING_DIM = 1024
 MAX_TEXT_CHARS = 8000
+_MIN_ONNX_BYTES = 16
+
+
+def _valid_onnx_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+        if st.st_size < _MIN_ONNX_BYTES:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return False
+    if not head or head[0] == 0:
+        return False
+    # Protobuf field tag wire type must be 0, 1, 2, or 5 (never 3/4/6/7).
+    return (head[0] & 0x07) in (0, 1, 2, 5)
+
+
+def _valid_tokenizer_file(path: Path) -> bool:
+    try:
+        if path.stat().st_size <= 2:
+            return False
+        with path.open("rb") as fh:
+            raw = fh.read(32 * 1024 * 1024)
+        parsed = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(parsed, dict)
 
 
 def _cache_has_weights(directory: Path) -> tuple[bool, int]:
-    """Inspect a cache directory for Qwen3 ONNX model weights + tokenizer (zero network)."""
+    """Inspect a cache directory for valid Qwen3 ONNX model weights + tokenizer (zero network)."""
     if not directory.is_dir():
         return False, 0
     onnx_files: list[Path] = []
     tokenizers: list[Path] = []
     for pattern in ("onnx/model.onnx", "model.onnx", "models--*/snapshots/*/onnx/model.onnx"):
-        onnx_files.extend(p for p in directory.glob(pattern) if p.is_file())
+        onnx_files.extend(p for p in directory.glob(pattern) if p.is_file() and _valid_onnx_file(p))
     for pattern in ("tokenizer.json", "models--*/snapshots/*/tokenizer.json"):
-        tokenizers.extend(p for p in directory.glob(pattern) if p.is_file())
+        tokenizers.extend(
+            p for p in directory.glob(pattern) if p.is_file() and _valid_tokenizer_file(p)
+        )
     if not onnx_files or not tokenizers:
         return False, 0
+    for onnx_path in onnx_files:
+        data_file = onnx_path.with_name(onnx_path.name + "_data")
+        if data_file.exists() or data_file.is_symlink():
+            try:
+                if data_file.stat().st_size <= 0:
+                    return False, 0
+            except OSError:
+                return False, 0
     total = 0
     for root_dir, _dirs, files in os.walk(directory):
         for name in files:
@@ -105,9 +152,14 @@ def _bundled_embedding_cache_dir() -> Path | None:
     try:
         exe = Path(sys.executable).resolve()
         if exe.parent.parent.name == "runtime":
-            candidate = exe.parents[2] / "models" / "qwen3-embedding-0.6b"
-            if candidate.is_dir():
-                return candidate
+            resources_dir = exe.parents[2]
+            for rel in (
+                Path("embeddings"),
+                Path("models") / "qwen3-embedding-0.6b",
+            ):
+                candidate = resources_dir / rel
+                if candidate.is_dir() and _cache_has_weights(candidate)[0]:
+                    return candidate
     except (OSError, IndexError):
         pass
     return None
@@ -121,9 +173,13 @@ def resolve_embedding_cache_dir(cache_dir: str | Path | None = None) -> Path:
     if env_path:
         return Path(env_path).expanduser()
     bundled = _bundled_embedding_cache_dir()
-    if bundled is not None and _cache_has_weights(bundled)[0]:
+    if bundled is not None:
         return bundled
-    user_dir = USER_EMBEDDING_CACHE_DIR.expanduser()
+    user_dir = (
+        USER_EMBEDDING_CACHE_DIR.expanduser()
+        if sys.platform == "darwin"
+        else _default_user_embedding_cache_dir().expanduser()
+    )
     if _cache_has_weights(user_dir)[0]:
         return user_dir
     legacy_dir = LEGACY_EMBEDDING_CACHE_DIR.expanduser()
@@ -160,30 +216,76 @@ def download_embeddings(
     cache_dir: str | Path | None = None,
     *,
     downloader: Callable[..., str] | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Explicitly download the pinned Qwen3-Embedding-0.6B ONNX snapshot into user cache."""
+
+    def _emit(stage: str, message: str) -> None:
+        if progress_callback is not None:
+            progress_callback({"stage": stage, "message": message})
+
+    def _check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            _emit("cancelled", "下载已取消。")
+            raise RuntimeError("download_cancelled")
+
+    default_target = (
+        USER_EMBEDDING_CACHE_DIR
+        if sys.platform == "darwin"
+        else _default_user_embedding_cache_dir()
+    )
     target = (
         Path(cache_dir).expanduser()
         if cache_dir is not None
         else Path(
-            os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or str(USER_EMBEDDING_CACHE_DIR)
+            os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or str(default_target)
         ).expanduser()
     )
+    _check_cancel()
     target.mkdir(parents=True, exist_ok=True)
-    if downloader is not None:
-        downloader(
-            repo_id=EMBEDDING_HF_REPO,
-            revision=EMBEDDING_HF_REVISION,
-            cache_dir=str(target),
-        )
-    else:
-        from huggingface_hub import snapshot_download
+    _emit("starting", "正在准备下载本地语义检索模型…")
 
-        snapshot_download(
-            repo_id=EMBEDDING_HF_REPO,
-            revision=EMBEDDING_HF_REVISION,
-            cache_dir=str(target),
-        )
+    # Temporarily clear offline guards set by lazy_embedder() so explicit in-process
+    # downloads can reach Hugging Face without poisoning subsequent queries.
+    saved_env = {
+        key: os.environ.pop(key, None)
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    }
+    hf_constants = sys.modules.get("huggingface_hub.constants")
+    saved_hf_offline = (
+        getattr(hf_constants, "HF_HUB_OFFLINE", None) if hf_constants is not None else None
+    )
+    if hf_constants is not None and hasattr(hf_constants, "HF_HUB_OFFLINE"):
+        hf_constants.HF_HUB_OFFLINE = False
+    try:
+        _check_cancel()
+        _emit("downloading", "正在下载模型权重…")
+        if downloader is not None:
+            downloader(
+                repo_id=EMBEDDING_HF_REPO,
+                revision=EMBEDDING_HF_REVISION,
+                cache_dir=str(target),
+            )
+        else:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(
+                repo_id=EMBEDDING_HF_REPO,
+                revision=EMBEDDING_HF_REVISION,
+                cache_dir=str(target),
+            )
+    finally:
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        if hf_constants is not None and saved_hf_offline is not None:
+            hf_constants.HF_HUB_OFFLINE = saved_hf_offline
+
+    _check_cancel()
+    _emit("finalizing", "正在校验并整理模型文件…")
     provider = FastembedProvider(cache_dir=str(target))
     provider._materialize_onnx_links(
         [
@@ -194,7 +296,9 @@ def download_embeddings(
             }
         ]
     )
-    return embedding_cache_status(target)
+    status = embedding_cache_status(target)
+    _emit("done", status["message"])
+    return status
 
 
 @dataclass(frozen=True)

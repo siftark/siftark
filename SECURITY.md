@@ -32,17 +32,18 @@ All external web fetches, RSS/OPML polls, oEmbed calls, and image/cover download
 Boundary sanitization (`siftark.export.redact` and `siftark.export.public_text`) runs across chat outputs, history replay, desktop bridge messages, exports, CLI JSON outputs, and MCP tool responses:
 
 - **URL Sanitization**: Strips userinfo (`user:pass@`), query strings, and fragments from displayed/exported HTTP(S) URLs while preserving balanced bracket/punctuation boundaries.
-- **Credential Shape Redaction**: Detects and replaces both plaintext and up to double percent-encoded (`%3D`, `%253D`) credential patterns — including `Authorization` / `Cookie` / `Set-Cookie` headers, sensitive key-value assignments, JWTs (`eyJ...`), `Bearer` tokens, RFC 7617 `Basic` credentials, bare API keys (`sk-...`, `gh[pousr]_...`), and local home/vault absolute paths (`<library_root>/...`).
+- **Credential Shape Redaction**: Detects and replaces both plaintext and bounded multi-pass percent-encoded (`%3D`, `%253D`, etc.) credential patterns — including `Authorization` / `Cookie` / `Set-Cookie` headers, sensitive key-value assignments, JWTs (`eyJ...`), `Bearer` tokens, RFC 7617 `Basic` credentials, bare API keys (`sk-...`, `gh[pousr]_...`, etc.), and local `/Users/...`, `/home/...`, `~/...`, or vault absolute paths (`<library_root>/...`).
+- **MCP Read Boundary**: All 19 OSS MCP tools sanitize returned URLs, titles, outline node titles/paths, document blocks, source spans, and notes (when `include_notes=true`) before sending payloads to external AI hosts. `decision_log_tail` reads from the tail in bounded chunks (capped at `500` entries).
 - **Post-Serialization Leak Assertion**: Exports run `assert_no_leaks()` over the serialized JSON and Markdown output before writing; any match aborts the export and reports only the matched category/pattern, never echoing the offending text.
 
 ### 2.3 Non-Bypassable Human-in-the-Loop Approval Queue
 
-Catalog Schema v8 tracks privileged or costly actions through durable tables (`action_requests`, `action_grants`, `action_events`) and version-bound `approval_requests.capture_id`:
+Catalog Schema v9 tracks privileged or costly actions through durable tables (`action_requests`, `action_grants`, `action_events`) and version-bound `approval_requests.capture_id`:
 
 - **Safe Defaults**: `permissions_default.asr` defaults to `false`. Local speech transcription runs in a bounded single-concurrency worker (`AsrWorker`, concurrency = 1) with crash-safe media retention tracking.
 - **Strict Caller Separation**: External MCP tools (`approve_deep_read`, `request_processing`, `request_action`) and the double-allowlisted packaged CLI (`Contents/Resources/bin/siftark`) can only register a `pending_confirmation` / `awaiting_human_confirmation` request. Passing boolean flags, replaying another resource's request, or echoing "approved" text inside scraped documents never creates or expands a grant.
 - **Capture-Version Isolation**: Every grant is bound to `(resource_id, capture_id, scope)`. Re-fetching a URL creates a new immutable capture that does not inherit prior approval.
-- **Packaged CLI Double Allowlist**: The bundled `siftark` binary exposed to external automation strictly blocks `--root` overrides, `approve` / `approve-request`, `deep-read`, `vision-sample`, backup/restore, and GUI launch subcommands.
+- **Packaged CLI Double Allowlist & Fail-Closed MCP Startup**: The bundled `siftark` binary enforces an immutable forbidden-command denylist (blocking `--root` overrides before `--`, `approve` / `approve-request`, `deep-read`, `vision-sample`, `backup` / `restore-check` / `restore-backup`, `delete`, `purge`, `init`, `policy`, `worker`, `run-stages`, `gui`, `import`, and plugin subcommand injection onto core commands), while permitting `reindex` / `embeddings reindex` and `embeddings download` (explicit user-initiated `~1.2 GB` pinned download). `siftark mcp serve` fails closed without creating or migrating catalogs if the vault is missing, `user_version == 0`, or `user_version != latest`.
 
 ### 2.4 Fail-Closed macOS Seatbelt Command Sandbox
 

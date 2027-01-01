@@ -33,6 +33,7 @@ YouTube/Google 公网域名；本模块绝不接受调用方之外的任意 URL�
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -74,6 +75,14 @@ class YtDlpCallError(Exception):
         super().__init__(msg)
 
 
+_GEO_BLOCKED_RE = re.compile(
+    r"\bgeo[-_\s]?(?:block|restrict|fence|gate)\w*\b|not available in your (?:country|region)"
+)
+_RATE_LIMIT_RE = re.compile(
+    r"(?<!port\s)(?<!:)\b429\b|\btoo many requests\b|\brate[- ]limit\w*\b"
+)
+
+
 def classify_stderr(stderr_lower: str) -> str:
     """stderr（已 lower）→ 脱敏 reason；判定顺序即优先级，未命中 → ytdlp_failed。
 
@@ -81,15 +90,24 @@ def classify_stderr(stderr_lower: str) -> str:
     network，但 "unable to download webpage" 与区域错误可能同时出现——具体
     平台错误优先，如实归因）。
     """
+    if "modulenotfounderror" in stderr_lower or "no module named" in stderr_lower:
+        return "ytdlp_env_broken"
     if "private video" in stderr_lower:
         return "private_video"
-    if "video unavailable" in stderr_lower or "has been removed" in stderr_lower:
+    if (
+        "this video is unavailable" in stderr_lower
+        or "video is unavailable" in stderr_lower
+        or "video unavailable" in stderr_lower
+        or "has been removed" in stderr_lower
+    ):
         return "video_removed"
-    if "not available in your country" in stderr_lower or "geo" in stderr_lower:
+    if _GEO_BLOCKED_RE.search(stderr_lower):
         return "geo_blocked"
     if "confirm your age" in stderr_lower or "age-restricted" in stderr_lower:
         return "age_restricted"
-    if "429" in stderr_lower or "too many requests" in stderr_lower or "not a bot" in stderr_lower:
+    if "not a bot" in stderr_lower or "bot check" in stderr_lower:
+        return "bot_check"
+    if _RATE_LIMIT_RE.search(stderr_lower):
         return "rate_limited"
     if "network" in stderr_lower or "timed out" in stderr_lower or "connection" in stderr_lower:
         return "network_error"

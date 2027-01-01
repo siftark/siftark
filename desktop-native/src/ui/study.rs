@@ -405,8 +405,48 @@ impl Ui<'_, '_> {
                                 Act::Go(Route::Today(0, 0)),
                                 true,
                             )
-                        } else {
+                            .into_any_element()
+                        } else if self.d.sample {
                             self.button("collect-first", "新建收藏", Act::Go(Route::Capture), true)
+                                .into_any_element()
+                        } else {
+                            row()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap(px(8.))
+                                .child(self.button(
+                                    "today-open-sample",
+                                    "体验内置示例库",
+                                    Act::OpenSampleVault,
+                                    true,
+                                ))
+                                .when(self.d.sample_partial_error, |r| {
+                                    r.child(self.button(
+                                        "today-reset-sample",
+                                        "重置体验库目录",
+                                        Act::ResetSampleVault,
+                                        false,
+                                    ))
+                                })
+                                .child(self.button(
+                                    "today-pick-vault",
+                                    "选择已有资料库",
+                                    Act::ChooseLibraryRoot,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    "today-open-mcp",
+                                    "连接 AI 助手 (MCP)",
+                                    Act::OpenMcpSetup,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    "collect-first",
+                                    "新建收藏",
+                                    Act::Go(Route::Capture),
+                                    false,
+                                ))
+                                .into_any_element()
                         }),
                 )
             })

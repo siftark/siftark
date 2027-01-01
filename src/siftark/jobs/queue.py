@@ -59,6 +59,7 @@ __all__ = [
     "JobNotFound",
     "JobQueue",
     "JobRow",
+    "LeaseLostError",
     "SubmitResult",
     "active_summary_job",
     "utc_now_iso",
@@ -94,6 +95,10 @@ def _lease_expiry(now_iso: str, lease_seconds: float) -> str:
 
 class JobNotFound(LookupError):
     """job_id 在 jobs 表中不存在。"""
+
+
+class LeaseLostError(RuntimeError):
+    """阶段任务执行期间失去租约或所有权，立即停止后续计费调用与状态写入。"""
 
 
 @dataclass(frozen=True)
@@ -380,6 +385,7 @@ class JobQueue:
         *,
         lease_seconds: float = 300.0,
         now: str | None = None,
+        exclude_key_prefixes: tuple[str, ...] | list[str] = (),
     ) -> JobRow | None:
         """原子认领一个 queued job（契约 §1.5）：写 owner + lease。
 
@@ -391,13 +397,35 @@ class JobQueue:
         """
         now_iso = now if now is not None else utc_now_iso()
         expires = _lease_expiry(now_iso, lease_seconds)
-        sql_pick = "SELECT job_id FROM jobs WHERE state='queued' AND kind=? ORDER BY created_at, job_id LIMIT 20"  # noqa: E501
-        sql_claim = "UPDATE jobs SET owner=?, lease_expires_at=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND state='queued' AND (owner IS NULL OR owner=? OR lease_expires_at IS NULL OR lease_expires_at < ?)"  # noqa: E501
+        prefixes = tuple(p for p in exclude_key_prefixes if isinstance(p, str) and p)
+        exclude_clauses: list[str] = []
+        exclude_params: list[str] = []
+        for prefix in prefixes:
+            escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            exclude_clauses.append(
+                "(idempotency_key IS NULL OR idempotency_key NOT LIKE ? ESCAPE '\\')"
+            )
+            exclude_params.append(f"{escaped}%")
+        exclude_sql = (" AND " + " AND ".join(exclude_clauses)) if exclude_clauses else ""
+        sql_pick = (
+            "SELECT job_id FROM jobs WHERE state='queued' AND kind=?"
+            " AND (owner IS NULL OR owner=? OR lease_expires_at IS NULL OR lease_expires_at < ?)"
+            f"{exclude_sql} ORDER BY created_at, job_id LIMIT 20"
+        )
+        sql_claim = (
+            "UPDATE jobs SET owner=?, lease_expires_at=?,"
+            " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            " WHERE job_id=? AND state='queued'"
+            " AND (owner IS NULL OR owner=? OR lease_expires_at IS NULL OR lease_expires_at < ?)"
+            f"{exclude_sql}"
+        )
+        pick_params = (kind, owner, now_iso, *exclude_params)
         with _transaction(self._conn, write=True):
-            candidates = self._conn.execute(sql_pick, (kind,)).fetchall()
+            candidates = self._conn.execute(sql_pick, pick_params).fetchall()
             for row in candidates:
                 job_id = row["job_id"]
-                cur = self._conn.execute(sql_claim, (owner, expires, job_id, owner, now_iso))
+                claim_params = (owner, expires, job_id, owner, now_iso, *exclude_params)
+                cur = self._conn.execute(sql_claim, claim_params)
                 if cur.rowcount == 1:
                     job = self._fetch(job_id)
                     if job is not None:
@@ -411,13 +439,30 @@ class JobQueue:
         *,
         lease_seconds: float = 300.0,
         now: str | None = None,
+        require_state: str | None = None,
     ) -> bool:
-        """续约（owner 守卫）：非本 owner 或已被夺走 → False。"""
+        """续约（owner 守卫）：非本 owner、已终态或状态不符 → False。"""
         now_iso = now if now is not None else utc_now_iso()
         expires = _lease_expiry(now_iso, lease_seconds)
-        sql = "UPDATE jobs SET lease_expires_at=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND owner=?"  # noqa: E501
+        if require_state is not None:
+            sql = (
+                "UPDATE jobs SET lease_expires_at=?,"
+                " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                " WHERE job_id=? AND owner=? AND state=?"
+                " AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"
+            )
+            params: tuple[object, ...] = (expires, job_id, owner, require_state, now_iso)
+        else:
+            sql = (
+                "UPDATE jobs SET lease_expires_at=?,"
+                " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                " WHERE job_id=? AND owner=?"
+                " AND state NOT IN ('completed','cancelled','unavailable','retryable_failure')"
+                " AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"
+            )
+            params = (expires, job_id, owner, now_iso)
         with _transaction(self._conn, write=True):
-            cur = self._conn.execute(sql, (expires, job_id, owner))
+            cur = self._conn.execute(sql, params)
             return cur.rowcount == 1
 
     def release(self, job_id: str, owner: str) -> bool:
@@ -586,8 +631,9 @@ class JobQueue:
         awaiting_deep_read/needs_*/partial/retryable_failure）原样保留；
         终态不动。返回被回退的行（回退后状态）；幂等——第二次调用零回退。
         """
-        sql_all = "SELECT job_id, state FROM jobs ORDER BY created_at, job_id"
+        sql_all = "SELECT job_id, state, owner, lease_expires_at FROM jobs ORDER BY created_at, job_id"  # noqa: E501
         sql_update = "UPDATE jobs SET state=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?"  # noqa: E501
+        now_iso = utc_now_iso()
         recovered: list[JobRow] = []
         with _transaction(self._conn, write=True):
             rows = self._conn.execute(sql_all).fetchall()
@@ -595,6 +641,9 @@ class JobQueue:
                 current = JobState(row["state"])
                 target = self._RECOVER_ROLLBACK.get(current)
                 if target is None:
+                    continue
+                lease_expires = row["lease_expires_at"]
+                if row["owner"] and lease_expires and str(lease_expires) >= now_iso:
                     continue
                 transition_state(current, target)
                 self._conn.execute(sql_update, (target.value, row["job_id"]))

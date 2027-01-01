@@ -117,7 +117,7 @@ def main() -> None:
     mock = httpx.MockTransport(response)
     service = ClipService(LibraryConfig(root), transport=mock)
     assert service.policy.llm is None
-    offline = partial(NetworkGuard, resolver=lambda host: ["203.0.113.10"])
+    offline = partial(NetworkGuard, resolver=lambda host: ["93.184.216.34"])
     with (
         patch("siftark.service.orchestrator.NetworkGuard", offline),
         patch("siftark.adapters.web.pipeline.NetworkGuard", offline),

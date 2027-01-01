@@ -40,6 +40,7 @@ from siftark.catalog.migrations_v5 import apply_v5
 from siftark.catalog.migrations_v6 import apply_v6
 from siftark.catalog.migrations_v7 import apply_v7
 from siftark.catalog.migrations_v8 import apply_v8
+from siftark.catalog.migrations_v9 import apply_v9
 
 DDL_VERSION_1: str = """\
 CREATE TABLE resources (
@@ -157,4 +158,5 @@ MIGRATIONS: Mapping[int, Callable[[sqlite3.Connection], None]] = {
     6: apply_v6,
     7: apply_v7,
     8: apply_v8,
+    9: apply_v9,
 }

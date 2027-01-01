@@ -14,7 +14,7 @@ Initial public open-source release of **Siftark (纸燕)** under the **Apache Li
 
 - **Native macOS Desktop App (`desktop-native/`)**: Fast 3-pane workspace built with Rust, `gpui` (`0.3.0`), `gpui-component` (`1.1.0`), and Metal, supporting light & dark themes, **Library (`⌘1`)**, **Today (`⌘2`)**, **Passage Notebook (`⌘3`)**, **RSS/OPML Feed Inbox (`⌘4`)**, **Browser Clips (`⌘5`)**, and instant search (`⌘K`).
 - **Built-in Sample Vault**: Zero-API-key 60-second showcase so new users can explore the full desktop workspace immediately after installation.
-- **Immutable Local Archive & Schema v8**: Versioned content storage (`objects/` + SHA-256 manifests + SQLite `catalog.sqlite` Schema v8), consistent backup & restore verification (`siftark backup` / `restore-check` / `restore-backup`), and redacted Markdown/JSON export.
+- **Immutable Local Archive & Schema v9**: Versioned content storage (`objects/` + SHA-256 manifests + SQLite `catalog.sqlite` Schema v9), consistent backup & restore verification (`siftark backup` / `restore-check` / `restore-backup`), and redacted Markdown/JSON export.
 - **Minimalist Compliant Content Ingestion**:
   - **Generic Web**: Clean article extraction, explicit missing-image repair (`repair-images`), and browser-side `<canvas>`/`<svg>` chart PNG rasterization.
   - **GitHub Repositories**: Anonymous metadata & README repository profile cards with relative-link rewriting and HTML sanitization (no git clones or ZIP downloads).
@@ -40,7 +40,7 @@ Initial public open-source release of **Siftark (纸燕)** under the **Apache Li
 
 ### Known Limitations (Wave 1)
 
-- **macOS Ad-Hoc Signing**: The Wave 1 DMG (`Siftark-0.1.0-arm64.dmg`, `~300 MB`) is ad-hoc signed rather than notarized with Apple Developer ID; first-time installation requires `xattr -dr com.apple.quarantine /Applications/Siftark.app`. Apple notarization and a Homebrew Cask are planned for Wave 2.
+- **macOS Ad-Hoc Signing**: The Wave 1 DMG (`Siftark-0.1.0-arm64.dmg`, `~160 MiB` compressed; `~285 MiB` unpacked `.app`, incl. `~70 MiB` `onnxruntime`; optional `~1.2 GB` `Qwen3-Embedding-0.6B` ONNX download) is ad-hoc signed rather than notarized with Apple Developer ID; first-time installation requires `xattr -dr com.apple.quarantine /Applications/Siftark.app`. Apple notarization and a Homebrew Cask are planned for Wave 2.
 - **Unpacked Browser Extension**: Distributed as an unpacked ZIP (`siftark-browser-extension-0.1.0.zip`) for 3-step developer-mode loading until Chrome Web Store publication in Wave 2.
 - **Desktop UI Language**: The Wave 1 macOS desktop interface is in Simplified Chinese; full English desktop UI i18n is scheduled for Wave 2.
-- **Platform Scope**: Native desktop UI targets macOS Apple Silicon (`arm64`); Python CLI and MCP server support macOS and Linux.
+- **Platform Scope**: Native desktop UI targets macOS Apple Silicon (`arm64`); Python CLI and MCP server support macOS and Linux (embeddings use XDG cache on Linux; set `SIFTARK_LIBRARY_ROOT`, `SIFTARK_CONFIG_PATH`, and `SIFTARK_SECRETS_DIR` explicitly for non-macOS config/secrets paths).

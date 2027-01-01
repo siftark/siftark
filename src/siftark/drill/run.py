@@ -35,8 +35,9 @@ from siftark.service.user_config import DEFAULT_BACKUP_ROOT
 #: Default backup base directory for restore drills.
 DEFAULT_BACKUP_BASE = DEFAULT_BACKUP_ROOT
 
-#: 备份目录名前缀（真实跑生成 ``web-clips-backup-YYYYMMDD-HHMMSS/``）
-BACKUP_DIR_PREFIX = "web-clips-backup-"
+#: 备份目录名前缀（真实跑生成 ``siftark-backup-YYYYMMDD-HHMMSS/``）
+BACKUP_DIR_PREFIX = "siftark-backup-"
+COMPAT_BACKUP_DIR_PREFIXES: tuple[str, ...] = ("siftark-backup-", "web-clips-backup-")
 
 #: 恢复目录名前缀（独立临时目录，不在备份目录内）
 RESTORE_DIR_PREFIX = "restore-drill-"
@@ -84,7 +85,7 @@ def run_drill(
 ) -> DrillReport:
     """对 root 跑四步演练：备份 → 恢复 → 重建索引 → 离线验证。
 
-    - 备份落 ``<backup_base>/web-clips-backup-<ts>/``（保留，不清删）；
+    - 备份落 ``<backup_base>/siftark-backup-<ts>/``（保留，不清删）；
     - 恢复落 ``<backup_base>/restore-drill-<ts>/``（独立临时目录）；
     - 全部成功且 keep_restore_dir=False 时删除恢复目录；失败时保留现场；
     - 任一步失败即停，all_ok=False，已产出步骤保留在 steps 里。

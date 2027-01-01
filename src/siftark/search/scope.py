@@ -203,9 +203,12 @@ _SELECTED_CAPTURE_SQL = (
     " AND d.capture_id IN (SELECT capture_id FROM ("
     " SELECT c2.capture_id, ROW_NUMBER() OVER (PARTITION BY c2.resource_id"
     " ORDER BY c2.captured_at DESC, c2.capture_id DESC) AS selected_rank"
-    " FROM captures c2 WHERE c2.capture_id IN ("
-    " SELECT d2.capture_id FROM documents d2 WHERE TRIM(d2.text) <> '')"
-    ") WHERE selected_rank = 1)"
+    " FROM captures c2 WHERE c2.coverage_mode IS NOT 'image_content'"
+    " AND c2.capture_id IN ("
+    " SELECT d2.capture_id FROM documents d2 WHERE TRIM(d2.text) <> ''"
+    " AND (d2.derivation_id IS NULL OR d2.derivation_id IN ("
+    " SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1))"
+    ")) WHERE selected_rank = 1)"
 )
 
 #: 显式 capture（docs 直限 d.capture_id；resources 经 captures 反查资源）
@@ -224,7 +227,8 @@ _TOPIC_SQL = (
 #: 标签（user_notes kind='tag' 精确等值；AND 语义——列出的标签须全有）
 _TAG_SQL = (
     " AND r.resource_id IN (SELECT sv_nt.resource_id FROM user_notes sv_nt"
-    " WHERE sv_nt.kind = 'tag' AND sv_nt.body = ?)"
+    " WHERE sv_nt.kind = 'tag' AND sv_nt.author = 'user' AND sv_nt.status = 'active'"
+    " AND sv_nt.body = ?)"
 )
 
 #: 读状态（无稀疏行 = 默认 unread，与 resource_user_state DDL 默认一致）

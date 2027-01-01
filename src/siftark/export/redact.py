@@ -29,9 +29,8 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
-from siftark.objects.manifest import MANIFEST_FORBIDDEN_PATTERNS
+from siftark.objects.manifest import MANIFEST_FORBIDDEN_PATTERNS, bounded_unquote_layers
 
 __all__ = [
     "API_SECRET_RE",
@@ -57,8 +56,16 @@ LIBRARY_ROOT_PLACEHOLDER = "<library_root>/..."
 #: 凭证形状命中后的统一占位
 REDACTED_PLACEHOLDER = "<redacted>"
 
-#: ``~`` 开头的绝对路径（前界防匹配普通字符；路径字符集不含空白与引号）
-_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])~[^\s'\"<>()\[\]]*")
+#: ``~`` 开头的家目录路径（不误伤 ~12ms / ~50% / ~~deprecated~~ 与 URL /~user/ 路径）
+_TILDE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_~])~[/\\][^\s'\"<>()\[\]]*"
+    r"|(?<![A-Za-z0-9_~/\\])~[A-Za-z0-9._-]+[/\\][^\s'\"<>()\[\]]*"
+)
+
+#: 本地 /Users/<user>/... 与 /home/<user>/... 绝对路径（库根之外同样脱敏）
+_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9._-]+/[^\s'\"<>()\[\],;，。；！？、]*"
+)
 
 #: Header-shaped secrets redacted in full (ASCII left boundary covers CJK-adjacent headers).
 _CREDENTIAL_HEADER_RE = re.compile(
@@ -69,22 +76,34 @@ CREDENTIAL_HEADER_RE = _CREDENTIAL_HEADER_RE
 #: Shared unquoted credential value class used by both plaintext and percent-encoded assignments.
 _UNQUOTED_CRED_VAL = r"[^\s,;<>&\"'，。；！？、]+"
 
-#: Key=value / key:value credential assignments redacted with BOTH key and value.
+#: Key=value / key:value / JSON "key": "value" credential assignments (key and value redacted).
 _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_])(?:token|cookie|passwd|signature)|"
     r"(?:authorization|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|"
     r"xsec_token|sessdata|pass_ticket|__biz|chksm|session[-_]?id|apikey|password|"
-    r"secret|private[-_]?key))\s*[:=]\s*(?:(?:bearer|basic)\s+)?"
+    r"secret|private[-_]?key))(?:\"|'|\\\"|\\')?\s*[:=]\s*(?:(?:bearer|basic)\s+)?"
     rf"(?:\\\"(?:\\.|[^\"\\])*\\\"|\\'(?:\\.|[^'\\])*\\'|"
-    rf"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|{_UNQUOTED_CRED_VAL})",
+    rf"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|{_UNQUOTED_CRED_VAL})"
+    r"|(?<![A-Za-z0-9_])sig\s*=\s*[^\s,;<>&\"'，。；！？、]{8,}",
     re.IGNORECASE,
 )
 CREDENTIAL_ASSIGNMENT_RE = _CREDENTIAL_ASSIGNMENT_RE
 
-#: Bare provider API secret tokens (ASCII boundaries preserve adjacent CJK prose).
+#: Bare provider API secret tokens (strict case for short prefixes avoids prose false positives).
 API_SECRET_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_-]{20,})",
-    re.IGNORECASE,
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?i:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_-]{20,})"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|github_pat_[0-9A-Za-z_]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r")"
+)
+
+#: PEM private key blocks (matched across lines so key bodies are redacted completely).
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?"
 )
 
 #: Standalone HTTP Basic candidate (strict Base64 alphabet preserves sentence punctuation).
@@ -101,18 +120,19 @@ _BASIC_AUTH_RE = re.compile(
     r"[A-Za-z0-9+/_-]{12,}={0,2}(?![A-Za-z0-9+/_=-])"
 )
 
-#: 导出面新增的凭证形状（manifest 全集之外）：cookie 赋值、JWT、Bearer/Basic 尾串、裸 API 凭证
+#: 导出面新增的凭证形状（manifest 全集之外）：cookie 赋值、JWT、Bearer/Basic 尾串、裸 API 凭证、PEM
 _EXTRA_PATTERNS: tuple[re.Pattern[str], ...] = (
     *(
         re.compile(p, re.IGNORECASE)
         for p in (
             r"(?<![A-Za-z0-9_])cookie\s*[=:]\s*\S{4,}",
-            r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}",
+            r"(?<![A-Za-z0-9_])(?-i:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
             r"(?<![A-Za-z0-9_])bearer\s+[A-Za-z0-9._+/=~-]{16,}",
         )
     ),
     _BASIC_AUTH_RE,
     API_SECRET_RE,
+    _PEM_PRIVATE_KEY_RE,
 )
 
 #: Percent-encoded parameter/token spans (assignment + auth scheme first, then generic token).
@@ -143,8 +163,11 @@ _ENCODED_CRED_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: URL userinfo (e.g. ``https://user:pass@host/path``) without matching ``/@handle`` paths.
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s?#\"<>\\{}]+@", re.IGNORECASE)
+#: URL userinfo (e.g. ``https://user:pass@``, ``ftp://``, ``postgres://``) without ``/@handle``.
+_URL_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)[^/\s?#\"<>\\{}]+@",
+    re.IGNORECASE,
+)
 
 #: 凭证形状全集（manifest 禁式 + 导出面新增）
 EXPORT_CREDENTIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -213,24 +236,25 @@ def encoded_credential_spans(text: str) -> list[tuple[int, int]]:
             ws_pos = next((i for i, ch in enumerate(raw) if ch.isspace()), None)
             pos = start + ws_pos + 1 if ws_pos is not None else max(end, start + 1)
             continue
-        d1 = unquote(raw)
-        d2 = unquote(d1)
-        if _has_credential_shape(d1) or _has_credential_shape(d2):
+        layers = bounded_unquote_layers(raw)
+        if any(_has_credential_shape(layer) for layer in layers):
+            deepest = layers[-1] if layers else raw
             # Preserve trailing sentence '.' after a standalone encoded Basic credential.
             if (
                 raw.endswith(".")
-                and not _CREDENTIAL_HEADER_RE.search(d2)
-                and not _CREDENTIAL_ASSIGNMENT_RE.search(d2)
-                and basic_auth_spans(d2)
+                and not _CREDENTIAL_HEADER_RE.search(deepest)
+                and not _CREDENTIAL_ASSIGNMENT_RE.search(deepest)
+                and basic_auth_spans(deepest)
             ):
                 trimmed_raw = raw.rstrip(".")
-                if trimmed_raw and basic_auth_spans(unquote(unquote(trimmed_raw))):
+                trimmed_layers = bounded_unquote_layers(trimmed_raw)
+                if trimmed_raw and any(basic_auth_spans(layer) for layer in trimmed_layers):
                     end -= len(raw) - len(trimmed_raw)
-            if _ENC_TRAILING_SCHEME_RE.search(d2):
+            if _ENC_TRAILING_SCHEME_RE.search(deepest):
                 tail = _ENC_SCHEME_TAIL_RE.match(text, end)
                 if tail is not None:
                     end = tail.end()
-            if _ENC_HEADER_KEY_RE.match(d1) or _ENC_HEADER_KEY_RE.match(d2):
+            if any(_ENC_HEADER_KEY_RE.match(layer) for layer in layers):
                 nl = text.find("\n", end)
                 cr = text.find("\r", end)
                 line_end = n
@@ -248,7 +272,7 @@ def encoded_credential_spans(text: str) -> list[tuple[int, int]]:
 
 
 def has_encoded_credentials(text: str) -> bool:
-    """Detect percent-encoded (up to 2 passes) credential keys/values."""
+    """Detect percent-encoded credentials across bounded iterative unquote passes."""
     return bool(encoded_credential_spans(text))
 
 
@@ -323,10 +347,11 @@ def redact_string(value: str, library_root: str | Path | None = None) -> str:
     if not isinstance(value, str) or not value:
         return value
     text = redact_credentials(value)
-    text = _TILDE_PATH_RE.sub(LIBRARY_ROOT_PLACEHOLDER, text)
     for variant in _library_root_variants(library_root):
         if len(variant) > 1:  # 单字符根（如 "/"）会把全部路径打成占位，跳过
             text = text.replace(variant, LIBRARY_ROOT_PLACEHOLDER)
+    text = _TILDE_PATH_RE.sub(LIBRARY_ROOT_PLACEHOLDER, text)
+    text = _HOME_PATH_RE.sub(LIBRARY_ROOT_PLACEHOLDER, text)
     return text
 
 
@@ -364,6 +389,8 @@ def find_leaks(obj_or_text: Any, library_root: str | Path | None = None) -> list
     hits: list[str] = []
     if _TILDE_PATH_RE.search(text):
         hits.append("tilde-path: '~' 开头的绝对路径未被占位")
+    if _HOME_PATH_RE.search(text):
+        hits.append("home-path: 本地家目录绝对路径未被占位")
     for variant in _library_root_variants(library_root):
         if len(variant) > 1 and variant in text:
             hits.append("library-root-path: 库根绝对路径未被占位")

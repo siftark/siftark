@@ -137,6 +137,85 @@ def _file_title(final_url: str) -> str | None:
     return decoded or None
 
 
+def _snapshot_manifest_journal(
+    lib_root: Path, writer: CaptureWriter, resource_id: str, capture_id: str
+):
+    from contextlib import suppress
+
+    from siftark.objects.layout import reject_symlinked_ancestors
+    from siftark.service.capture_journal import (
+        ARTICLE_PUBLISH_PENDING_DIR,
+        write_pending_journal,
+    )
+
+    reject_symlinked_ancestors(lib_root, writer.manifest_path)
+    old_manifest_bytes = (
+        writer.manifest_path.read_bytes() if writer.manifest_path.exists() else None
+    )
+    prev_cid: str | None = None
+    if old_manifest_bytes:
+        with suppress(ValueError, json.JSONDecodeError):
+            loaded = json.loads(old_manifest_bytes)
+            if isinstance(loaded, dict) and isinstance(loaded.get("capture_id"), str):
+                prev_cid = loaded["capture_id"]
+    pending_file = write_pending_journal(
+        lib_root,
+        ARTICLE_PUBLISH_PENDING_DIR,
+        resource_id=resource_id,
+        capture_id=capture_id,
+        previous_capture_id=prev_cid,
+        created_resource=False,
+        old_manifest_bytes=old_manifest_bytes,
+    )
+    return old_manifest_bytes, pending_file
+
+
+def _unlink_journal_quietly(pending_file: Path, capture_id: str) -> None:
+    import logging
+
+    try:
+        pending_file.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "failed to remove pending journal for %s after completion (%s)",
+            capture_id,
+            type(exc).__name__,
+        )
+
+
+def _restore_manifest_if_uncommitted(
+    conn: sqlite3.Connection,
+    writer: CaptureWriter,
+    capture_id: str,
+    old_manifest_bytes: bytes | None,
+    pending_file: Path,
+) -> None:
+    import logging
+
+    from siftark.objects.writer import atomic_write_bytes
+
+    try:
+        committed = conn.execute(
+            "SELECT 1 FROM captures WHERE capture_id=?", (capture_id,)
+        ).fetchone()
+        if committed is None and writer.manifest_path.exists():
+            disk = json.loads(writer.manifest_path.read_bytes())
+            if disk.get("capture_id") == capture_id:
+                if old_manifest_bytes is not None:
+                    atomic_write_bytes(writer.manifest_path, old_manifest_bytes)
+                else:
+                    writer.manifest_path.unlink(missing_ok=True)
+    except Exception as exc:
+        # Leave pending_file on disk so startup/backup recovery completes rollback.
+        logging.getLogger(__name__).warning(
+            "manifest rollback incomplete for %s (%s); keeping pending journal",
+            capture_id,
+            type(exc).__name__,
+        )
+        return
+    _unlink_journal_quietly(pending_file, capture_id)
+
+
 def _register_file_only_capture(
     conn: sqlite3.Connection,
     queue: JobQueue,
@@ -194,63 +273,78 @@ def _register_file_only_capture(
         "artifacts": [],
         "relations": [],
     }
+    old_manifest_bytes: bytes | None = None
+    pending_file: Path | None = None
+    failure: tuple[JobState, str] | None = None
+    from siftark.service.capture_journal import capture_publish_lock
+
     try:
-        writer.write_manifest(manifest)
-        writer.finish()
-        conn.execute("BEGIN")
-        conn.execute(
-            "INSERT INTO captures (capture_id, resource_id, submitted_url, resolved_page_url, "
-            "captured_at, access_state, adapter, adapter_revision, coverage_mode, "
-            "coverage_complete, missing, published_at, dir) "
-            "VALUES (?, ?, ?, ?, ?, 'public', ?, ?, ?, 1, '[]', NULL, ?)",
-            (
-                capture_id,
-                resource_id,
-                submitted_url,
-                resolved_page_url,
-                captured_at,
-                ADAPTER_NAME,
-                adapter_revision,
-                COVERAGE_METADATA_ONLY,
-                f"objects/{resource_id}/captures/{capture_id}",
-            ),
-        )
-        # 回填规则与文章路径同构：title 只在空时写（不覆盖），content_type
-        # 仅 unknown → file（人工定型的不动）；save_intent 仅 NULL →
-        # file_register（R03-T18：文件登记意图与类型同源，不覆盖显式选择）
-        sql_backfill_file = "UPDATE resources SET title=COALESCE(title, ?), content_type=CASE WHEN content_type='unknown' THEN 'file' ELSE content_type END, save_intent=CASE WHEN save_intent IS NULL THEN 'file_register' ELSE save_intent END WHERE resource_id=?"  # noqa: E501
-        conn.execute(sql_backfill_file, (_file_title(file_headers.final_url), resource_id))
-        conn.execute(
-            "UPDATE jobs SET capture_id=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
-            "WHERE job_id=?",
-            (capture_id, job_id),
-        )
-        conn.commit()
-    except ManifestInvalid:
-        return record_capture_failure(
-            queue,
-            job_id,
-            JobState.UNAVAILABLE,
-            "schema_mismatch",
-            resource_id=resource_id,
-            capture_dir=writer.capture_dir,
-        )
-    except CaptureIntegrityError:
-        return record_capture_failure(
-            queue,
-            job_id,
-            JobState.RETRYABLE_FAILURE,
-            "internal_error",
-            resource_id=resource_id,
-            capture_dir=writer.capture_dir,
-        )
+        with capture_publish_lock(Path(library_root)):
+            try:
+                old_manifest_bytes, pending_file = _snapshot_manifest_journal(
+                    Path(library_root), writer, resource_id, capture_id
+                )
+                writer.write_manifest(manifest)
+                writer.finish()
+                conn.execute("BEGIN")
+                conn.execute(
+                    "INSERT INTO captures (capture_id, resource_id, submitted_url, "
+                    "resolved_page_url, captured_at, access_state, adapter, adapter_revision, "
+                    "coverage_mode, coverage_complete, missing, published_at, dir) "
+                    "VALUES (?, ?, ?, ?, ?, 'public', ?, ?, ?, 1, '[]', NULL, ?)",
+                    (
+                        capture_id,
+                        resource_id,
+                        submitted_url,
+                        resolved_page_url,
+                        captured_at,
+                        ADAPTER_NAME,
+                        adapter_revision,
+                        COVERAGE_METADATA_ONLY,
+                        f"objects/{resource_id}/captures/{capture_id}",
+                    ),
+                )
+                # 回填规则与文章路径同构：title 只在空时写（不覆盖），content_type
+                # 仅 unknown → file（人工定型的不动）；save_intent 仅 NULL →
+                # file_register（R03-T18：文件登记意图与类型同源，不覆盖显式选择）
+                sql_backfill_file = "UPDATE resources SET title=COALESCE(title, ?), content_type=CASE WHEN content_type='unknown' THEN 'file' ELSE content_type END, save_intent=CASE WHEN save_intent IS NULL THEN 'file_register' ELSE save_intent END WHERE resource_id=?"  # noqa: E501
+                conn.execute(sql_backfill_file, (_file_title(file_headers.final_url), resource_id))
+                conn.execute(
+                    "UPDATE jobs SET capture_id=?, "
+                    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
+                    (capture_id, job_id),
+                )
+                conn.commit()
+                _unlink_journal_quietly(pending_file, capture_id)
+            except ManifestInvalid:
+                if pending_file is not None:
+                    _restore_manifest_if_uncommitted(
+                        conn, writer, capture_id, old_manifest_bytes, pending_file
+                    )
+                failure = (JobState.UNAVAILABLE, "schema_mismatch")
+            except CaptureIntegrityError:
+                if pending_file is not None:
+                    _restore_manifest_if_uncommitted(
+                        conn, writer, capture_id, old_manifest_bytes, pending_file
+                    )
+                failure = (JobState.RETRYABLE_FAILURE, "internal_error")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                if pending_file is not None:
+                    _restore_manifest_if_uncommitted(
+                        conn, writer, capture_id, old_manifest_bytes, pending_file
+                    )
+                failure = (JobState.RETRYABLE_FAILURE, "internal_error")
     except BaseException:
-        conn.rollback()
+        failure = (JobState.RETRYABLE_FAILURE, "internal_error")
+
+    if failure is not None:
         return record_capture_failure(
             queue,
             job_id,
-            JobState.RETRYABLE_FAILURE,
-            "internal_error",
+            failure[0],
+            failure[1],
             resource_id=resource_id,
             capture_dir=writer.capture_dir,
         )
@@ -401,60 +495,71 @@ def _register_rendered_capture(
         "artifacts": [dataclasses.asdict(r) for r in writer.artifacts],
         "relations": [],
     }
-    writer.write_manifest(manifest)
-    writer.finish()
-    conn.execute("BEGIN")
-    try:
-        conn.execute(
-            "INSERT INTO captures (capture_id, resource_id, submitted_url, resolved_page_url, "
-            "captured_at, access_state, adapter, adapter_revision, coverage_mode, "
-            "coverage_complete, missing, published_at, dir) "
-            "VALUES (?, ?, ?, ?, ?, 'public', ?, ?, ?, ?, ?, NULL, ?)",
-            (
-                capture_id,
-                resource_id,
-                submitted_url,
-                resolved_page_url,
-                captured_at,
-                ADAPTER_NAME,
-                adapter_revision,
-                COVERAGE_FULL_TEXT,
-                1 if manifest["coverage"]["complete"] else 0,
-                json.dumps(manifest["coverage"]["missing"], ensure_ascii=False),
-                f"objects/{resource_id}/captures/{capture_id}",
-            ),
+    from siftark.service.capture_journal import capture_publish_lock
+
+    with capture_publish_lock(Path(writer_root)):
+        old_manifest_bytes, pending_file = _snapshot_manifest_journal(
+            Path(writer_root), writer, resource_id, capture_id
         )
-        for record in writer.artifacts:
+        try:
+            writer.write_manifest(manifest)
+            writer.finish()
+            conn.execute("BEGIN")
             conn.execute(
-                "INSERT INTO artifacts (artifact_id, capture_id, kind, path, mime, bytes, sha256) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO captures (capture_id, resource_id, submitted_url, resolved_page_url, "
+                "captured_at, access_state, adapter, adapter_revision, coverage_mode, "
+                "coverage_complete, missing, published_at, dir) "
+                "VALUES (?, ?, ?, ?, ?, 'public', ?, ?, ?, ?, ?, NULL, ?)",
                 (
-                    new_ulid(),
                     capture_id,
-                    record.kind,
-                    record.path,
-                    record.mime,
-                    record.bytes,
-                    record.sha256,
+                    resource_id,
+                    submitted_url,
+                    resolved_page_url,
+                    captured_at,
+                    ADAPTER_NAME,
+                    adapter_revision,
+                    COVERAGE_FULL_TEXT,
+                    1 if manifest["coverage"]["complete"] else 0,
+                    json.dumps(manifest["coverage"]["missing"], ensure_ascii=False),
+                    f"objects/{resource_id}/captures/{capture_id}",
                 ),
             )
-        conn.execute(
-            "UPDATE resources SET content_type=CASE WHEN content_type='unknown' "
-            "THEN 'article' ELSE content_type END WHERE resource_id=?",
-            (resource_id,),
-        )
-        conn.execute(
-            "UPDATE jobs SET capture_id=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
-            "WHERE job_id=?",
-            (capture_id, job_id),
-        )
-        stats = write_blocks(
-            conn, capture_id, doc_result.blocks, basis=f"render-v1:{renderer_name}"
-        )
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
+            for record in writer.artifacts:
+                conn.execute(
+                    "INSERT INTO artifacts (artifact_id, capture_id, kind, path, mime, bytes, "
+                    "sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        new_ulid(),
+                        capture_id,
+                        record.kind,
+                        record.path,
+                        record.mime,
+                        record.bytes,
+                        record.sha256,
+                    ),
+                )
+            conn.execute(
+                "UPDATE resources SET content_type=CASE WHEN content_type='unknown' "
+                "THEN 'article' ELSE content_type END WHERE resource_id=?",
+                (resource_id,),
+            )
+            conn.execute(
+                "UPDATE jobs SET capture_id=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                "WHERE job_id=?",
+                (capture_id, job_id),
+            )
+            stats = write_blocks(
+                conn, capture_id, doc_result.blocks, basis=f"render-v1:{renderer_name}"
+            )
+            conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            _restore_manifest_if_uncommitted(
+                conn, writer, capture_id, old_manifest_bytes, pending_file
+            )
+            raise
+        _unlink_journal_quietly(pending_file, capture_id)
     evaluate_capture_quality(
         conn,
         QualityInput(
@@ -767,27 +872,40 @@ def _store_article(
             "artifacts": [dataclasses.asdict(record) for record in writer.artifacts],
             "relations": [],
         }
-        writer.write_manifest(manifest)
-        writer.finish()
+        from siftark.service.capture_journal import capture_publish_lock
 
-        current_rows = register_article_capture(
-            conn,
-            adapter=ADAPTER_NAME,
-            job_id=job_id,
-            resource_id=resource_id,
-            capture_id=capture_id,
-            submitted_url=submitted_url,
-            resolved_page_url=resolved_page_url,
-            captured_at=captured_at,
-            published_at=manifest["published_at"],
-            adapter_revision=adapter_revision,
-            coverage_complete=not missing,
-            missing=missing,
-            capture_rel_dir=f"objects/{resource_id}/captures/{capture_id}",
-            writer=writer,
-            article=article,
-            doc_result=doc_result,
-        )
+        with capture_publish_lock(Path(library_root)):
+            old_manifest_bytes, pending_file = _snapshot_manifest_journal(
+                Path(library_root), writer, resource_id, capture_id
+            )
+            try:
+                writer.write_manifest(manifest)
+                writer.finish()
+
+                current_rows = register_article_capture(
+                    conn,
+                    adapter=ADAPTER_NAME,
+                    job_id=job_id,
+                    resource_id=resource_id,
+                    capture_id=capture_id,
+                    submitted_url=submitted_url,
+                    resolved_page_url=resolved_page_url,
+                    captured_at=captured_at,
+                    published_at=manifest["published_at"],
+                    adapter_revision=adapter_revision,
+                    coverage_complete=not missing,
+                    missing=missing,
+                    capture_rel_dir=f"objects/{resource_id}/captures/{capture_id}",
+                    writer=writer,
+                    article=article,
+                    doc_result=doc_result,
+                )
+            except BaseException:
+                _restore_manifest_if_uncommitted(
+                    conn, writer, capture_id, old_manifest_bytes, pending_file
+                )
+                raise
+            _unlink_journal_quietly(pending_file, capture_id)
         # R03-T06：分层质量评估（同事务外独立提交；HTTP 直取路径无渲染
         # 视图清单，动态表缺口由 empty_table_hints 提示——V05 语义）
         from siftark.service.quality_check import (

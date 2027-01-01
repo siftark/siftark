@@ -984,15 +984,9 @@ def _positive_int_or_none(value: object) -> int | None:
 
 
 def _cache_row_is_explicit_video(row: Mapping[str, object]) -> bool:
-    """Return True for registered cache rows with explicit video/* MIME.
-
-    Preserves the historical ``tests/asr/deeplib.py`` fixture that seeds
-    ``kind='audio'``, ``.m4a``, ``mime='video/mp4'``, and dummy ``sha256='0'*64``.
-    """
+    """Return True for registered cache rows with explicit video/* MIME."""
     row_mime = str(row["mime"] or "").strip().lower()
-    if not row_mime.startswith("video/"):
-        return False
-    return not (row["kind"] == KIND_AUDIO and row["sha256"] == "0" * 64)
+    return row_mime.startswith("video/")
 
 
 def verify_registered_media_file(

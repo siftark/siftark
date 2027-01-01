@@ -30,9 +30,11 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin
 
+import lxml.etree
 import lxml.html
 from lxml.html import HtmlElement
 from readability import Document
+from readability.readability import Unparseable
 
 from siftark.adapters.web.image_sources import (
     count_unrasterized_charts,
@@ -209,7 +211,12 @@ def _inline(el: HtmlElement, base_url: str, *, in_li: bool = False) -> str:
         elif tag == "code":
             code_text = child.text_content()
             if code_text.strip():
-                parts.append(f"`{code_text.strip()}`")
+                stripped = code_text.strip()
+                fence = _backtick_fence(stripped, min_len=1)
+                if stripped.startswith("`") or stripped.endswith("`"):
+                    parts.append(f"{fence} {stripped} {fence}")
+                else:
+                    parts.append(f"{fence}{stripped}{fence}")
         elif tag == "a":
             inner = _inline(child, base_url).strip()
             href = _absolute(child.get("href") or "", base_url)
@@ -256,6 +263,31 @@ def _image_md(el: HtmlElement, src: str) -> str:
     return f"![{alt}]({src}{title_part})"
 
 
+def _backtick_fence(content: str, *, min_len: int) -> str:
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", content)), default=0)
+    return "`" * max(min_len, longest + 1)
+
+
+def _extract_pre_text(el: HtmlElement) -> str:
+    """Collect text inside ``<pre>``, turning ``<br>`` elements into newlines."""
+    parts: list[str] = []
+    if el.text:
+        parts.append(el.text)
+    for child in el:
+        if not isinstance(child.tag, str):
+            continue
+        tag = child.tag.lower()
+        if tag in _INLINE_SKIP_TAGS:
+            pass
+        elif tag == "br":
+            parts.append("\n")
+        else:
+            parts.append(_extract_pre_text(child))
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
 def _fenced_code(el: HtmlElement) -> str:
     lang = ""
     for node in [el, *el.iter("code")]:
@@ -266,17 +298,35 @@ def _fenced_code(el: HtmlElement) -> str:
                 break
         if lang:
             break
-    code = el.text_content().rstrip("\n")
-    return f"```{lang}\n{code}\n```"
+    code = _extract_pre_text(el).rstrip("\n")
+    fence = _backtick_fence(code, min_len=3)
+    return f"{fence}{lang}\n{code}\n{fence}"
+
+
+def _direct_table_rows(table_el: HtmlElement) -> list[HtmlElement]:
+    """Return ``<tr>`` rows owned directly by ``table_el`` (excluding nested tables)."""
+    rows: list[HtmlElement] = []
+    for child in table_el:
+        if not isinstance(child.tag, str):
+            continue
+        tag = child.tag.lower()
+        if tag == "tr":
+            rows.append(child)
+        elif tag in ("thead", "tbody", "tfoot"):
+            for sub in child:
+                if isinstance(sub.tag, str) and sub.tag.lower() == "tr":
+                    rows.append(sub)
+    return rows
 
 
 def _table(el: HtmlElement, base_url: str) -> str:
     rows: list[list[str]] = []
-    for tr in el.iter("tr"):
+    for tr in _direct_table_rows(el):
         cells = []
         for cell in tr:
             if isinstance(cell.tag, str) and cell.tag.lower() in ("th", "td"):
-                text = _collapse(_inline(cell, base_url)).replace("|", "\\|")
+                rendered = _render_children(cell, base_url)
+                text = _collapse(rendered).replace("|", "\\|")
                 cells.append(text)
         if cells:
             rows.append(cells)
@@ -291,28 +341,83 @@ def _table(el: HtmlElement, base_url: str) -> str:
     return "\n".join(lines)
 
 
+def _render_li_parts(li: HtmlElement, base_url: str, *, depth: int) -> tuple[str, list[str]]:
+    """Render an ``<li>`` preserving ``<p>``, ``<pre>``, and other block children."""
+    inline_buf: list[str] = []
+    parts: list[str] = []
+
+    def flush_inline() -> None:
+        if inline_buf:
+            text = _collapse("".join(inline_buf))
+            if text:
+                parts.append(text)
+            inline_buf.clear()
+
+    if li.text and li.text.strip("\n"):
+        inline_buf.append(li.text)
+    for child in li:
+        if not isinstance(child.tag, str):
+            continue
+        tag = child.tag.lower()
+        if tag in _INLINE_SKIP_TAGS:
+            pass
+        elif tag == "ul":
+            flush_inline()
+            nested = _list(child, base_url, ordered=False, depth=depth + 1)
+            if nested:
+                parts.append(nested)
+        elif tag == "ol":
+            flush_inline()
+            nested = _list(child, base_url, ordered=True, depth=depth + 1)
+            if nested:
+                parts.append(nested)
+        elif tag == "br":
+            inline_buf.append("\n")
+        elif tag in _BLOCK_TAGS and tag not in _TRANSPARENT_TAGS:
+            flush_inline()
+            block = _render_block(child, base_url)
+            if block.strip():
+                parts.append(block)
+        elif tag == "img":
+            src = extract_image_url(child, base_url)
+            if src:
+                inline_buf.append(_image_md(child, src))
+        else:
+            rendered = _inline(child, base_url, in_li=True)
+            if rendered:
+                inline_buf.append(rendered)
+        if child.tail and child.tail.strip("\n"):
+            inline_buf.append(child.tail)
+    flush_inline()
+
+    if not parts:
+        return "", []
+    first = parts[0]
+    if "\n" in first or first.startswith("  " * (depth + 1)):
+        return "", parts
+    return first, parts[1:]
+
+
 def _list(el: HtmlElement, base_url: str, *, ordered: bool, depth: int = 0) -> str:
     lines: list[str] = []
+    indent = "  " * depth
+    cont_indent = "  " * (depth + 1)
     index = 0
     for li in el:
         if not (isinstance(li.tag, str) and li.tag.lower() == "li"):
             continue
         index += 1
         marker = f"{index}. " if ordered else "- "
-        text = _collapse(_inline(li, base_url, in_li=True))
-        lines.append(f"{'  ' * depth}{marker}{text}".rstrip())
-        for child in li:
-            if not isinstance(child.tag, str):
-                continue
-            tag = child.tag.lower()
-            if tag == "ul":
-                nested = _list(child, base_url, ordered=False, depth=depth + 1)
-            elif tag == "ol":
-                nested = _list(child, base_url, ordered=True, depth=depth + 1)
+        head, extras = _render_li_parts(li, base_url, depth=depth)
+        lines.append(f"{indent}{marker}{head}".rstrip())
+        for extra in extras:
+            if extra.startswith(cont_indent) or extra.startswith(f"{cont_indent}- "):
+                lines.append(extra)
             else:
-                continue
-            if nested:
-                lines.append(nested)
+                indented = "\n".join(
+                    f"{cont_indent}{line}" if line else "" for line in extra.splitlines()
+                )
+                lines.append(indented)
     return "\n".join(lines)
 
 
@@ -412,13 +517,12 @@ def _render_children(el: HtmlElement, base_url: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _collect_embedded_urls(scope: HtmlElement | None) -> list[str]:
+def _collect_embedded_urls(scope: HtmlElement | None, *, base_url: str = "") -> list[str]:
     if scope is None:
         return []
     urls: list[str] = []
     for el in scope.iter(*_EMBED_TAGS):
-        comment = _embedded_comment(el, base_url="")
-        # _embedded_comment 里 base_url 为空时不做绝对化（保持原样），仅取非空 src
+        comment = _embedded_comment(el, base_url=base_url)
         match = re.search(r"embedded media: (\S+)", comment)
         if match and match.group(1) not in urls:
             urls.append(match.group(1))
@@ -445,14 +549,34 @@ def extract_article(html: str, url: str) -> ExtractedArticle:
     :param html: 原始响应 HTML（FetchedPage.html）
     :param url: 页面 URL（相对链接/图片地址绝对化的基准）
     """
-    doc = Document(html, url=url)
-    content_html = doc.summary(html_partial=True)
-    readability_title = (doc.short_title() or "").strip()
+    if not html or not html.strip():
+        return ExtractedArticle(
+            title="",
+            author=None,
+            published_at=None,
+            content_html="",
+            content_md="",
+            paragraphs=[],
+            unrasterized_charts=0,
+        )
+    try:
+        doc = Document(html, url=url)
+        content_html = doc.summary(html_partial=True)
+        readability_title = (doc.short_title() or "").strip()
+        page_root = lxml.html.fromstring(html)
+        content_root = lxml.html.fromstring(content_html)
+    except (Unparseable, lxml.etree.LxmlError, ValueError):
+        return ExtractedArticle(
+            title="",
+            author=None,
+            published_at=None,
+            content_html="",
+            content_md="",
+            paragraphs=[],
+            unrasterized_charts=0,
+        )
 
-    page_root = lxml.html.fromstring(html)
     title, author, published_at = _extract_metadata(page_root, readability_title)
-
-    content_root = lxml.html.fromstring(content_html)
     content_md = _render_children(content_root, url).strip()
 
     paragraphs = [
@@ -463,7 +587,9 @@ def extract_article(html: str, url: str) -> ExtractedArticle:
 
     emitted = set(_EMBEDDED_MD_RE.findall(content_md))
     fallback_urls = [
-        src for src in _collect_embedded_urls(_content_scope(page_root)) if src not in emitted
+        src
+        for src in _collect_embedded_urls(_content_scope(page_root), base_url=url)
+        if src not in emitted
     ]
     if fallback_urls:
         extra = "\n\n".join(f"<!-- embedded media: {src} -->" for src in fallback_urls)

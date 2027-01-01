@@ -437,7 +437,7 @@ async fn test(desk: &Entity<Desk>, path: &Path, cx: &mut AsyncWindowContext) -> 
         cx.update(|_, app| matches!(&desk.read(app).page,Page::Hits(h) if !h.items.is_empty()))?,
         "search"
     );
-    click(480., 204., cx).await?;
+    press(("result", 0usize), cx).await?;
     save(desk, path, "search-reading", cx).await?;
     ensure!(
         cx.update(|_, app| matches!(&desk.read(app).page,Page::Article(a) if a.focus.is_some()))?,
@@ -521,7 +521,7 @@ async fn test(desk: &Entity<Desk>, path: &Path, cx: &mut AsyncWindowContext) -> 
     )?;
     save(desk, path, "find-note", cx).await?;
     ensure!(cx.update(|_,app|matches!(&desk.read(app).page,Page::Hits(h) if h.items.first().is_some_and(|t|t.note.is_some())))?,"note search");
-    click(480., 204., cx).await?;
+    press(("result", 0usize), cx).await?;
     save(desk, path, "note-attribution", cx).await?;
     ensure!(
         cx.update(|_, app| desk.read(app).panel == Some(Panel::Notes)
@@ -640,10 +640,15 @@ async fn test_intake(desk: &Entity<Desk>, path: &Path, cx: &mut AsyncWindowConte
     drop_files(vec![source.clone(), second], cx).await?;
     save(desk, path, "multiple", cx).await?;
     ensure!(
-        cx.update(|_, app| desk.read(app).file.is_none() && desk.read(app).notice.is_some())?,
+        cx.update(|_, app| {
+            let d = desk.read(app);
+            d.file.as_ref() == Some(&source) && d.drop_queue.len() == 1 && d.notice.is_some()
+        })?,
         "multiple files"
     );
     act(desk, Act::Dismiss, cx)?;
+    act(desk, Act::ClearFile, cx)?;
+    cx.update(|_, app| desk.update(app, |d, _| d.drop_queue.clear()))?;
     drop_files(vec![source.clone()], cx).await?;
     save(desk, path, "dropped", cx).await?;
     ensure!(
@@ -657,12 +662,9 @@ async fn test_intake(desk: &Entity<Desk>, path: &Path, cx: &mut AsyncWindowConte
     save(desk, path, "need-link", cx).await?;
     ensure!(
         cx.update(|_, app| {
-            let d = desk.read(app);
-            d.file.as_ref() == Some(&source)
-                && d.nav.total == 9
-                && d.notice.as_ref().is_some_and(|s| s.contains("来源链接"))
+            matches!(&desk.read(app).page, Page::Article(a) if a.readable && !a.docs.is_empty() && desk.read(app).nav.total == 10)
         })?,
-        "missing source"
+        "local doc without url"
     );
     act(desk, Act::Dismiss, cx)?;
     act(desk, Act::ClearFile, cx)?;
@@ -675,7 +677,7 @@ async fn test_intake(desk: &Entity<Desk>, path: &Path, cx: &mut AsyncWindowConte
     save(desk, path, "photo-form", cx).await?;
     act(desk, Act::Capture, cx)?;
     save(desk, path, "photo", cx).await?;
-    ensure!(cx.update(|_,app|matches!(&desk.read(app).page,Page::Article(a) if a.images.len()==1 && a.docs.is_empty() && !a.readable && a.notes.len()==1 && desk.read(app).nav.total==10))?, "local image");
+    ensure!(cx.update(|_,app|matches!(&desk.read(app).page,Page::Article(a) if a.images.len()==1 && a.docs.is_empty() && !a.readable && a.notes.len()==1 && desk.read(app).nav.total==11))?, "local image");
     act(
         desk,
         Act::Go(Route::Search(

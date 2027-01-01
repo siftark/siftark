@@ -54,8 +54,13 @@ _VTT_SPAN = re.compile(
 #: vtt 块级元数据行（cue 文本不该长这样，防串进时间戳文本）
 _VTT_META_PREFIXES = ("WEBVTT", "NOTE", "Kind:", "Language:", "Region:", "Style:")
 
-#: vtt 行内样式/时间标签（平台自动轨 vtt 的 <c> 与 <00:00:01.234> 内嵌标签）
-_VTT_INLINE_TAG = re.compile(r"<[^>]+>")
+#: vtt 行内样式/时间标签（仅剥离真实 WebVTT 时间戳和格式标签，保留 List<String> / a < b && c > d）
+_VTT_INLINE_TAG = re.compile(
+    r"<\d{1,3}:\d{2}(?::\d{2})?\.\d{3}>"
+    r"|</?(?:c|i|b|u|v|lang|ruby|rt)(?:\.[^>\s]+)?(?:\s+[^>]*)?>"
+)
+#: 仅在 cue 块之外识别的独立元数据块头
+_VTT_BLOCK_SKIP_RE = re.compile(r"^(?:NOTE(?:\s|$|:)|STYLE(?:\s|$|:)|REGION(?:\s|$|:))", re.I)
 
 
 class SubtitleFormatError(Exception):
@@ -89,7 +94,7 @@ def read_payload(path: str | Path) -> tuple[str, str]:
     vtt 判型 = ``WEBVTT`` 头；json3 判型 = JSON 对象含 ``events`` 列表。
     其余 raise SubtitleFormatError（本函数不做任何语义解析）。
     """
-    text = Path(path).read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8-sig")
     if text.lstrip()[:6].upper() == "WEBVTT":
         return text, "vtt"
     if _looks_json3(text):
@@ -105,10 +110,13 @@ def _vtt_ms(hours: str | None, minutes: str, seconds: str, millis: str) -> int:
 
 
 def _cues_from_vtt(raw_text: str) -> tuple[Cue, ...]:
+    cleaned_raw = raw_text.lstrip("\ufeff")
     spans: list[Cue] = []
     pending_start: int | None = None
     pending_end: int | None = None
     pending_lines: list[str] = []
+    in_header = True
+    skip_block = False
 
     def _flush() -> None:
         nonlocal pending_start, pending_end, pending_lines
@@ -119,20 +127,32 @@ def _cues_from_vtt(raw_text: str) -> tuple[Cue, ...]:
         pending_start = pending_end = None
         pending_lines = []
 
-    for raw in raw_text.splitlines():
-        line = _VTT_INLINE_TAG.sub("", raw).strip()
+    for raw in cleaned_raw.splitlines():
         match = _VTT_SPAN.match(raw)
         if match:
             _flush()
+            in_header = False
+            skip_block = False
             pending_start = _vtt_ms(match.group(1), match.group(2), match.group(3), match.group(4))
             pending_end = _vtt_ms(match.group(5), match.group(6), match.group(7), match.group(8))
             continue
-        if not line:
+        stripped_raw = raw.strip()
+        if not stripped_raw:
             _flush()
+            in_header = False
+            skip_block = False
             continue
-        if pending_start is None or line.startswith(_VTT_META_PREFIXES):
+        if pending_start is not None:
+            # Inside an active cue body: keep lines even if they start with NOTE:/Language:/etc.
+            line = _VTT_INLINE_TAG.sub("", raw).strip()
+            if line:
+                pending_lines.append(line)
             continue
-        pending_lines.append(line)
+        if in_header or skip_block:
+            continue
+        if _VTT_BLOCK_SKIP_RE.match(stripped_raw) or stripped_raw.startswith(_VTT_META_PREFIXES):
+            skip_block = True
+            continue
     _flush()
     return tuple(spans)
 

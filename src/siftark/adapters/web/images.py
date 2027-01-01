@@ -70,10 +70,90 @@ MAX_REMOTE_IMAGE_CANDIDATES = 64
 #: data: URI 小图落盘上限（100KB）
 MAX_DATA_URI_BYTES = 100 * 1024
 
-#: Markdown 图片语法：![alt](url "title")
-_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+\"([^\"]*)\")?\s*\)")
+#: Backward-compatible image regex (supports up to two levels of balanced parens in URLs).
+_MD_IMAGE_RE = re.compile(
+    r"!\[([^\]]*)\]\(\s*"
+    r"(<[^>]+>|(?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+)"
+    r'(?:\s+"([^"]*)")?\s*\)'
+)
 #: 代码围栏与行内代码：图片本地化跳过代码段，避免改写示例代码或意外请求示例 URL
 _MD_CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)")
+
+
+def _sub_md_images(segment: str, repl) -> str:
+    """Replace Markdown images ``![alt](url "title")`` supporting balanced parens in URLs."""
+    out: list[str] = []
+    pos = 0
+    length = len(segment)
+    while pos < length:
+        start = segment.find("![", pos)
+        if start == -1:
+            out.append(segment[pos:])
+            break
+        out.append(segment[pos:start])
+        alt_end = segment.find("]", start + 2)
+        if alt_end == -1 or alt_end + 1 >= length or segment[alt_end + 1] != "(":
+            out.append(segment[start : start + 2])
+            pos = start + 2
+            continue
+        alt = segment[start + 2 : alt_end]
+        cursor = alt_end + 2
+        while cursor < length and segment[cursor].isspace():
+            cursor += 1
+        if cursor >= length:
+            out.append(segment[start:])
+            break
+        if segment[cursor] == "<":
+            url_end = segment.find(">", cursor + 1)
+            if url_end == -1:
+                out.append(segment[start : cursor + 1])
+                pos = cursor + 1
+                continue
+            raw_url = segment[cursor + 1 : url_end]
+            cursor = url_end + 1
+        else:
+            url_start = cursor
+            depth = 0
+            while cursor < length:
+                ch = segment[cursor]
+                if ch == "\\" and cursor + 1 < length:
+                    cursor += 2
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif ch.isspace():
+                    break
+                cursor += 1
+            raw_url = segment[url_start:cursor]
+            if not raw_url:
+                out.append(segment[start:cursor])
+                pos = cursor
+                continue
+        while cursor < length and segment[cursor].isspace():
+            cursor += 1
+        title = ""
+        if cursor < length and segment[cursor] == '"':
+            title_end = segment.find('"', cursor + 1)
+            if title_end == -1:
+                out.append(segment[start : cursor + 1])
+                pos = cursor + 1
+                continue
+            title = segment[cursor + 1 : title_end]
+            cursor = title_end + 1
+            while cursor < length and segment[cursor].isspace():
+                cursor += 1
+        if cursor < length and segment[cursor] == ")":
+            raw_match = segment[start : cursor + 1]
+            out.append(repl(raw_match, alt, raw_url, title))
+            pos = cursor + 1
+        else:
+            out.append(segment[start : alt_end + 2])
+            pos = alt_end + 2
+    return "".join(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +254,7 @@ def images_manifest_entries(outcomes: list[ImageOutcome]) -> list[dict]:
 
 
 def _decode_data_uri(uri: str) -> tuple[bytes, str] | None:
-    match = re.match(r"^data:([^;,]*)(;base64)?,(.*)$", uri, re.DOTALL)
+    match = re.match(r"^data:([^;,]*)(;base64)?,(.*)$", uri, re.DOTALL | re.IGNORECASE)
     if match is None:
         return None
     mime, is_b64, payload = match.groups()
@@ -205,7 +285,7 @@ class _ImageLocalizer:
     def process(self, url: str) -> ImageOutcome:
         if url in self._by_url:
             return ImageOutcome(url, "saved", self._by_url[url], None)
-        if url.startswith("data:"):
+        if url[:5].lower() == "data:":
             return self._save_data_uri(url)
         scheme = urlsplit(url).scheme.lower()
         if scheme not in ("http", "https"):
@@ -289,22 +369,22 @@ def localize_images(
     with SafeMediaSession(guard, policy, transport=transport) as session:
         localizer = _ImageLocalizer(writer, session, existing_images=existing_images)
 
-        def _replace(match: re.Match[str]) -> str:
-            alt, url, title = match.group(1), match.group(2).strip("<>"), match.group(3) or ""
+        def _replace(raw_match: str, alt: str, raw_url: str, title: str) -> str:
+            url = raw_url.strip("<>")
             lowered = url.lower()
             if not (
                 lowered.startswith("http://")
                 or lowered.startswith("https://")
                 or lowered.startswith("data:")
             ):
-                return match.group(0)
+                return raw_match
             outcome = dataclasses.replace(localizer.process(url), ordinal=len(outcomes) + 1)
             outcomes.append(outcome)
             title_part = f' "{title}"' if title else ""
             if outcome.status == "saved" and outcome.path:
                 return f"![{alt}]({outcome.path}{title_part})"
             if lowered.startswith("data:"):
-                return match.group(0)
+                return raw_match
             safe_url = safe_provenance_url(url)
             if safe_url:
                 return f"![{alt}]({safe_url}{title_part})"
@@ -312,6 +392,6 @@ def localize_images(
 
         parts = _MD_CODE_SEGMENT_RE.split(content_md)
         for idx in range(0, len(parts), 2):
-            parts[idx] = _MD_IMAGE_RE.sub(_replace, parts[idx])
+            parts[idx] = _sub_md_images(parts[idx], _replace)
         rewritten = "".join(parts)
     return rewritten, outcomes

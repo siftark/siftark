@@ -95,3 +95,42 @@ class TestHeuristicEdges:
     )
     def test_nothing_usable_is_empty_shell(self, html):
         assert classify_page(html, URL).failure == "empty_shell"
+
+    def test_noscript_style_stripped_when_head_style_present(self):
+        """ADAPT-BUG-01: drop_tree during iter must not skip <noscript><style>."""
+        css = "body{color:red;background:white;}" * 10
+        html = (
+            f"<html><head><style>x{{}}</style></head>"
+            f"<body><noscript><style>{css}</style>JS required</noscript></body></html>"
+        )
+        assert classify_page(html, URL) == PageVerdict(ok=False, failure="empty_shell")
+
+    def test_spa_shell_with_header_and_nav_is_empty_shell(self):
+        """ADAPT-BUG-17: site chrome (<header>/<nav>) does not count as article content."""
+        html = (
+            "<html><body><header><h1>MyApp</h1><nav><a href='/'>Home</a></nav></header>"
+            "<div id='root'></div></body></html>"
+        )
+        assert classify_page(html, URL) == PageVerdict(ok=False, failure="empty_shell")
+
+    def test_short_docs_not_false_positive_captcha_login_or_preview(self):
+        """ADAPT-BUG-17: benign short docs mentioning verify/author/preview pass."""
+        verify_doc = (
+            "<html><body><form action='/search'><input name='q'></form>"
+            "<article><p>Use sha256sum to verify your download checksum after installing "
+            "the release archive on your workstation cleanly.</p></article></body></html>"
+        )
+        assert classify_page(verify_doc, URL).ok is True
+
+        author_doc = (
+            "<html><body><form id='author-search' action='/authors'><input name='q'></form>"
+            "<article><p>Browse documentation guides and release notes written by "
+            "project maintainers across every supported platform.</p></article></body></html>"
+        )
+        assert classify_page(author_doc, URL).ok is True
+
+        preview_doc = (
+            "<html><body><article><p>这个编辑器提供实时 Markdown 预览能力，"
+            "输入标题、列表和代码块后右侧会同步更新排版效果，方便写作校对。</p></article></body></html>"
+        )
+        assert classify_page(preview_doc, URL).ok is True

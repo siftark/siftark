@@ -59,6 +59,7 @@ __all__ = [
 ]
 
 _ALLOWED_SCOPES = frozenset({"asr", "vision", "cloud_processing"})
+_NON_HUMAN_DECIDERS = frozenset({"mcp", "agent", "llm", "assistant", "bot", "system", "auto"})
 
 
 def _has_capture_id_col(conn: sqlite3.Connection) -> bool:
@@ -116,7 +117,7 @@ def create_request(
     sql_pending = (
         f"SELECT {select_cols} FROM approval_requests "
         "WHERE resource_id=? AND requested_by=? AND status='pending' "
-        "ORDER BY created_at DESC LIMIT 20"
+        "ORDER BY created_at DESC, request_id DESC"
     )
     for row in conn.execute(sql_pending, (resource_id, actor)).fetchall():
         try:
@@ -158,11 +159,15 @@ def decide(
     note: str | None = None,
 ) -> ApprovalRecord:
     """人类裁决：pending → approved|denied（写 decided_at/decided_by）。"""
+    actor = (decided_by or "").strip()
+    if not actor or actor.lower() in _NON_HUMAN_DECIDERS:
+        msg = f"decide 仅接受人类裁决者，拒绝 decided_by={decided_by!r}"
+        raise ValueError(msg)
     target = ApprovalStatus.value_of(status)
     if target not in (ApprovalStatus.APPROVED, ApprovalStatus.DENIED):
         msg = f"decide 只接受 approved|denied，收到 {status!r}"
         raise ValueError(msg)
-    return _transition(conn, request_id, target, decided_by=decided_by, note=note)
+    return _transition(conn, request_id, target, decided_by=actor, note=note)
 
 
 def revoke(conn: sqlite3.Connection, request_id: str, *, decided_by: str) -> ApprovalRecord:
@@ -211,13 +216,18 @@ def _transition(
     if target not in allowed[current]:
         msg = f"审批请求 {request_id} 状态 {current.value} 不允许流转到 {target.value}"
         raise ValueError(msg)
-    sql_update = "UPDATE approval_requests SET status=?, decided_at=?, decided_by=?, note=? WHERE request_id=?"  # noqa: E501
+    sql_update = "UPDATE approval_requests SET status=?, decided_at=?, decided_by=?, note=? WHERE request_id=? AND status=?"  # noqa: E501
     if has_col:
         final_note = note
     else:
         existing_tag = _extract_capture_tag(row["note"])
         final_note = _attach_capture_tag(note, existing_tag) if existing_tag else note
-    conn.execute(sql_update, (target.value, utc_now_iso(), decided_by, final_note, request_id))
+    cur = conn.execute(
+        sql_update, (target.value, utc_now_iso(), decided_by, final_note, request_id, current.value)
+    )
+    if cur.rowcount != 1:
+        msg = f"审批请求 {request_id} 状态并发变化，拒绝流转到 {target.value}"
+        raise ValueError(msg)
     fresh = conn.execute(sql_fetch, (request_id,)).fetchone()
     assert fresh is not None
     return _row_to_record(fresh)

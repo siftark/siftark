@@ -130,9 +130,14 @@ def _response(doc: dict, model_name: str, *, replay: bool = False) -> ModelRespo
             parts.append(ToolCallPart(name, arguments, call_id))
         if (not calls and not content) or len(content or "") > 80_000:
             raise ValueError
-        usage = doc.get("usage") or {}
-        tokens = [usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)]
-        if any(not isinstance(v, int) or v < 0 for v in tokens):
+        usage = doc.get("usage")
+        if usage is None:
+            usage = {}
+        if not isinstance(usage, dict):
+            raise ValueError
+        raw_tokens = (usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0))
+        tokens = [0 if v is None else v for v in raw_tokens]
+        if any(type(v) is not int or v < 0 for v in tokens):
             raise ValueError
         return ModelResponse(
             parts,

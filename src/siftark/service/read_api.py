@@ -57,6 +57,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from siftark.catalog.evidence import SOURCE_TITLE_SQL
+from siftark.catalog.visibility import visible_where
 from siftark.contracts import QualityReport
 from siftark.contracts.enums import SaveIntent, effective_save_intent
 from siftark.search.scope import READ_STATUS_VALUES
@@ -554,10 +556,8 @@ def list_resources(
         elif key == "removed" and value is False:
             where_parts.append(_NOT_REMOVED_SQL)
 
-    query_sql = _SQL_LIST_RESOURCES
+    query_sql = _SQL_LIST_RESOURCES.replace("WHERE 1=1", f"WHERE {visible_where('r')}", 1)
     if safe_titles:
-        from siftark.catalog.evidence import SOURCE_TITLE_SQL
-
         query_sql = query_sql.replace(
             "COALESCE(u.title_override, r.title) AS title",
             f"CASE WHEN ({SOURCE_TITLE_SQL}) IS NULL THEN "
@@ -617,7 +617,11 @@ def list_resources(
 # get_resource_details
 # ---------------------------------------------------------------------------
 
-_SQL_RESOURCE_PROFILE = "SELECT resource_id, platform, native_id, part_id, content_type, title, author, save_intent, created_at FROM resources WHERE resource_id=?"  # noqa: E501
+_SQL_RESOURCE_PROFILE = (
+    f"SELECT r.resource_id, r.platform, r.native_id, r.part_id, r.content_type, "
+    f"({SOURCE_TITLE_SQL}) AS title, r.author, r.save_intent, r.created_at "
+    f"FROM resources r WHERE r.resource_id=?"
+)  # noqa: E501
 
 _SQL_USER_STATE = "SELECT read_status, pinned, removed_at, title_override FROM resource_user_state WHERE resource_id=?"  # noqa: E501
 

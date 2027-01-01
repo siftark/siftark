@@ -282,8 +282,8 @@ def test_v7_to_v8_migration_preserves_rows_and_unique_active_index(tmp_path: Pat
         "coverage_mode,dir) VALUES ('c1','r1','https://b.example','2026-12-29T00:00:00Z','public','metadata_only','objects/r1/captures/c1')"
     )
     conn.commit()
-    migrate(conn)
-    assert current_version(conn) == max(MIGRATIONS) == 8
+    migrate(conn, target=8)
+    assert current_version(conn) == 8
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     assert (
         conn.execute("SELECT title FROM resources WHERE resource_id='r1'").fetchone()[0]
@@ -299,6 +299,10 @@ def test_v7_to_v8_migration_preserves_rows_and_unique_active_index(tmp_path: Pat
             "(action_id,action_kind,resource_id,capture_id,caller,state) "
             "VALUES ('a2','video.transcription.request','r1','c1','desktop','pending_confirmation')"
         )
+    conn.commit()
+    migrate(conn)
+    assert current_version(conn) == max(MIGRATIONS) == 9
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.close()
 
 

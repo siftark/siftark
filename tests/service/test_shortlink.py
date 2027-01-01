@@ -47,7 +47,7 @@ DOUYIN_SHORT = "https://v.douyin.com/iRNBho5x/"
 #: 闸门测试用的内网目标（回环字面量，无需 DNS 即可判定）
 INTERNAL_URL = "http://127.0.0.1:8080/admin"
 
-_PUBLIC_ADDR = ["203.0.113.10"]  # TEST-NET-3：假 DNS 解析结果
+_PUBLIC_ADDR = ["93.184.216.34"]  # 假 DNS 解析结果
 BILI_SHORT = SHORT_URL
 BILI_URL = YT_URL
 

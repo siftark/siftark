@@ -483,7 +483,7 @@ def _locate_anchor(
     if resolved.capture_id != capture_id:
         msg = (
             f"doc_id {_id_prefix(start_doc_id)} 属于其他 capture"
-            f"（{_id_prefix(resolved.capture_id)}，非 {capture_id} 的当前集合）"
+            f"（{_id_prefix(resolved.capture_id)}，非 {_id_prefix(capture_id)} 的当前集合）"
         )
         raise LookupError(msg)
     if not resolved.current:

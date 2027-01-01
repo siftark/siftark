@@ -69,6 +69,7 @@ P1-1：曾按「有事件」归类致休眠永不触发）。
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import socket
@@ -363,26 +364,24 @@ class StageWorker:
         return ok
 
     @contextmanager
-    def _lease_keeper(self, job_id: str) -> Iterator[None]:
-        """执行期间的后台续约线程（长任务不掉租；租约被夺即停止续约）。
-
-        执行体本身不因租约被夺而中断（结果落库由守卫条件 UPDATE 把关：
-        他方已推进的终态/取消不会被覆盖；计费侧由预算封顶兜底）。
-        """
+    def _lease_keeper(self, job_id: str) -> Iterator[threading.Event]:
+        """执行期间的后台续约线程（长任务不掉租；续约失败置位 ``lease_lost``）。"""
         interval = max(self.lease_seconds / 3.0, 0.05)
         done = threading.Event()
+        lease_lost = threading.Event()
 
         def _loop() -> None:
             while not done.wait(interval):
                 if not self._renew_once(job_id):
-                    return  # 租约被夺：停续约，执行结果交给守卫落库
+                    lease_lost.set()
+                    return
 
         thread = threading.Thread(
             target=_loop, name=f"clip-worker-lease-{job_id[-6:]}", daemon=True
         )
         thread.start()
         try:
-            yield
+            yield lease_lost
         finally:
             done.set()
             thread.join(timeout=interval * 4 + 1.0)
@@ -525,10 +524,23 @@ class StageWorker:
                     copy = reading_copy(
                         conn, self.service.cfg.library_root, row[0], job.capture_id, row[1] or ""
                     )
-                    if copy["ready"] or not copy["needed"]:
+                    try:
+                        perms = json.loads(job.permissions) if job.permissions else {}
+                    except (TypeError, ValueError):
+                        perms = {}
+                    force_retranslate = (
+                        isinstance(perms, dict) and perms.get("force_retranslate") is True
+                    )
+                    if not copy["needed"] or (copy["ready"] and not force_retranslate):
                         outcome = "noop"
                     else:
-                        if not self.service.policy.permissions_default.cloud_processing:
+                        from siftark.summarize.llm import is_local_loopback_llm
+
+                        llm_is_local = is_local_loopback_llm(self.service.policy)
+                        if not (
+                            self.service.policy.permissions_default.cloud_processing
+                            or llm_is_local
+                        ):
                             raise PermissionDenied("cloud_processing", "not granted")
                         if (job.idempotency_key or "").endswith(":started") or job.cost_calls:
                             raise TranslationError("interrupted")
@@ -544,7 +556,11 @@ class StageWorker:
                         outcome = None
                 if outcome is None:
                     outcome = generate(
-                        self.service, job.capture_id, job_id=job.job_id, owner=self.owner
+                        self.service,
+                        job.capture_id,
+                        job_id=job.job_id,
+                        owner=self.owner,
+                        force_retranslate=force_retranslate,
                     )
         except PermissionDenied:
             # Revocation before any actual attempt is safe to wait for.
@@ -673,11 +689,26 @@ class StageWorker:
                     uncertain_paid_call=True,
                 )
             ]
+        from siftark.jobs.queue import LeaseLostError
+
         try:
-            with self._lease_keeper(job.job_id):
+            with self._lease_keeper(job.job_id) as lease_lost:
                 result = self._run_summarize_with_busy_retry(
-                    job, budget=budget, uncertain=uncertain
+                    job, budget=budget, uncertain=uncertain, lease_lost=lease_lost
                 )
+                if lease_lost.is_set():
+                    raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
+        except LeaseLostError:
+            self._release(job.job_id)
+            return [
+                WorkerEvent(
+                    job.job_id,
+                    job.kind,
+                    capture_id,
+                    "superseded",
+                    uncertain_paid_call=uncertain,
+                )
+            ]
         except PermissionDenied:
             # 授权等待：释放认领（不占租约空转），job 停留 queued 等授权
             self._release(job.job_id)
@@ -687,6 +718,17 @@ class StageWorker:
                 )
             ]
         except Exception as exc:  # noqa: BLE001 — 基础设施类失败：记账后有界自愈重试
+            if lease_lost.is_set():
+                self._release(job.job_id)
+                return [
+                    WorkerEvent(
+                        job.job_id,
+                        job.kind,
+                        capture_id,
+                        "superseded",
+                        uncertain_paid_call=uncertain,
+                    )
+                ]
             log.warning("summarize 阶段失败 job=%s（%s）", job.job_id, type(exc).__name__)
             if job.fresh_summary:
                 # A fresh generation has no durable generation token in the
@@ -745,11 +787,22 @@ class StageWorker:
         outcome = "failed" if landed == "written" else landed
         return [WorkerEvent(job.job_id, job.kind, capture_id, outcome, detail=category)]
 
-    def _run_summarize_with_busy_retry(self, job: JobRow, *, budget: int, uncertain: bool) -> Any:
+    def _run_summarize_with_busy_retry(
+        self,
+        job: JobRow,
+        *,
+        budget: int,
+        uncertain: bool,
+        lease_lost: threading.Event | None = None,
+    ) -> Any:
         """regenerate 的瞬时库锁重试（多写方并发下的 SQLITE_BUSY）：最多
         3 次额外尝试；**每次重试前重读 job 行**——已被取消/推进则如实抛
         原异常（交上层失败分支），计费已到预算且结果仍缺失则不再重试
         （计费不确定性纪律优先于可用性）。"""
+        import inspect
+
+        from siftark.jobs.queue import LeaseLostError
+
         attempts = 4
         # A human fresh retry is persisted. Do not downgrade interrupted fresh
         # work into a no-op against an older successful summary.
@@ -768,11 +821,27 @@ class StageWorker:
                 conn.commit()
             if changed != 1:
                 raise RuntimeError("manual summary claim changed before execution")
+        regen = self.service.regenerate_summary
+        try:
+            accepts_lease = {"claim_job_id", "claim_owner", "lease_lost"} <= set(
+                inspect.signature(regen).parameters
+            )
+        except (TypeError, ValueError):
+            accepts_lease = False
+        kwargs: dict[str, Any] = {"fresh": True} if fresh else {}
+        if accepts_lease:
+            kwargs.update(
+                claim_job_id=job.job_id,
+                claim_owner=self.owner,
+                lease_lost=lease_lost,
+            )
         for i in range(attempts):
+            if lease_lost is not None and lease_lost.is_set():
+                raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
             try:
-                if fresh:
-                    return self.service.regenerate_summary(job.capture_id, fresh=True)
-                return self.service.regenerate_summary(job.capture_id)
+                return regen(job.capture_id, **kwargs)
+            except LeaseLostError:
+                raise
             except sqlite3.OperationalError as exc:
                 if fresh:
                     raise
@@ -956,15 +1025,18 @@ class StageWorker:
         ``'written'``=写入成功；``'cancelled'``/``'superseded'``=守卫拦下
         （job 已被 cancel 或被并发推进，原样保留）。
         """
-        sql_done = "UPDATE jobs SET state='completed', last_error=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND state='queued'"  # noqa: E501
-        sql_fail = "UPDATE jobs SET state=?, last_error=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND state='queued'"  # noqa: E501
+        sql_done = "UPDATE jobs SET state='completed', last_error=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND state='queued' AND owner=? AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"  # noqa: E501
+        sql_fail = "UPDATE jobs SET state=?, last_error=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? AND state='queued' AND owner=? AND (lease_expires_at IS NULL OR lease_expires_at >= ?)"  # noqa: E501
 
         def _op() -> str:
+            now_iso = self._now()
             with self._guarded_queue() as (conn, _queue):
                 if state is JobState.COMPLETED:
-                    cur = conn.execute(sql_done, (job_id,))
+                    cur = conn.execute(sql_done, (job_id, self.owner, now_iso))
                 else:
-                    cur = conn.execute(sql_fail, (state.value, category, job_id))
+                    cur = conn.execute(
+                        sql_fail, (state.value, category, job_id, self.owner, now_iso)
+                    )
                 if cur.rowcount == 1:
                     conn.commit()
                     return "written"

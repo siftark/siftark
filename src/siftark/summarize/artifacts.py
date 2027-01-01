@@ -96,6 +96,7 @@ def persist_summary(
     extraction_rev: int | None = None,
     prompt_version: int = PROMPT_VERSION,
     filename: str | None = None,
+    generation: str | None = None,
 ) -> SummarizeOutcome:
     """校验通过后的落库：文件（不覆盖）→ manifest 增补（带证据绑定注记）
     → catalog 登记。
@@ -103,37 +104,68 @@ def persist_summary(
     版本化文件名（R03-T10）：同 prompt 版本+模型的重跑/换 extraction
     revision 不覆盖既有文件——``summary-<v>-<model_hash8>[-x<rev>].md``；
     revision 成分仅在当前集合有派生 revision 时附加（legacy 无成分，
-    文件名与旧实现一致）。同参数幂等重跑按盘上文件重建登记（字节不动）。
+    文件名与旧实现一致）。``fresh=True`` 代际重生成（``generation`` 非
+    None）使用 ``-g<gen_hash12>`` 唯一文件名，若内容冲突再附加内容哈希，
+    绝不静默复用旧摘要。同参数幂等重跑按盘上文件重建登记（字节不动）。
     """
     writer = CaptureWriter(library_root, resource_id, capture_id)
 
+    payload_bytes = summary_text.encode("utf-8")
     chosen_filename = filename or "summary.md"
-    if filename is None and (writer.capture_dir / chosen_filename).exists():
-        # 铁律 4：已有 summary.md（重跑/换模型/换 revision）不覆盖 → 版本化文件名
+    if filename is None:
         rev_part = f"-x{extraction_rev}" if extraction_rev is not None else ""
-        chosen_filename = f"summary-{prompt_version}-{_model_hash8(model_revision)}{rev_part}.md"
+        if generation is not None:
+            gen_hash = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
+            chosen_filename = (
+                f"summary-{prompt_version}-{_model_hash8(model_revision)}{rev_part}-g{gen_hash}.md"
+            )
+        elif (writer.capture_dir / chosen_filename).exists():
+            # 铁律 4：已有 summary.md（重跑/换模型/换 revision）不覆盖 → 版本化文件名
+            chosen_filename = (
+                f"summary-{prompt_version}-{_model_hash8(model_revision)}{rev_part}.md"
+            )
     try:
         record = writer.write_artifact(
             KIND_SUMMARY, chosen_filename, summary_text, mime="text/markdown"
         )
     except ArtifactExistsError:
-        # 版本化文件名已存在 = 同 prompt 版本 + 同模型的幂等重跑：
-        # 按盘上文件重建登记（字节不动，绝不覆盖）
         target = writer.capture_dir / chosen_filename
         try:
             payload = target.read_bytes()
         except OSError:
             return failed_summary("internal_error", model_revision=model_revision)
-        if filename is not None and payload != summary_text.encode("utf-8"):
-            # R05 content-addressed versions must not silently reuse different bytes.
-            return failed_summary("internal_error", model_revision=model_revision)
-        record = ArtifactRecord(
-            kind=KIND_SUMMARY,
-            path=f"captures/{capture_id}/{chosen_filename}",
-            mime="text/markdown",
-            bytes=len(payload),
-            sha256=hashlib.sha256(payload).hexdigest(),
-        )
+        if filename is None and generation is not None and payload != payload_bytes:
+            content_hash = hashlib.sha256(payload_bytes).hexdigest()[:8]
+            chosen_filename = chosen_filename.removesuffix(".md") + f"-{content_hash}.md"
+            try:
+                record = writer.write_artifact(
+                    KIND_SUMMARY, chosen_filename, summary_text, mime="text/markdown"
+                )
+            except ArtifactExistsError:
+                try:
+                    payload = (writer.capture_dir / chosen_filename).read_bytes()
+                except OSError:
+                    return failed_summary("internal_error", model_revision=model_revision)
+                if payload != payload_bytes:
+                    return failed_summary("internal_error", model_revision=model_revision)
+                record = ArtifactRecord(
+                    kind=KIND_SUMMARY,
+                    path=f"captures/{capture_id}/{chosen_filename}",
+                    mime="text/markdown",
+                    bytes=len(payload),
+                    sha256=hashlib.sha256(payload).hexdigest(),
+                )
+        else:
+            if filename is not None and payload != payload_bytes:
+                # R05 content-addressed versions must not silently reuse different bytes.
+                return failed_summary("internal_error", model_revision=model_revision)
+            record = ArtifactRecord(
+                kind=KIND_SUMMARY,
+                path=f"captures/{capture_id}/{chosen_filename}",
+                mime="text/markdown",
+                bytes=len(payload),
+                sha256=hashlib.sha256(payload).hexdigest(),
+            )
     record = replace(record, model_revision=model_revision, prompt_version=str(prompt_version))
 
     # manifest 增补（snapshot/deep_read 接线模式：读回现有，追加不覆盖）。

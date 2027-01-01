@@ -18,8 +18,8 @@ from siftark.policy import NetworkGuard, Policy
 from siftark.policy.default import DEFAULT_POLICY_DICT
 from siftark.service import LibraryConfig
 
-#: 假 DNS 解析结果：TEST-NET-3（203.0.113.0/24，公网保留段，绝不命中内网清单）
-_PUBLIC_ADDR = ["203.0.113.10"]
+#: 假 DNS 解析结果（公网 IP，绝不命中内网/保留段清单）
+_PUBLIC_ADDR = ["93.184.216.34"]
 
 
 def public_guard(policy: Policy) -> NetworkGuard:

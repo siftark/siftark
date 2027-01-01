@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 from html import escape as escape_html
 from pathlib import Path
 
+from siftark.catalog.evidence import SOURCE_TITLE_SQL
 from siftark.contracts.records import capture_missing_labels
 from siftark.jobs import JobState
 from siftark.jobs.guidance import report_job_guidance
@@ -40,15 +41,15 @@ STATUS_FILENAME = "status.html"
 #: 任务表查询：全部 jobs 按 created_at 倒序（并列时 job_id 保证稳定序），
 #: LEFT JOIN resources 取标题/平台，最新 capture（与 get_status 同序：
 #: captured_at DESC, capture_id）取 coverage/missing。
-_SQL = """
+_SQL = f"""
 SELECT j.job_id, j.resource_id, j.state, j.last_error, j.created_at,
-       r.title AS title, r.platform AS platform,
+       ({SOURCE_TITLE_SQL}) AS title, r.platform AS platform,
        (SELECT c.coverage_mode FROM captures c
          WHERE c.resource_id = j.resource_id
-         ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS coverage_mode,
+         ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode,
        (SELECT c.missing FROM captures c
          WHERE c.resource_id = j.resource_id
-         ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS missing
+         ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS missing
 FROM jobs j
 LEFT JOIN resources r ON r.resource_id = j.resource_id
 ORDER BY j.created_at DESC, j.job_id

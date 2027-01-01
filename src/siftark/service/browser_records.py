@@ -297,11 +297,22 @@ def canonicalize_clip_url(url: str) -> str:
     """Delegate platform-specific clip URL canonicalization to installed plugins."""
     if not isinstance(url, str) or not url:
         return url
+    import logging
+
     from siftark.plugins import iter_platform_plugins
 
+    log = logging.getLogger(__name__)
     for plugin in iter_platform_plugins():
         if plugin.canonicalize_clip_url is not None:
-            cand = plugin.canonicalize_clip_url(url)
+            try:
+                cand = plugin.canonicalize_clip_url(url)
+            except Exception:
+                log.warning(
+                    "Plugin %r canonicalize_clip_url raised; skipping",
+                    plugin.id,
+                    exc_info=True,
+                )
+                continue
             if isinstance(cand, str) and cand:
                 return cand
     return url

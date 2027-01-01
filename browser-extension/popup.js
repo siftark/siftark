@@ -1,7 +1,7 @@
 import "./posts.js";
-import {matchCollector} from "./collectors.js";
+import {matchCollector, metaSelectorsFor} from "./collectors.js";
 import {readRichPage, readTab} from "./capture.js";
-import {allowedUrl, canonicalizeClipUrl, payload} from "./validation.js";
+import {allowedUrl, canonicalizeClipUrl, payload, samePageUrl} from "./validation.js";
 
 const $ = id => document.getElementById(id);
 const send = (kind, data = {}) => chrome.runtime.sendMessage({kind, ...data});
@@ -15,14 +15,35 @@ const captions = {
   empty: "没找到可保存的正文，请选择一段文字或只存链接。",
   offline: "未连接纸燕", not_ready: "请先打开正式版纸燕，准备好本机资料库。",
   retry: "纸燕暂时忙，稍后自动重试", queue_full: "待收队列已满。请先连接本机纸燕再重试。",
-  upgrade_required: "请先升级纸燕客户端，待收内容已保留。",
+  upgrade_required: "当前纸燕版本较旧，无法接收富文本或完整帖子剪藏。请升级客户端，待收内容已安全保留。",
+  protocol_error: "纸燕返回了异常状态，请检查客户端版本后重试。",
   failed: "写入待收队列失败，请重试。", changed: "页面已变化，请重新打开剪藏。"
 };
 const warnings = new Set(["needs_content", "removed", "blocked", "empty", "unsupported",
-  "too_long", "offline", "not_ready", "retry", "queue_full", "upgrade_required", "failed"]);
+  "too_long", "offline", "not_ready", "retry", "queue_full", "upgrade_required",
+  "protocol_error", "failed"]);
 let tab;
 let chosen;
 let refreshed = 0;
+let lastPingStatus = "";
+let lastHasUpgradeRequired = false;
+
+function updateSetupBanner() {
+  if (lastPingStatus === "ready") {
+    $("setup").hidden = !lastHasUpgradeRequired;
+    if (lastHasUpgradeRequired) $("setup").textContent = captions.upgrade_required;
+    return;
+  }
+  if (!lastPingStatus) return;
+  $("setup").hidden = false;
+  if (lastPingStatus === "not_ready") {
+    $("setup").textContent = captions.not_ready;
+  } else if (lastPingStatus === "blocked") {
+    $("setup").textContent = "扩展连接被拦截，请在纸燕按 ⌘5 重新连接当前浏览器。";
+  } else {
+    $("setup").textContent = "当前未连接本机纸燕。待收内容已保存在此浏览器的本机队列，打开纸燕并按 ⌘5 重新连接后会自动补送。";
+  }
+}
 
 function notice(text = "") {
   $("local").textContent = text;
@@ -33,7 +54,10 @@ async function refresh() {
   const seq = ++refreshed;
   const state = await send("state");
   if (seq !== refreshed || !state) return;
-  const {enabled, visibleOnly, richCapture = false, catchUp, pending, paused, last, batch} = state;
+  const {enabled, visibleOnly, richCapture = false, catchUp, pending, paused, last, batch,
+    batchQueueCount = 0, hasUpgradeRequired = false} = state;
+  lastHasUpgradeRequired = Boolean(hasUpgradeRequired || last?.status === "upgrade_required");
+  updateSetupBanner();
   $("catch-up").checked = catchUp;
   $("catch-up").disabled = !enabled;
   $("catch-row").hidden = !enabled;
@@ -47,7 +71,8 @@ async function refresh() {
     "在此浏览器点书签后，通过链接获取公开文字。取消书签后保留本地收藏。";
   $("sync").checked = enabled;
   $("sync").disabled = false;
-  $("retry").hidden = !pending;
+  $("retry").hidden = !pending && lastPingStatus !== "offline" &&
+    last?.status !== "upgrade_required" && last?.status !== "protocol_error";
   const parts = [];
   if (pending) parts.push(pending + " 条待收");
   if (paused) parts.push(paused + " 条书签已暂停，恢复原收录设置后继续");
@@ -56,25 +81,26 @@ async function refresh() {
     parts.push("上次 " + time + " · " + (captions[last.status] || ""));
   }
   $("status").textContent = parts.join(" · ") || "保存到本机 · 不自动调用 AI";
-  $("status").dataset.tone = warnings.has(last?.status) ? "warn" : "";
+  $("status").dataset.tone = (lastHasUpgradeRequired || warnings.has(last?.status)) ? "warn" : "";
   $("progress").hidden = !batch || (!pending && $("scan").hidden);
   if (batch) {
     $("progress").textContent = "补收进度 " + batch.done + "/" + batch.total +
       (batch.partial ? " · " + batch.partial + " 条需检查" : "") +
       (batch.rejected ? " · " + batch.rejected + " 条未收，请检查内容" : "") +
-      (batch.skipped ? " · " + batch.skipped + " 条已收或等待中" : "");
+      (batch.skipped ? " · " + batch.skipped + " 条已收或等待中" : "") +
+      (batchQueueCount ? " · 另有 " + batchQueueCount + " 批排队中" : "");
   }
 }
 
 async function connect() {
   const {status} = await send("ping");
+  lastPingStatus = status;
   const ok = status === "ready";
   $("connection").textContent = ok ? "本机已连接" : status === "not_ready" ? "资料库未就绪" : "未连接";
   $("connection").dataset.tone = ok ? "good" : "warn";
-  $("setup").hidden = ok;
-  $("setup").textContent = status === "not_ready" ? captions.not_ready :
-    "在纸燕按 ⌘5，选择当前浏览器并连接。待收内容会保存在此浏览器的本机队列。";
+  updateSetupBanner();
   if (ok && (await send("state")).pending) await send("retry");
+  await refresh();
 }
 
 function option(mode, name, hint, disabled = false) {
@@ -100,7 +126,7 @@ async function read(mode) {
   const [page] = await chrome.scripting.executeScript({
     target: {tabId: tab.id}, func: readTab, args: [mode]
   });
-  if (page?.result?.url !== tab.url) throw new Error("changed");
+  if (!samePageUrl(page?.result?.url, tab.url)) throw new Error("changed");
   return page.result;
 }
 
@@ -113,7 +139,7 @@ async function initTab() {
   const url = new URL(tab.url);
   const post = JianPosts.permalink(tab.url);
   const col = matchCollector(tab.url);
-  const isX = url.hostname === "x.com";
+  const isX = JianPosts.isXHost(url.hostname);
   $("domain").textContent = url.hostname;
   $("title").textContent = tab.title || url.hostname;
   const route = JianPosts.bookmarkRoute(tab.url);
@@ -153,7 +179,7 @@ $("clip").addEventListener("submit", async event => {
   notice();
   try {
     const [active] = await chrome.tabs.query({active: true, currentWindow: true});
-    if (active?.id !== tab.id || active.url !== tab.url) return notice(captions.changed);
+    if (active?.id !== tab.id || !samePageUrl(active.url, tab.url)) return notice(captions.changed);
     let clip;
     if (chosen === "visible") {
       const result = await chrome.tabs.sendMessage(tab.id, {kind: "postText"}, {frameId: 0});
@@ -179,7 +205,7 @@ $("clip").addEventListener("submit", async event => {
           func: (g, m) => globalThis[g]?.[m]?.(),
           args: [readGlobal, col.readMethod],
         });
-        if (!res?.result?.url || canonicalizeClipUrl(res.result.url) !== canonicalizeClipUrl(tab.url)) {
+        if (!res?.result?.url || !samePageUrl(res.result.url, tab.url)) {
           return notice(captions.changed);
         }
         if (res.result.error) return notice(captions[res.result.error]);
@@ -189,9 +215,9 @@ $("clip").addEventListener("submit", async event => {
         const [rich] = await chrome.scripting.executeScript({
           target: {tabId: tab.id},
           func: readRichPage,
-          args: [col?.metaSelectors || null],
+          args: [metaSelectorsFor(tab.url)],
         });
-        if (rich?.result?.url !== tab.url) return notice(captions.changed);
+        if (!samePageUrl(rich?.result?.url, tab.url)) return notice(captions.changed);
         if (rich.result.error) return notice(captions[rich.result.error]);
         clip = {mode: "page_rich", ...rich.result, url: canonicalizeClipUrl(rich.result.url)};
       }
@@ -295,9 +321,16 @@ $("import").onclick = async () => {
     count();
     return;
   }
-  const result = await send("batch", {picked, visibleOnly, rich});
-  if (result.status === "queued") $("scan").click();
-  else notice(captions[result.status] || captions.failed);
+  let lastStatus = "queued";
+  for (let i = 0; i < picked.length; i += 20) {
+    const result = await send("batch", {picked: picked.slice(i, i + 20), visibleOnly, rich});
+    if (result.status !== "queued") {
+      lastStatus = result.status;
+      break;
+    }
+  }
+  if (lastStatus === "queued") $("scan").click();
+  else notice(captions[lastStatus] || captions.failed);
   count();
   await refresh();
 };

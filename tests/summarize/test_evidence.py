@@ -1019,7 +1019,7 @@ class TestRunSemanticReview:
 
         policy = make_policy(llm=DEEPSEEK_LLM_BLOCK, cloud_processing=False)
         provider = DeepSeekLlmProvider(
-            policy, transport=httpx.MockTransport(handler), resolver=lambda host: ["203.0.113.10"]
+            policy, transport=httpx.MockTransport(handler), resolver=lambda host: ["93.184.216.34"]
         )
         result = run_semantic_review(provider, self._items())
         assert result.status == "skipped"

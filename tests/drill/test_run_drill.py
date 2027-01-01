@@ -20,7 +20,7 @@ def test_run_drill_all_ok_and_cleans_restore_dir(library, tmp_path, counts):
 
     # 备份目录保留且排除 cache/；恢复目录默认删除
     assert report.backup_path is not None and report.backup_path.is_dir()
-    assert report.backup_path.name.startswith("web-clips-backup-")
+    assert report.backup_path.name.startswith("siftark-backup-")
     assert not (report.backup_path / "cache").exists()
     assert (report.backup_path / "catalog.sqlite").is_file()
     assert report.restore_path is not None and not report.restore_path.exists()

@@ -5,6 +5,31 @@ fn percentage(v: Option<f64>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn format_thousands(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn format_cost(raw: &str) -> String {
+    if let Ok(val) = raw.trim().parse::<f64>() {
+        if val == 0.0 {
+            return "0.00".into();
+        }
+        if val < 0.01 {
+            return format!("{val:.4}");
+        }
+        return format!("{val:.2}");
+    }
+    raw.to_owned()
+}
+
 #[derive(Clone, Copy)]
 enum Limit {
     Model,
@@ -221,7 +246,7 @@ impl Ui<'_, '_> {
         let header = self
             .column()
             .gap(px(17.))
-            .child(title(25., p.text).child("AI 与设置"))
+            .child(title(25., p.text).child("AI 与用量"))
             .when(!self.d.sample, |e| e.child(self.ai_tabs()))
             .when(self.d.sample, |e| {
                 e.child(
@@ -275,15 +300,22 @@ impl Ui<'_, '_> {
             .py(px(15.))
             .border_y_1()
             .border_color(rgb(p.line))
-            .child(stat("请求次数", info.requests.to_string()))
+            .child(stat("请求次数", format_thousands(info.requests)))
             .child(stat(
                 "Token 总量",
                 info.tokens
-                    .map(|v| v.to_string())
+                    .map(format_thousands)
                     .unwrap_or_else(|| "—".into()),
             ))
             .child(stat("成功率", percentage(info.success_rate)))
             .child(stat("缓存命中率", percentage(info.cache_rate)));
+        let active_tz = if !u.timezone.is_empty() {
+            u.timezone.as_str()
+        } else if !u.default_timezone.is_empty() {
+            u.default_timezone.as_str()
+        } else {
+            "UTC"
+        };
         header
             .child(self.model(u.config.as_ref()))
             .child(
@@ -296,6 +328,41 @@ impl Ui<'_, '_> {
                     .child(fill())
                     .children(intervals),
             )
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(type_size(12., p.muted).child("币种"))
+                    .children(["USD", "CNY"].into_iter().map(|cur| {
+                        self.button(
+                            format!("cur-{cur}"),
+                            cur,
+                            Act::SetUsagePrefs {
+                                currency: Some(cur.into()),
+                                timezone: None,
+                            },
+                            u.currency == cur,
+                        )
+                    }))
+                    .child(fill())
+                    .child(type_size(12., p.muted).child(format!("时区：{active_tz}")))
+                    .children(
+                        ["UTC", "Asia/Shanghai", "America/New_York"]
+                            .into_iter()
+                            .map(|tz| {
+                                self.button(
+                                    format!("tz-{tz}"),
+                                    tz,
+                                    Act::SetUsagePrefs {
+                                        currency: None,
+                                        timezone: Some(tz.into()),
+                                    },
+                                    active_tz == tz,
+                                )
+                            }),
+                    ),
+            )
             .child(counts)
             .when(info.requests > 0, |e| e.child(self.trend(&u.trend)))
             .child(type_size(12.5, p.muted).child(if info.requests == 0 {
@@ -303,42 +370,104 @@ impl Ui<'_, '_> {
             } else {
                 format!(
                     "{} 次请求有 Token 记录。缺少计量数据时显示「—」。",
-                    info.token_requests
+                    format_thousands(info.token_requests)
                 )
             }))
             .when_some(info.cost.as_ref(), |e, cost| {
                 e.child(type_size(13., p.muted).child(format!(
-                    "按当前单价估算，{} 次请求约 {cost} {}。",
-                    info.cost_requests, u.currency
+                    "按当前单价估算，{} 次请求约 {} {}。",
+                    format_thousands(info.cost_requests),
+                    format_cost(cost),
+                    u.currency
                 )))
             })
-            .children(u.models.iter().map(|m| {
-                row()
+            .children(u.models.iter().enumerate().map(|(i, m)| {
+                let prov = m.provider.clone().unwrap_or_default();
+                let mod_name = m.model.clone().unwrap_or_default();
+                let editing = self.d.editing_price.as_ref()
+                    == Some(&(prov.clone(), mod_name.clone(), u.currency.clone()));
+                col()
                     .w_full()
-                    .gap(px(12.))
-                    .py(px(7.))
+                    .gap(px(6.))
                     .child(
-                        col()
-                            .flex_1()
+                        row()
+                            .w_full()
+                            .gap(px(12.))
+                            .py(px(7.))
                             .child(
-                                title(14., p.text)
-                                    .truncate()
-                                    .child(m.model.clone().unwrap_or_else(|| "历史记录".into())),
+                                col()
+                                    .flex_1()
+                                    .child(title(14., p.text).truncate().child(
+                                        if mod_name.is_empty() {
+                                            "历史记录".to_owned()
+                                        } else {
+                                            mod_name.clone()
+                                        },
+                                    ))
+                                    .child(type_size(12., p.hint).truncate().child(prov.clone())),
                             )
                             .child(
-                                type_size(12., p.hint)
-                                    .truncate()
-                                    .child(m.provider.clone().unwrap_or_default()),
+                                type_size(13., p.ink)
+                                    .child(format!("{} 次", format_thousands(m.requests))),
+                            )
+                            .child(
+                                type_size(13., p.ink).child(
+                                    m.tokens
+                                        .map(|v| format!("{} Token", format_thousands(v)))
+                                        .unwrap_or_else(|| "—".into()),
+                                ),
+                            )
+                            .when(
+                                !self.d.sample && !prov.is_empty() && !mod_name.is_empty(),
+                                |r| {
+                                    r.child(self.button(
+                                        ("edit-price", i),
+                                        "设置单价",
+                                        Act::EditPrice(prov.clone(), mod_name.clone()),
+                                        false,
+                                    ))
+                                },
                             ),
                     )
-                    .child(type_size(13., p.ink).child(format!("{} 次", m.requests)))
-                    .child(
-                        type_size(13., p.ink).child(
-                            m.tokens
-                                .map(|v| format!("{v} Token"))
-                                .unwrap_or_else(|| "—".into()),
-                        ),
-                    )
+                    .when(editing, |c| {
+                        c.child(
+                            row()
+                                .gap(px(6.))
+                                .flex_wrap()
+                                .pb(px(8.))
+                                .child(
+                                    div().w(px(140.)).child(
+                                        Input::new(&self.d.price_input).aria_label(format!(
+                                            "{} 输入单价/百万Token",
+                                            u.currency
+                                        )),
+                                    ),
+                                )
+                                .child(
+                                    div().w(px(140.)).child(
+                                        Input::new(&self.d.price_output).aria_label(format!(
+                                            "{} 输出单价/百万Token",
+                                            u.currency
+                                        )),
+                                    ),
+                                )
+                                .child(
+                                    div().w(px(140.)).child(
+                                        Input::new(&self.d.price_cache).aria_label(format!(
+                                            "{} 缓存单价/百万Token",
+                                            u.currency
+                                        )),
+                                    ),
+                                )
+                                .child(self.button("save-price", "保存", Act::SaveModelPrice, true))
+                                .child(self.button(
+                                    "cancel-price",
+                                    "取消",
+                                    Act::CancelPrice,
+                                    false,
+                                )),
+                        )
+                    })
             }))
             .child(
                 row()

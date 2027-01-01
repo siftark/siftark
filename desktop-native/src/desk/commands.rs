@@ -240,13 +240,22 @@ impl Desk {
                         self.parallel = false;
                     }
                     self.split_tab = SplitTab::Reader;
-                    self.load_split_article(target, None, false);
+                    self.load_split_article(target, None, false, false);
                 } else {
                     let route = self.reader_route(target, None);
                     self.go(route, window, cx)
                 }
             }
             Act::SelectCard(target) => self.select_card(target, window, cx),
+            Act::SplitPage(target, cursor) => {
+                if !matches!(self.page, Page::Shelf(_)) {
+                    self.go(self.reader_route(target, Some(cursor)), window, cx);
+                    return;
+                }
+                self.split_tab = SplitTab::Reader;
+                self.detail_scroll = ScrollHandle::new();
+                self.load_split_article(target, Some(cursor), false, false);
+            }
             Act::SplitTab(tab) => {
                 if !matches!(self.page, Page::Shelf(_)) {
                     return;
@@ -487,8 +496,20 @@ impl Desk {
             }
             Act::OpenSampleVault => {
                 if !self.sample && !self.busy() {
+                    self.sample_partial_error = false;
                     self.notice = Some("正在准备内置示例库…".into());
                     self.request("open_sample_vault", json!({}), Pending::OpenSampleVault);
+                }
+            }
+            Act::ResetSampleVault => {
+                if !self.sample && !self.busy() {
+                    self.sample_partial_error = false;
+                    self.notice = Some("正在重置内置示例库…".into());
+                    self.request(
+                        "open_sample_vault",
+                        json!({"reset_partial": true}),
+                        Pending::OpenSampleVault,
+                    );
                 }
             }
             Act::ExitSampleVault => {
@@ -499,7 +520,7 @@ impl Desk {
                 }
             }
             Act::ChooseLibraryRoot => {
-                if self.busy() {
+                if self.busy() || self.upgrading_vault {
                     return;
                 }
                 let result = cx.prompt_for_paths(PathPromptOptions {
@@ -508,11 +529,11 @@ impl Desk {
                     multiple: false,
                     prompt: Some("选择资料库目录".into()),
                 });
-                let epoch = self.epoch;
                 cx.spawn(async move |this, cx| {
                     let choice = result.await;
                     let _ = this.update(cx, |s, cx| {
-                        if s.epoch != epoch || s.busy() {
+                        if s.busy() {
+                            s.notice = Some("当前有操作正在进行，请完成后再切换资料库。".into());
                             return;
                         }
                         match choice {
@@ -534,21 +555,430 @@ impl Desk {
                 })
                 .detach();
             }
+            Act::UpgradeVault => {
+                if self.upgrading_vault {
+                    return;
+                }
+                let Some(target) = self.upgrade_target.clone() else {
+                    return;
+                };
+                self.upgrading_vault = true;
+                self.notice = Some("正在创建并校验升级前备份，随后升级资料库…".into());
+                let root_for_task = target.root.clone();
+                let persist_config = target.persist_config && !target.sample;
+                let sample = target.sample;
+                let task = cx.background_executor().spawn(async move {
+                    crate::bridge::upgrade_vault(&root_for_task, persist_config, sample)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update_in(cx, |s, window, cx| {
+                        s.upgrading_vault = false;
+                        match res {
+                            Ok(upgraded) => {
+                                s.upgrade_target = None;
+                                s.in_session_sample = upgraded.sample;
+                                s.reconnect_bridge(upgraded.sample, Some(target.root), window, cx);
+                                s.notice = Some(upgraded.message);
+                            }
+                            Err(err) => {
+                                s.notice = Some(err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             Act::OpenMcpSetup => {
                 self.ai_action(AiAction::Tab(AiTab::General), window, cx);
+            }
+            Act::OpenSettings(tab) => {
+                self.ai_action(AiAction::Tab(tab), window, cx);
             }
             Act::SelectMcpClient(id) => {
                 self.mcp_client = id;
             }
             Act::DownloadEmbeddings => {
                 if !self.sample && !self.downloading_embeddings {
+                    let hf_endpoint = self.hf_endpoint_input.read(cx).value().trim().to_owned();
                     self.downloading_embeddings = true;
-                    self.notice = Some("正在下载本地语义模型，请稍候…".into());
+                    self.notice = Some("正在后台准备下载本地语义模型（约 1.2 GB）…".into());
                     self.request(
                         "download_embeddings",
-                        json!({}),
+                        json!({"hf_endpoint": hf_endpoint}),
                         Pending::DownloadEmbeddings,
                     );
+                }
+            }
+            Act::CancelEmbeddingDownload => {
+                if !self.sample {
+                    self.request(
+                        "cancel_embedding_download",
+                        json!({}),
+                        Pending::CancelEmbeddings,
+                    );
+                }
+            }
+            Act::ReindexEmbeddings => {
+                if !self.sample && !self.downloading_embeddings {
+                    self.downloading_embeddings = true;
+                    self.notice = Some("正在后台重建本地语义索引…".into());
+                    self.request("reindex_embeddings", json!({}), Pending::ReindexEmbeddings);
+                }
+            }
+            Act::RemoveTag(tag) => {
+                if let Some(rid) = self.active_article().map(|a| a.id.clone()) {
+                    self.change("remove_tag", json!({"rid": rid, "tag": tag}));
+                }
+            }
+            Act::StartEditNote(id, body) => {
+                self.editing_note_id = Some(id);
+                self.note_edit
+                    .update(cx, |i, cx| i.set_value(body, window, cx));
+            }
+            Act::CancelEditNote => {
+                self.editing_note_id = None;
+                self.note_edit
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            Act::SaveEditNote => {
+                if let Some(id) = self.editing_note_id.clone() {
+                    let body = self.note_edit.read(cx).value().to_string();
+                    self.change("update_note", json!({"note_id": id, "body": body}));
+                }
+            }
+            Act::DeleteNote(id) => {
+                self.change("delete_note", json!({"note_id": id}));
+            }
+            Act::StartRenameTopic(id, title) => {
+                self.renaming_topic_id = Some(id);
+                self.topic_rename_input
+                    .update(cx, |i, cx| i.set_value(title, window, cx));
+            }
+            Act::CancelRenameTopic => {
+                self.renaming_topic_id = None;
+                self.topic_rename_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            Act::SaveRenameTopic => {
+                if let Some(id) = self.renaming_topic_id.clone() {
+                    let title = self.topic_rename_input.read(cx).value().to_string();
+                    self.change("rename_topic", json!({"topic_id": id, "title": title}));
+                }
+            }
+            Act::DeleteTopic(id) => {
+                self.change("delete_topic", json!({"topic_id": id}));
+            }
+            Act::RemoveTopicMember(topic_id, rid) => {
+                self.change(
+                    "remove_topic_member",
+                    json!({"topic_id": topic_id, "rid": rid}),
+                );
+            }
+            Act::RemoveResource(rid) => {
+                self.change("remove_resource", json!({"rid": rid}));
+            }
+            Act::RestoreResource(rid) => {
+                self.change("restore_resource", json!({"rid": rid}));
+            }
+            Act::ToggleActionKeepAudio(aid) => {
+                if !self.action_keep_audio.remove(&aid) {
+                    self.action_keep_audio.insert(aid);
+                }
+            }
+            Act::SetUsagePrefs { currency, timezone } => {
+                if let Some(c) = currency {
+                    let cleared = clear_price_draft_on_currency_change(&mut self.editing_price, &c);
+                    self.usage_currency = c;
+                    if cleared {
+                        self.price_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        self.price_output
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        self.price_cache
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        self.notice = Some("已切换币种并重置未保存的单价草稿，请重新编辑。".into());
+                    }
+                }
+                if let Some(tz) = timezone {
+                    self.usage_timezone = tz;
+                }
+                if matches!(self.route, Route::Settings(_)) {
+                    self.load();
+                }
+            }
+            Act::EditPrice(provider, model) => {
+                let cur = self.usage_currency.clone();
+                let existing = if let Page::Settings(u) = &self.page {
+                    u.prices.iter().find(|pr| {
+                        pr.provider == provider
+                            && pr.model == model
+                            && pr.currency.eq_ignore_ascii_case(&cur)
+                    })
+                } else {
+                    None
+                };
+                let (inp, out, cache) = existing
+                    .map(|pr| {
+                        (
+                            pr.input_per_million.clone().unwrap_or_default(),
+                            pr.output_per_million.clone().unwrap_or_default(),
+                            pr.cache_per_million.clone().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or_default();
+                self.price_input
+                    .update(cx, |i, cx| i.set_value(inp, window, cx));
+                self.price_output
+                    .update(cx, |i, cx| i.set_value(out, window, cx));
+                self.price_cache
+                    .update(cx, |i, cx| i.set_value(cache, window, cx));
+                self.editing_price = Some((provider, model, cur));
+            }
+            Act::CancelPrice => {
+                self.editing_price = None;
+            }
+            Act::SaveModelPrice => {
+                if let Some((provider, model, edit_currency)) = self.editing_price.clone() {
+                    if !edit_currency.eq_ignore_ascii_case(&self.usage_currency) {
+                        self.editing_price = None;
+                        self.notice =
+                            Some("币种已变更，已取消保存，请重新点击「设置单价」。".into());
+                        return;
+                    }
+                    let inp = self.price_input.read(cx).value().trim().to_owned();
+                    let out = self.price_output.read(cx).value().trim().to_owned();
+                    let cache = self.price_cache.read(cx).value().trim().to_owned();
+                    self.change(
+                        "save_model_price",
+                        json!({
+                            "provider": provider,
+                            "model": model,
+                            "currency": edit_currency,
+                            "input_per_million": (!inp.is_empty()).then_some(inp),
+                            "output_per_million": (!out.is_empty()).then_some(out),
+                            "cache_per_million": (!cache.is_empty()).then_some(cache),
+                        }),
+                    );
+                }
+            }
+            Act::BackupCreate => {
+                if self.sample || self.busy() {
+                    return;
+                }
+                let result = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("选择备份保存文件夹（将在其中新建备份子目录）".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let choice = result.await;
+                    let _ = this.update(cx, |s, cx| {
+                        if let Ok(Ok(Some(mut paths))) = choice
+                            && let Some(parent) = paths.pop()
+                        {
+                            let stamp = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let dest = parent.join(format!("siftark-backup-{stamp}"));
+                            s.backup_status = Some("正在创建本地一致性备份…".into());
+                            s.request(
+                                "create_backup",
+                                json!({"dest": dest.to_string_lossy()}),
+                                Pending::BackupCreate,
+                            );
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Act::BackupVerify => {
+                if self.busy() {
+                    return;
+                }
+                let result = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("选择要校验的备份目录".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let choice = result.await;
+                    let _ = this.update(cx, |s, cx| {
+                        if let Ok(Ok(Some(mut paths))) = choice
+                            && let Some(dir) = paths.pop()
+                        {
+                            s.backup_status = Some("正在校验备份完整性…".into());
+                            s.request(
+                                "verify_backup",
+                                json!({"backup_dir": dir.to_string_lossy()}),
+                                Pending::BackupVerify,
+                            );
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Act::BackupRestore => {
+                if self.sample || self.busy() {
+                    return;
+                }
+                let src_prompt = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("第 1 步：选择要恢复的备份目录".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(mut src_paths))) = src_prompt.await else {
+                        return;
+                    };
+                    let Some(src) = src_paths.pop() else {
+                        return;
+                    };
+                    let dst_res = this.update(cx, |_, cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("第 2 步：选择一个新的空目录用于恢复".into()),
+                        })
+                    });
+                    let Ok(dst_prompt) = dst_res else {
+                        return;
+                    };
+                    let Ok(Ok(Some(mut dst_paths))) = dst_prompt.await else {
+                        return;
+                    };
+                    let Some(dst) = dst_paths.pop() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |s, cx| {
+                        s.backup_status = Some("正在恢复到新目录…".into());
+                        s.request(
+                            "restore_backup_cmd",
+                            json!({
+                                "backup_dir": src.to_string_lossy(),
+                                "target": dst.to_string_lossy(),
+                            }),
+                            Pending::BackupRestore,
+                        );
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Act::SetSearchProvider(provider) => {
+                self.search_provider = provider;
+            }
+            Act::SaveSearchSettings => {
+                if !self.sample {
+                    let url = self.search_url_input.read(cx).value().trim().to_owned();
+                    let key = self.search_key_input.read(cx).value().trim().to_owned();
+                    self.request(
+                        "save_search_settings",
+                        json!({
+                            "provider": self.search_provider,
+                            "searxng_url": url,
+                            "api_key": (!key.is_empty()).then_some(key),
+                        }),
+                        Pending::SearchSettingsSave,
+                    );
+                }
+            }
+            Act::SaveAsrEndpoint => {
+                if !self.sample {
+                    let ep = self.tx_endpoint_input.read(cx).value().trim().to_owned();
+                    let key = self.tx_key_input.read(cx).value().trim().to_owned();
+                    let rev = self.tx_settings.as_ref().map(|c| c.consent_revision);
+                    self.request(
+                        "save_asr_endpoint",
+                        json!({
+                            "endpoint": ep,
+                            "api_key": (!key.is_empty()).then_some(key),
+                            "expected_revision": rev,
+                        }),
+                        Pending::TxEndpointSave,
+                    );
+                }
+            }
+            Act::ToggleShelfUnread => {
+                self.shelf_unread = !self.shelf_unread;
+                if matches!(self.route, Route::Shelf(..)) {
+                    self.load();
+                }
+            }
+            Act::ToggleShelfPinned => {
+                self.shelf_pinned = !self.shelf_pinned;
+                if matches!(self.route, Route::Shelf(..)) {
+                    self.load();
+                }
+            }
+            Act::SetShelfSort(sort, order) => {
+                self.shelf_sort = sort;
+                self.shelf_order = order;
+                if matches!(self.route, Route::Shelf(..)) {
+                    self.load();
+                }
+            }
+            Act::SetShelfTag(tag) => {
+                self.shelf_tag = tag;
+                if matches!(self.route, Route::Shelf(..)) {
+                    self.load();
+                }
+            }
+            Act::SetSearchReadFilter(rs) => {
+                self.search_read_status = rs;
+                if matches!(self.route, Route::Search(..)) {
+                    self.load();
+                }
+            }
+            Act::SetSearchTagFilter(tag) => {
+                self.search_tag = tag;
+                if matches!(self.route, Route::Search(..)) {
+                    self.load();
+                }
+            }
+            Act::CardStep(delta) => {
+                if let Page::Shelf(list) = &self.page
+                    && !list.items.is_empty()
+                {
+                    let cur_idx = self
+                        .split_selected
+                        .as_ref()
+                        .and_then(|sel| list.items.iter().position(|e| e.id == sel.id))
+                        .unwrap_or(0);
+                    let next_idx = if delta > 0 {
+                        (cur_idx + 1).min(list.items.len() - 1)
+                    } else {
+                        cur_idx.saturating_sub(1)
+                    };
+                    if let Some(entry) = list.items.get(next_idx) {
+                        let target = Target {
+                            id: entry.id.clone(),
+                            capture: entry.capture.clone(),
+                            doc: None,
+                        };
+                        self.select_card(target, window, cx);
+                    }
+                }
+            }
+            Act::CloseOrQuit => {
+                if self.preview.is_some() {
+                    self.preview = None;
+                } else if self.panel.is_some() {
+                    self.panel = None;
+                } else if self.ai.editor.is_some() || self.ai.menu.is_some() {
+                    self.ai_action(AiAction::Close, window, cx);
+                } else if matches!(self.route, Route::Beside(..)) {
+                    self.close_companion(window, cx);
+                } else {
+                    cx.quit();
                 }
             }
             Act::Preview(image) => {
@@ -584,11 +1014,18 @@ impl Desk {
             }
             Act::ToggleLanguage => {
                 self.original = !self.original;
+                self.last_original_mode = self.original;
                 self.parallel = false;
             }
             Act::ParallelText => {
-                self.parallel = !self.parallel;
-                self.original = true;
+                if self.parallel {
+                    self.parallel = false;
+                    self.original = self.last_original_mode;
+                } else {
+                    self.last_original_mode = self.original;
+                    self.parallel = true;
+                    self.original = true;
+                }
             }
             Act::ToggleSummary => self.expanded = !self.expanded,
             Act::ShowSteps => self.steps = !self.steps,
@@ -695,6 +1132,21 @@ fn build_ask_payload(
     })
 }
 
+pub(crate) fn clear_price_draft_on_currency_change(
+    editing: &mut Option<(String, String, String)>,
+    new_currency: &str,
+) -> bool {
+    if editing
+        .as_ref()
+        .is_some_and(|(_, _, cur)| !cur.eq_ignore_ascii_case(new_currency))
+    {
+        *editing = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -781,5 +1233,16 @@ mod tests {
             ask_local_only_and_selection(true, || Some(json!({"model": "original"})));
         assert!(!ready_local_only);
         assert_eq!(ready_sel, Some(json!({"model": "original"})));
+    }
+
+    #[test]
+    fn switching_currency_clears_open_price_editor_draft() {
+        use super::clear_price_draft_on_currency_change;
+        let mut editing = Some(("openai".to_owned(), "gpt-4o".to_owned(), "USD".to_owned()));
+        assert!(!clear_price_draft_on_currency_change(&mut editing, "usd"));
+        assert!(editing.is_some());
+        assert!(clear_price_draft_on_currency_change(&mut editing, "CNY"));
+        assert!(editing.is_none());
+        assert!(!clear_price_draft_on_currency_change(&mut editing, "USD"));
     }
 }

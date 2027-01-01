@@ -39,6 +39,8 @@ TRACKING_PARAMS: frozenset[str] = frozenset(
         "vd_source",
         "seid",
         "xsec_token",
+        "fbclid",
+        "gclid",
     }
 )
 

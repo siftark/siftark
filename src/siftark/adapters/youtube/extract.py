@@ -220,10 +220,15 @@ _KIND_RANK: dict[str, int] = {MANUAL: 0, AUTO_GENERATED: 1, MACHINE_TRANSLATED: 
 
 
 def select_subtitle_track(tracks: tuple[YtTrack, ...]) -> YtTrack | None:
-    """选轨（zh > en > 首轨；同语言内 manual > auto > translated）；无轨 → None。"""
+    """Select track: original/auto before machine-translated, then zh > en > first."""
     if not tracks:
         return None
     return min(
         tracks,
-        key=lambda t: (_lang_rank(t.lang_key), _KIND_RANK[t.kind], t.lang_key),
+        key=lambda t: (
+            1 if t.kind == MACHINE_TRANSLATED else 0,
+            _lang_rank(t.lang_key),
+            _KIND_RANK[t.kind],
+            t.lang_key,
+        ),
     )

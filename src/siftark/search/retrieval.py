@@ -195,22 +195,25 @@ def search_scoped(
 
     total = len(full)
 
+    def _anchor_key(hit) -> str:
+        return hit.doc_id if hit.doc_id is not None else f"meta:{hit.resource_id}:{hit.channel}"
+
     consistency: str | None = None
     if cursor is not None and anchor is not None:
         try:
-            anchor_index = [hit.doc_id for hit in full].index(anchor)
+            anchor_index = [_anchor_key(hit) for hit in full].index(anchor)
         except ValueError:
             anchor_index = -1
         if anchor_index != offset - 1:
             consistency = "shifted"
-    if consistency is None and offset > 0 and total > 0 and offset >= total:
+    if consistency is None and offset > 0 and offset >= total:
         # 锚点未漂移却翻出界 = 翻页参数错误（契约 §3.1：明确报错，非「无资料」）
         raise BadCursorError
 
     page = full[offset : offset + limit]
     next_cursor: str | None = None
     if offset + limit < total:
-        last_sort_key = page[-1].doc_id if page else anchor
+        last_sort_key = _anchor_key(page[-1]) if page else anchor
         next_cursor = _encode_cursor(current_hash, offset + limit, last_sort_key)
     return ScopedOutcome(
         hits=tuple(page),

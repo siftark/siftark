@@ -22,18 +22,25 @@ impl Ui<'_, '_> {
                     inbox.client.as_str()
                 }
             });
+        let ext_url = match inbox.client.as_str() {
+            "arc" => "arc://extensions",
+            "brave" => "brave://extensions",
+            "edge" => "edge://extensions",
+            "vivaldi" => "vivaldi://extensions",
+            _ => "chrome://extensions",
+        };
         let guidance = match setup {
             Some("pending") => {
-                "3　首次加载会开启自动收录和补收，只保存链接和可见文字。请刷新已打开的 X 页面。"
+                "3　首次加载扩展后即可一键收录网页正文与选段；如需自动收录书签，可刷新对应页面。"
             }
             Some("claimed") => {
-                "3　扩展正在应用书签设置。若长时间未完成，请打开纸燕扩展检查两个开关。"
+                "3　扩展正在应用书签设置。若长时间未完成，请打开纸燕扩展检查相关开关。"
             }
-            Some("confirmed") => {
-                "首次加载时已开启自动收录和补收。当前设置请在浏览器的纸燕扩展中查看。"
+            Some("confirmed") => "首次加载时已完成配置。当前收录开关请在浏览器的纸燕扩展中查看。",
+            Some("unavailable") => "3　无法读取安装记录。请在浏览器的纸燕扩展中检查相关开关。",
+            _ => {
+                "3　在扩展图标中确认「本机已连接」，即可一键收录当前网页正文、选段或链接（书签自动收录需按需单独开启）。"
             }
-            Some("unavailable") => "3　无法读取安装记录。请在浏览器的纸燕扩展中检查两个开关。",
-            _ => "3　刷新已打开的 X 页面。在扩展确认「本机已连接」，开启「自动收录 X 书签」。",
         };
         let mut panel = col()
             .w_full()
@@ -83,7 +90,7 @@ impl Ui<'_, '_> {
             return panel
                 .child(type_size(13.5, p.ink).child(match state {
                     "sample" => "请在正式版连接浏览器。体验库不会接收你的浏览器收藏。",
-                    "development" => "请在正式安装包中打开默认资料库，再连接浏览器。",
+                    "development" => "请在正式安装包（支持默认或自定义非示例资料库）中连接浏览器。",
                     _ => "当前浏览器已有其他接收配置，纸燕保留了原设置。请检查本机连接。",
                 }))
                 .child(
@@ -123,12 +130,12 @@ impl Ui<'_, '_> {
                     .when(setup != Some("confirmed"), |e| {
                         e.child(
                             type_size(13.5, p.ink).child(format!(
-                                "1　用 {name} 打开 chrome://extensions，开启「开发者模式」。"
+                                "1　用 {name} 打开 {ext_url}，开启「开发者模式」。"
                             )),
                         )
                         .child(
                             type_size(13.5, p.ink)
-                                .child("2　点「加载已解压的扩展程序」，选择「浏览器剪藏」文件夹。"),
+                                .child("2　点「加载已解压的扩展程序」，选择「Siftark Clipper」文件夹。"),
                         )
                     })
                     .child(type_size(13.5, p.ink).child(guidance)),
@@ -146,7 +153,7 @@ impl Ui<'_, '_> {
                         .child(self.button(
                             "copy-address",
                             "复制扩展页地址",
-                            Act::Copy("chrome://extensions".into()),
+                            Act::Copy(ext_url.into()),
                             false,
                         )),
                 )
@@ -185,7 +192,7 @@ impl Ui<'_, '_> {
                     .when(!self.d.sample && self.d.nav.features.vault_enabled, |e| {
                         e.child(self.button(
                             "vault-status",
-                            "X 深度资料",
+                            self.vault_label().to_owned(),
                             Act::Go(Route::Vault(None, "status".into(), None, None)),
                             false,
                         ))

@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated, Literal
@@ -45,10 +46,16 @@ from siftark.identity.parsers import x_status_label
 from siftark.plugins import get_platform_plugin, get_vault_provider, iter_platform_plugins
 from siftark.service import organize, progress, read_api, topics, translation
 from siftark.service.capture_select import select_captures
-from siftark.usage.report import report
+from siftark.usage.report import default_timezone, report
 
 PAGE_SIZE = 40
 PageNumber = Annotated[int, Field(ge=1, le=1_000_000)]
+
+_SOURCE_CACHE_LOCK = threading.Lock()
+_SOURCE_CACHE: OrderedDict[tuple, list[tuple[str, str]]] = OrderedDict()
+_REPAIR_CACHE_LOCK = threading.Lock()
+_REPAIR_CACHE: OrderedDict[tuple, int] = OrderedDict()
+_MAX_VIEW_CACHE = 256
 
 
 def _display_names(db: sqlite3.Connection, resource_ids: Iterable[str]) -> dict[str, str]:
@@ -83,17 +90,59 @@ def source_label(url: str, platform: str) -> str:
     return plugin.label if plugin is not None else platform
 
 
-def _source_counts(db: sqlite3.Connection) -> list[dict]:
+def _classified_resources(db: sqlite3.Connection) -> list[tuple[str, str]]:
     vis = visible_where("r")
+    db_file = ""
+    try:
+        for row in db.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                db_file = str(row[2] or "")
+                break
+    except sqlite3.Error:
+        db_file = ""
+    cache_key: tuple | None = None
+    if db_file:
+        try:
+            dv = db.execute("PRAGMA data_version").fetchone()[0]
+            sig = db.execute(
+                f"""SELECT count(*), coalesce(max(r.created_at), ''),
+                           coalesce(max(r.resource_id), '')
+                    FROM resources r LEFT JOIN resource_user_state s USING(resource_id)
+                    WHERE s.removed_at IS NULL AND {vis}"""
+            ).fetchone()
+            plugin_sig = tuple(p.id for p in iter_platform_plugins())
+            cache_key = (db_file, dv, sig[0], sig[1], sig[2], plugin_sig)
+        except sqlite3.Error:
+            cache_key = None
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            cached = _SOURCE_CACHE.get(cache_key)
+            if cached is not None:
+                _SOURCE_CACHE.move_to_end(cache_key)
+                return cached
     rows = db.execute(
-        f"""SELECT r.platform, r.content_type, r.native_id
+        f"""SELECT r.resource_id, r.platform, r.content_type, r.native_id
             FROM resources r LEFT JOIN resource_user_state s USING(resource_id)
             WHERE s.removed_at IS NULL AND {vis}"""
     ).fetchall()
-    counts = Counter(
-        classify_source(row["native_id"] or "", row["platform"], row["content_type"])
+    classified = [
+        (
+            row["resource_id"],
+            classify_source(row["native_id"] or "", row["platform"], row["content_type"]),
+        )
         for row in rows
-    )
+    ]
+    if cache_key is not None:
+        with _SOURCE_CACHE_LOCK:
+            _SOURCE_CACHE[cache_key] = classified
+            _SOURCE_CACHE.move_to_end(cache_key)
+            while len(_SOURCE_CACHE) > 8:
+                _SOURCE_CACHE.popitem(last=False)
+    return classified
+
+
+def _source_counts(db: sqlite3.Connection) -> list[dict]:
+    counts = Counter(kind for _rid, kind in _classified_resources(db))
     titles = source_titles()
     return [
         {"id": key, "title": titles.get(key, key), "count": counts[key]}
@@ -103,17 +152,7 @@ def _source_counts(db: sqlite3.Connection) -> list[dict]:
 
 
 def _matching_source_ids(db: sqlite3.Connection, source: SourceKind) -> tuple[str, ...]:
-    vis = visible_where("r")
-    rows = db.execute(
-        f"""SELECT r.resource_id, r.platform, r.content_type, r.native_id
-            FROM resources r LEFT JOIN resource_user_state s USING(resource_id)
-            WHERE s.removed_at IS NULL AND {vis}"""
-    ).fetchall()
-    return tuple(
-        row["resource_id"]
-        for row in rows
-        if classify_source(row["native_id"] or "", row["platform"], row["content_type"]) == source
-    )
+    return tuple(rid for rid, kind in _classified_resources(db) if kind == source)
 
 
 def _load_embedded_media(
@@ -395,6 +434,11 @@ def navigation(workspace: Workspace) -> dict:
         plugins = iter_platform_plugins()
         features = {
             "vault_enabled": vault_enabled,
+            "vault_label": (
+                vault_provider.display_name
+                if vault_enabled and vault_provider is not None and vault_provider.display_name
+                else "归档资料"
+            ),
             "vault_workbench_prefix": vault_prefix,
             "external_url_prefixes": [
                 prefix
@@ -459,21 +503,31 @@ def navigation(workspace: Workspace) -> dict:
 
 def shelf(
     workspace: Workspace,
-    section: Literal["all", "pinned", "unread"],
-    topic: str | None,
-    page: PageNumber,
+    section: Literal["all", "pinned", "unread"] = "all",
+    topic: str | None = None,
+    page: PageNumber = 1,
     source: SourceKind | None = None,
+    *,
+    pinned_only: bool = False,
+    unread_only: bool = False,
+    tag: str | None = None,
+    sort: Literal["created", "captured", "title"] = "created",
+    order: Literal["asc", "desc"] = "desc",
 ) -> dict:
     root = workspace.service.cfg.library_root
     with workspace.service.catalog_connection() as db:
         matched_ids = _matching_source_ids(db, source) if source is not None else None
+        cleaned_tag = tag.strip() if isinstance(tag, str) and tag.strip() else None
         filters = organize.ResourceFilters(
-            pinned_only=section == "pinned",
-            read_status="unread" if section == "unread" else None,
+            pinned_only=(section == "pinned") or pinned_only,
+            read_status="unread" if (section == "unread" or unread_only) else None,
             topic_id=topic,
+            tag=cleaned_tag,
             resource_ids=matched_ids,
         )
-        result = organize.list_resources(db, filters=filters, page=page, page_size=PAGE_SIZE)
+        result = organize.list_resources(
+            db, filters=filters, sort=sort, order=order, page=page, page_size=PAGE_SIZE
+        )
         # Keep card previews, thumbnails, and the inline reader bound to the same capture.
         selected = select_captures(db, [i.resource_id for i in result.items], library_root=root)
         capture_by_rid = {
@@ -525,6 +579,7 @@ def shelf(
                      GROUP BY d.capture_id
                    )
                    SELECT r.resource_id, r.native_id, sc.missing AS capture_missing,
+                          sc.captured_at AS capture_date,
                           e.excerpt, coalesce(rp.reply_count, 0) AS reply_count,
                           EXISTS (
                               SELECT 1 FROM artifacts a
@@ -533,6 +588,7 @@ def shelf(
                           EXISTS (
                               SELECT 1 FROM user_notes un
                               WHERE un.resource_id=page.rid AND un.kind='tag'
+                                AND un.status='active' AND un.author='user'
                                 AND un.body='X 书签'
                           ) AS x_bookmark
                    FROM page JOIN resources r ON r.resource_id=page.rid
@@ -623,13 +679,14 @@ def shelf(
             thumbnail, thumbnail_contain, media_count = resolve_card_media(
                 db, root, item.resource_id, cid
             )
+            card_date = (preview["capture_date"] or item.created_at)[:10]
             rows.append(
                 {
                     "id": item.resource_id,
                     "capture": cid,
                     "title": title,
                     "headline": headline,
-                    "date": item.created_at[:10],
+                    "date": card_date,
                     "host": host,
                     "source_kind": source_kind,
                     "source_label": badge,
@@ -660,12 +717,28 @@ def shelf(
 def search(
     workspace: Workspace,
     text: Annotated[str, Field(min_length=1, max_length=1000)],
-    topic: str | None,
-    cursor: str | None,
+    topic: str | None = None,
+    cursor: str | None = None,
     semantic: bool = False,
+    *,
+    platform: str | None = None,
+    read_status: Literal["read", "unread"] | None = None,
+    tag: str | None = None,
 ) -> dict:
     service = workspace.service
     scope, _, _ = search_context(service, {"topic": topic})
+    if any((platform, read_status, tag)):
+        from dataclasses import replace
+
+        updates: dict = {}
+        if platform and platform.strip():
+            updates["platforms"] = (platform.strip(),)
+        if read_status in ("read", "unread"):
+            updates["read_status"] = read_status
+        if tag and tag.strip():
+            updates["tags"] = (tag.strip(),)
+        if updates:
+            scope = replace(scope, **updates)
     outcome = service.search(
         text, scope=scope, cursor=cursor, limit=30, keyword_only=not semantic or workspace.sample
     )
@@ -684,7 +757,8 @@ def search(
                    FROM json_each(?))
                    SELECT h.*, n.note_id, n.capture_id, n.doc_id FROM hit h
                    LEFT JOIN documents d ON d.doc_id=h.indexed_doc AND d.origin='user_note'
-                   JOIN user_notes n ON n.resource_id=h.rid AND n.kind='note' AND
+                   JOIN user_notes n ON n.resource_id=h.rid AND n.kind='note'
+                     AND n.status='active' AND n.author='user' AND
                        (n.note_id=h.locator OR (h.locator IS NULL AND n.body=trim(d.text)))
                    ORDER BY n.created_at, n.note_id""",
                     (json.dumps(personal),),
@@ -794,7 +868,15 @@ def _pending_action_views(db: sqlite3.Connection, workspace: Workspace) -> list[
         "ORDER BY CASE state WHEN 'pending_confirmation' THEN 0 WHEN 'running' THEN 1 "
         "WHEN 'queued' THEN 2 WHEN 'confirmed' THEN 3 ELSE 4 END, updated_at DESC LIMIT 20"
     ).fetchall()
-    return [_action_card_view(db, r, local_ready=local_ready) for r in rows]
+    history_rows = db.execute(
+        "SELECT * FROM action_requests "
+        "WHERE state IN ('denied','cancelled','expired','completed','partial') "
+        "ORDER BY updated_at DESC, action_id DESC LIMIT 10"
+    ).fetchall()
+    return [
+        _action_card_view(db, r, local_ready=local_ready)
+        for r in (*rows, *history_rows)
+    ]
 
 
 def activity(workspace: Workspace, page: PageNumber) -> dict:
@@ -1076,11 +1158,21 @@ def article(
             ).fetchone()
             cap_missing_raw = str(cap_meta["missing"] or "") if cap_meta else ""
             if has_img is None or "image_" in cap_missing_raw or "img_" in cap_missing_raw:
-                from siftark.service.article_repair import preview_image_repair
+                repair_key = (str(root), rid, cid, cap_missing_raw, bool(has_img))
+                with _REPAIR_CACHE_LOCK:
+                    cached_repair = _REPAIR_CACHE.get(repair_key)
+                if cached_repair is not None:
+                    repairable_images = cached_repair
+                else:
+                    from siftark.service.article_repair import preview_image_repair
 
-                preview = preview_image_repair(db, root, rid, cid)
-                if preview.can_repair:
-                    repairable_images = preview.missing_images
+                    preview = preview_image_repair(db, root, rid, cid)
+                    repairable_images = preview.missing_images if preview.can_repair else 0
+                    with _REPAIR_CACHE_LOCK:
+                        _REPAIR_CACHE[repair_key] = repairable_images
+                        _REPAIR_CACHE.move_to_end(repair_key)
+                        while len(_REPAIR_CACHE) > _MAX_VIEW_CACHE:
+                            _REPAIR_CACHE.popitem(last=False)
         archetype = classify_archetype(
             src_kind,
             content_type,
@@ -1172,6 +1264,7 @@ def article(
                 for row in db.execute(
                     "SELECT note_id AS id, body, substr(created_at, 1, 10) AS date, doc_id AS doc "
                     "FROM user_notes WHERE resource_id=? AND kind='note' "
+                    "AND status='active' AND author='user' "
                     "AND (capture_id IS NULL OR capture_id=?) "
                     "ORDER BY created_at DESC, note_id DESC",
                     (rid, cid),
@@ -1350,13 +1443,41 @@ def _conversation(
     }
 
 
-def usage(workspace: Workspace, days: int) -> dict:
+def usage(
+    workspace: Workspace,
+    days: int,
+    currency: Literal["USD", "CNY"] = "USD",
+    timezone: str | None = None,
+) -> dict:
+    tz = (timezone or "").strip() or default_timezone()
     with workspace.service.catalog_connection() as db:
-        data = report(db, days=days)
+        data = report(db, days=days, currency=currency, timezone=tz)
+        prices: list[dict] = []
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_prices'"
+        ).fetchone():
+            prices = [
+                {
+                    "provider": row[0],
+                    "model": row[1],
+                    "currency": row[2],
+                    "input_per_million": row[3],
+                    "output_per_million": row[4],
+                    "cache_per_million": row[5],
+                }
+                for row in db.execute(
+                    "SELECT provider, model, currency, input_per_million, "
+                    "output_per_million, cache_per_million "
+                    "FROM llm_prices ORDER BY provider, model, currency"
+                )
+            ]
     return {
         "summary": data["summary"],
         "models": data["models"],
         "currency": data["currency"],
+        "timezone": tz,
+        "default_timezone": default_timezone(),
+        "prices": prices,
         "trend": [{"date": r["date"], "requests": r["requests"]} for r in data["trend"]],
         "days": days,
         "config": None if workspace.sample else model_status(workspace.service),

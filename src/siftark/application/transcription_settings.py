@@ -6,6 +6,7 @@ import threading
 from typing import Any
 
 import jsonschema
+from pydantic import SecretStr
 
 from siftark.application.settings import edit_policy
 from siftark.asr.destination import (
@@ -13,10 +14,12 @@ from siftark.asr.destination import (
     endpoint_fingerprint,
     probe_local_asr,
 )
+from siftark.jobs import new_ulid
 from siftark.jobs.queue import utc_now_iso
 from siftark.plugins import iter_platform_plugins
 from siftark.policy.engine import AutoTranscriptionConfig
 from siftark.policy.schema import POLICY_SCHEMA
+from siftark.policy.secrets import SecretRefError, write_secret
 
 AUTO_POLICY_LOCK = threading.RLock()
 
@@ -24,6 +27,7 @@ __all__ = [
     "load_transcription_settings",
     "probe_transcription_service",
     "revoke_auto_policy_grants",
+    "save_asr_endpoint",
     "save_transcription_settings",
 ]
 
@@ -64,7 +68,8 @@ def revoke_auto_policy_grants(conn, *, reason: str = "policy_changed") -> int:
     try:
         rows = conn.execute(
             "SELECT grant_id, action_id FROM action_grants "
-            "WHERE grant_type='auto_policy' AND state='active'"
+            "WHERE grant_type='auto_policy' AND action_kind='video.transcription.request' "
+            "AND state='active'"
         ).fetchall()
         for row in rows:
             conn.execute(
@@ -183,3 +188,49 @@ def _save_transcription_settings_locked(
             )
 
     return load_transcription_settings(service)
+
+
+def save_asr_endpoint(
+    service: Any,
+    *,
+    endpoint: str,
+    api_key: SecretStr | None = None,
+    unbind_key: bool = False,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    """Update local loopback ASR endpoint (and optional secret ref) safely."""
+    cleaned = endpoint.strip()
+    if classify_asr_endpoint(cleaned) != "local":
+        raise ValueError("本地转写服务地址仅支持本机回环地址（127.0.0.1 / localhost / ::1）。")
+    cleaned = cleaned.rstrip("/")
+    raw_key = api_key.get_secret_value().strip() if api_key is not None else ""
+    if raw_key and unbind_key:
+        raise ValueError("请取消解除绑定后再填写新密钥。")
+    with AUTO_POLICY_LOCK:
+        old_fp = ""
+        new_fp = endpoint_fingerprint(cleaned)
+        with edit_policy(service) as doc:
+            current = AutoTranscriptionConfig.from_mapping(doc.get("auto_transcription"))
+            if expected_revision is not None and current.consent_revision != expected_revision:
+                raise ValueError("转写设置已被其他操作修改，请刷新后重试。")
+            asr_doc = dict(doc.get("asr") or {})
+            old_endpoint = str(asr_doc.get("endpoint", ""))
+            old_fp = (
+                endpoint_fingerprint(old_endpoint)
+                if classify_asr_endpoint(old_endpoint) != "invalid"
+                else ""
+            )
+            asr_doc["endpoint"] = cleaned
+            if raw_key:
+                try:
+                    asr_doc["key_ref"] = str(write_secret(f"siftark-asr-{new_ulid()}.key", raw_key))
+                except SecretRefError as exc:
+                    raise ValueError("密钥格式无效或无法写入本机凭证目录。") from exc
+            elif unbind_key:
+                asr_doc["key_ref"] = "env:SIFTARK_ASR_API_KEY"
+            doc["asr"] = asr_doc
+            jsonschema.validate(doc, POLICY_SCHEMA)
+        if old_fp and old_fp != new_fp:
+            with service.catalog_connection() as conn:
+                revoke_auto_policy_grants(conn, reason="policy_changed")
+        return load_transcription_settings(service)

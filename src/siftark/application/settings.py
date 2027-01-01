@@ -64,24 +64,29 @@ def edit_policy(service: ClipService) -> Iterator[dict]:
 
 def model_status(service: ClipService) -> dict | None:
     """The desktop receives a destination host and key presence, never a key reference."""
+    from siftark.policy.secrets import secret_is_available
+    from siftark.summarize.llm import is_local_loopback_llm, is_loopback_llm_url
+
     llm = service.policy.llm
     if not llm:
         chat = service.policy.chat
         if not chat or not chat.default:
             return None
         p, _ = chat.select(chat.default)
+        is_local = bool(p.allow_local_http and is_loopback_llm_url(p.url))
         return {
             "host": urlsplit(p.url).hostname,
-            "has_key": Path(p.key_ref).is_file(),
-            "allowed": service.policy.permissions_default.cloud_processing,
+            "has_key": (is_local and not p.key_ref) or secret_is_available(p.key_ref),
+            "allowed": is_local or service.policy.permissions_default.cloud_processing,
             "limits": (chat.limits or LlmOptions()).model_dump(
                 include={"max_model_calls", "max_tool_calls", "request_timeout_s"}
             ),
         }
+    is_local = is_local_loopback_llm(service.policy)
     return {
         "host": urlsplit(llm.base_url).hostname or "",
-        "has_key": Path(llm.key_ref).expanduser().is_file(),
-        "allowed": service.policy.permissions_default.cloud_processing,
+        "has_key": (is_local and not llm.key_ref) or secret_is_available(llm.key_ref),
+        "allowed": is_local or service.policy.permissions_default.cloud_processing,
         "limits": llm.options.model_dump(
             include={"max_model_calls", "max_tool_calls", "request_timeout_s"}
         ),

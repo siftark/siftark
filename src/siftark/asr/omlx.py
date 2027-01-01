@@ -41,12 +41,16 @@ from siftark.policy import (
 )
 from siftark.policy.engine import asr_endpoint_mode, classify_asr_endpoint
 from siftark.policy.gate import PermissionDenied, require_permission
+from siftark.policy.network import ResponseTooLarge, make_pinned_client, read_bounded_bytes
 from siftark.policy.secrets import SecretRefError
 
 __all__ = ["PROBE_WAV_BYTES", "OmlxAsrProvider", "make_silence_wav", "run_probe"]
 
 #: 探测各步骤的统一超时（秒）；transcribe 超时由调用方传 timeout_s
 _PROBE_TIMEOUT_S = 30.0
+
+#: 单次 ASR 响应 JSON 读取上限（16 MiB）
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 #: 探测时对已知模型 ID 的最大尝试个数（models 清单可能含非 ASR 模型）
 _PROBE_MAX_MODEL_ATTEMPTS = 3
@@ -142,14 +146,36 @@ class OmlxAsrProvider:
     # HTTP 基件
     # ------------------------------------------------------------------
 
-    def _client(self) -> httpx.Client:
-        if self._local_only:
+    def _client(self, *, timeout_s: float = _PROBE_TIMEOUT_S) -> httpx.Client:
+        if (
+            self._transport is not None
+            or self._local_only
+            or asr_endpoint_mode(self.endpoint) == "local"
+        ):
             return httpx.Client(
                 transport=self._transport,
                 trust_env=False,
                 follow_redirects=False,
+                timeout=timeout_s,
+                headers={"Accept-Encoding": "identity"},
             )
-        return httpx.Client(transport=self._transport)
+        return make_pinned_client(
+            NetworkGuard(self.policy),
+            timeout=timeout_s,
+            follow_redirects=False,
+            headers={"Accept-Encoding": "identity"},
+        )
+
+    @staticmethod
+    def _read_json(response: httpx.Response) -> object:
+        try:
+            raw = read_bounded_bytes(response, _MAX_RESPONSE_BYTES, label="asr")
+        except ResponseTooLarge as exc:
+            raise AsrError("upstream_error", detail="response_too_large") from exc
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise AsrError("decode_error") from exc
 
     def _read_key(self) -> str:
         """读 key（只进请求头；任何失败都归入脱敏 key_missing）。"""
@@ -174,13 +200,10 @@ class OmlxAsrProvider:
             raise AsrError("model_unavailable", status=status)
         raise AsrError("upstream_error", status=status)
 
-    @staticmethod
-    def _parse_response(response: httpx.Response) -> TranscriptResult:
+    @classmethod
+    def _parse_response(cls, response: httpx.Response) -> TranscriptResult:
         """宽容解析 OpenAI 兼容 transcription 形态；绝不编造字段。"""
-        try:
-            doc = response.json()
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise AsrError("decode_error") from exc
+        doc = cls._read_json(response)
         if not isinstance(doc, dict):
             raise AsrError("decode_error", detail="response JSON is not an object")
 
@@ -246,17 +269,16 @@ class OmlxAsrProvider:
         if self.key_available:
             headers["Authorization"] = f"Bearer {self._read_key()}"
         try:
-            with self._client() as client:
-                response = client.get(url, headers=headers, timeout=timeout_s)
+            with (
+                self._client(timeout_s=timeout_s) as client,
+                client.stream("GET", url, headers=headers, timeout=timeout_s) as response,
+            ):
+                self._raise_for_status(response)
+                doc = self._read_json(response)
         except httpx.TimeoutException as exc:
             raise AsrError("timeout", detail=type(exc).__name__) from exc
         except httpx.HTTPError as exc:
             raise AsrError("upstream_error", detail=type(exc).__name__) from exc
-        self._raise_for_status(response)
-        try:
-            doc = response.json()
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise AsrError("decode_error") from exc
         data = doc.get("data") if isinstance(doc, dict) else None
         if not isinstance(data, list):
             raise AsrError("decode_error", detail="models payload shape unexpected")
@@ -282,7 +304,6 @@ class OmlxAsrProvider:
         if not self.key_available:
             raise AsrError("key_missing", detail="key_ref file not found")
         key = self._read_key()
-        audio = audio_path.read_bytes()
         mime = mimetypes.guess_type(audio_path.name)[0] or "application/octet-stream"
 
         # 最小请求纪律已由实测修正（docs/omlx-probe.md）：oMLX 的
@@ -297,20 +318,24 @@ class OmlxAsrProvider:
             data["language"] = language
 
         try:
-            with self._client() as client:
-                response = client.post(
+            with (
+                audio_path.open("rb") as audio_fh,
+                self._client(timeout_s=timeout_s) as client,
+                client.stream(
+                    "POST",
                     self.endpoint,
-                    files={"file": (audio_path.name, audio, mime)},
+                    files={"file": (audio_path.name, audio_fh, mime)},
                     data=data,
                     headers={"Authorization": f"Bearer {key}"},
                     timeout=timeout_s,
-                )
+                ) as response,
+            ):
+                self._raise_for_status(response)
+                return self._parse_response(response)
         except httpx.TimeoutException as exc:
             raise AsrError("timeout", detail=type(exc).__name__) from exc
         except httpx.HTTPError as exc:
             raise AsrError("upstream_error", detail=type(exc).__name__) from exc
-        self._raise_for_status(response)
-        return self._parse_response(response)
 
     def probe(self) -> ProviderCaps:
         """探测模型、时间戳和错误码。"""

@@ -8,17 +8,23 @@ Never imports adapters, service, desktop, or webui modules.
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import socket
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
-import httpcore
 import httpx
 
-from siftark.policy.network import FETCH_EXTERNAL, NetworkForbidden, NetworkGuard
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    NetworkForbidden,
+    NetworkGuard,
+    PinnedHttpTransport,
+    _PinnedHttpBackend,
+)
 
 if TYPE_CHECKING:
     from siftark.media.image_verify import VerifiedImage
@@ -106,10 +112,45 @@ def _normalize_mime(raw: str) -> str:
 def _host_allowed(host: str, policy: MediaPolicy) -> bool:
     if policy.allowed_hosts is None and not policy.allowed_host_suffixes:
         return True
-    lowered = host.lower()
-    if policy.allowed_hosts is not None and lowered in policy.allowed_hosts:
+    lowered = host.lower().rstrip(".")
+    if policy.allowed_hosts is not None and lowered in {
+        h.lower().rstrip(".") for h in policy.allowed_hosts
+    }:
         return True
-    return any(lowered.endswith(suffix) for suffix in policy.allowed_host_suffixes)
+    for suffix in policy.allowed_host_suffixes:
+        clean = suffix.lower().strip().rstrip(".")
+        bare = clean.lstrip(".")
+        if not bare:
+            continue
+        if clean.startswith("."):
+            if lowered.endswith(clean) and lowered != bare:
+                return True
+        elif lowered == bare or lowered.endswith("." + bare):
+            return True
+    return False
+
+
+def _path_allowed(path: str, prefixes: tuple[str, ...]) -> bool:
+    """Validate path prefixes after bounded percent-decoding and traversal rejection."""
+    current = path
+    candidates = [path]
+    for _ in range(5):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        candidates.append(decoded)
+        current = decoded
+    for candidate in candidates:
+        if "\x00" in candidate or "\\" in candidate:
+            return False
+        if ".." in candidate.split("/"):
+            return False
+        normalized = posixpath.normpath(candidate)
+        if candidate.endswith("/") and not normalized.endswith("/"):
+            normalized += "/"
+        if not candidate.startswith(prefixes) or not normalized.startswith(prefixes):
+            return False
+    return True
 
 
 def url_allowed_by_policy(url: str, policy: MediaPolicy) -> bool:
@@ -141,11 +182,10 @@ def url_allowed_by_policy(url: str, policy: MediaPolicy) -> bool:
         return False
     if not _host_allowed(host, policy):
         return False
-    if policy.allowed_path_prefixes is not None:
-        if ".." in parts.path or "\\" in parts.path:
-            return False
-        if not parts.path.startswith(policy.allowed_path_prefixes):
-            return False
+    if policy.allowed_path_prefixes is not None and not _path_allowed(
+        parts.path, policy.allowed_path_prefixes
+    ):
+        return False
     return not (policy.url_validator is not None and not policy.url_validator(url))
 
 
@@ -169,9 +209,10 @@ def verify_raster_bytes(
         raise ImageVerifyError("empty_body")
     if max_bytes is not None and len(data) > max_bytes:
         raise ImageVerifyError("too_large")
-    if suffix == ".gif" and not allow_single_frame_gif:
+    norm_suffix = suffix.lower()
+    if norm_suffix == ".gif" and not allow_single_frame_gif:
         raise ImageVerifyError("unsupported_format")
-    meta = verify_image(data, suffix, max_dim=max_dim, max_pixels=max_pixels)
+    meta = verify_image(data, norm_suffix, max_dim=max_dim, max_pixels=max_pixels)
     if meta.frames != 1:
         raise ImageVerifyError("animated_image")
     if allowed_formats is not None and meta.format not in allowed_formats:
@@ -179,8 +220,8 @@ def verify_raster_bytes(
     return meta
 
 
-class _PinnedPublicBackend(httpcore.SyncBackend):
-    """Connect only to guard-validated public IP literals; never re-resolve by hostname."""
+class _PinnedPublicBackend(_PinnedHttpBackend):
+    """Connect only to guard-validated public IP literals; preserved for ``x_media.py``."""
 
     def __init__(
         self,
@@ -189,60 +230,19 @@ class _PinnedPublicBackend(httpcore.SyncBackend):
         *,
         deadline: float | None = None,
     ) -> None:
-        self._guard = guard
         self._policy = policy
-        self._deadline = deadline
+        allowed_ports = (443,) if policy.https_only else (80, 443)
 
-    def _remaining_timeout(self, timeout: float | None) -> float | None:
-        if self._deadline is None:
-            return timeout
-        remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
-            raise httpcore.ConnectTimeout("total budget exceeded")
-        return min(timeout, remaining) if timeout is not None else remaining
+        def _check_media_host(host: str, port: int) -> None:
+            if not _host_allowed(host, policy) or port not in allowed_ports:
+                scheme = "https" if port == 443 else "http"
+                url_host = f"[{host}]" if ":" in host else host
+                raise NetworkForbidden("disallowed_media_host", f"{scheme}://{url_host}:{port}")
 
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options=None,
-    ) -> httpcore.NetworkStream:
-        allowed_ports = (443,) if self._policy.https_only else (80, 443)
-        if not _host_allowed(host, self._policy) or port not in allowed_ports:
-            scheme = "https" if port == 443 else "http"
-            raise NetworkForbidden("disallowed_media_host", f"{scheme}://{host}:{port}")
-        self._remaining_timeout(timeout)
-        scheme = "https" if port == 443 else "http"
-        ips = self._guard.resolve_public_ips(host, f"{scheme}://{host}")
-        last_error: Exception | None = None
-        for ip in ips:
-            eff_timeout = self._remaining_timeout(timeout)
-            try:
-                return super().connect_tcp(
-                    ip,
-                    port,
-                    timeout=eff_timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        raise NetworkForbidden("internal_target", f"{scheme}://{host}")
-
-    def connect_unix_socket(
-        self,
-        path: str,
-        timeout: float | None = None,
-        socket_options=None,
-    ) -> httpcore.NetworkStream:
-        raise NetworkForbidden("disallowed_media_host", "unix://")
+        super().__init__(guard, deadline=deadline, host_check=_check_media_host)
 
 
-class PinnedMediaTransport(httpx.HTTPTransport):
+class PinnedMediaTransport(PinnedHttpTransport):
     """HTTP/HTTPS transport with DNS-rebinding protection and original-host TLS SNI."""
 
     def __init__(
@@ -252,19 +252,14 @@ class PinnedMediaTransport(httpx.HTTPTransport):
         *,
         deadline: float | None = None,
     ) -> None:
+        backend = _PinnedPublicBackend(guard, policy, deadline=deadline)
         super().__init__(
+            guard,
             verify=True,
-            trust_env=False,
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
-        )
-        self._pool = httpcore.ConnectionPool(
-            ssl_context=httpx.create_ssl_context(verify=True, trust_env=False),
+            deadline=deadline,
             max_connections=4,
             max_keepalive_connections=0,
-            http1=True,
-            http2=False,
-            retries=0,
-            network_backend=_PinnedPublicBackend(guard, policy, deadline=deadline),
+            host_check=backend._host_check,
         )
 
 

@@ -841,12 +841,23 @@ def index_capture_vector(
             reason="no_documents",
             indexed=None,
         )
-    active = conn.execute(
-        "SELECT job_id, state FROM jobs WHERE capture_id=? AND kind='index' "
-        "AND state NOT IN ('completed', 'unavailable', 'cancelled') "
-        "ORDER BY created_at, job_id LIMIT 1",
-        (capture_id,),
-    ).fetchone()
+    active = None
+    if owner is not None:
+        active = conn.execute(
+            "SELECT job_id, state FROM jobs WHERE capture_id=? AND kind='index' AND owner=? "
+            "AND state NOT IN ('completed', 'unavailable', 'cancelled') "
+            "ORDER BY CASE WHEN state='queued' THEN 0 ELSE 1 END, created_at DESC, job_id DESC "
+            "LIMIT 1",
+            (capture_id, owner),
+        ).fetchone()
+    if active is None and owner is None:
+        active = conn.execute(
+            "SELECT job_id, state FROM jobs WHERE capture_id=? AND kind='index' "
+            "AND state NOT IN ('completed', 'unavailable', 'cancelled') "
+            "ORDER BY CASE WHEN state='queued' THEN 0 ELSE 1 END, created_at DESC, job_id DESC "
+            "LIMIT 1",
+            (capture_id,),
+        ).fetchone()
     if active is None and owner is not None:
         # The claimed task may have been cancelled while the worker was opening its DB.
         return IndexVectorResult(None, capture_id, False, None, "superseded", None)
@@ -936,7 +947,16 @@ def _build_index(
     # A changed input or a normal stop discards unpublished local vectors. Never
     # spend a retry, touch a paid job or reverse a cancellation. The worker releases
     # its lease in the usual path after this compensating update.
+    from siftark.jobs.states import INDEX_COMPENSATING_TRANSITIONS, IllegalTransition
+
     with _maybe_transaction(conn, immediate=True):
+        state = current_state()
+        if state != JobState.PROCESSING.value:
+            return state, None
+        if JobState.QUEUED not in INDEX_COMPENSATING_TRANSITIONS.get(
+            JobState.PROCESSING, frozenset()
+        ):
+            raise IllegalTransition("illegal index compensating transition")
         conn.execute(
             "UPDATE jobs SET state='queued',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
             "WHERE job_id=? AND kind='index' AND owner IS ? AND state='processing'",

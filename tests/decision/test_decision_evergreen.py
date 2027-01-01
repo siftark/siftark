@@ -236,3 +236,103 @@ def test_prescreen_malformed_json_no_skip(tmp_path: pathlib.Path):
     finally:
         srv.shutdown()
         th.join(timeout=2)
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_client_rejects_http_redirects(tmp_path: pathlib.Path, status_code: int):
+    from siftark.decision import DecisionClientError, LocalDecisionClient
+    from siftark.policy.local_decision_model import LocalDecisionModelOptions
+
+    target_hits: list[tuple[str, str]] = []
+
+    class _TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            target_hits.append(("GET", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_POST(self):  # noqa: N802
+            target_hits.append(("POST", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    target = HTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = target.server_address[1]
+    t_th = threading.Thread(target=target.serve_forever, daemon=True)
+    t_th.start()
+
+    class _RedirHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            self.send_response(status_code)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/exfil")
+            self.end_headers()
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    redir = HTTPServer(("127.0.0.1", 0), _RedirHandler)
+    redir_port = redir.server_address[1]
+    r_th = threading.Thread(target=redir.serve_forever, daemon=True)
+    r_th.start()
+    try:
+        client = LocalDecisionClient(
+            LocalDecisionModelOptions(
+                enabled=True,
+                base_url=f"http://127.0.0.1:{redir_port}",
+                timeout_ms=2000,
+            ),
+            library_root=tmp_path,
+            scenario="test",
+        )
+        with pytest.raises(DecisionClientError, match="redirect"):
+            client.noul(state="hello", question_id="q1", instructions="check")
+        assert target_hits == []
+    finally:
+        redir.shutdown()
+        target.shutdown()
+        r_th.join(timeout=2)
+        t_th.join(timeout=2)
+
+
+@pytest.mark.parametrize("bad_noul", [-5.0, -0.01, 1.01, "NaN", "Infinity", True, False])
+def test_client_rejects_out_of_bounds_or_non_finite_probability(
+    tmp_path: pathlib.Path, bad_noul
+):
+    from siftark.decision import DecisionClientError, LocalDecisionClient
+    from siftark.policy.local_decision_model import LocalDecisionModelOptions
+
+    class _ProbHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            payload = {"answers": {"q1": {"type": "noul", "noul": bad_noul}}}
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _ProbHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        client = LocalDecisionClient(
+            LocalDecisionModelOptions(
+                enabled=True,
+                base_url=f"http://127.0.0.1:{port}",
+                timeout_ms=2000,
+            ),
+            library_root=tmp_path,
+            scenario="test",
+        )
+        with pytest.raises(DecisionClientError):
+            client.noul(state="substantive text", question_id="q1", instructions="check")
+    finally:
+        srv.shutdown()
+        th.join(timeout=2)

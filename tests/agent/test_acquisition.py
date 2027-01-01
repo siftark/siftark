@@ -195,7 +195,7 @@ def test_authorized_http_bridge_calls_tools_and_counts_each_actual_request(tmp_p
     policy = copy.deepcopy(DEFAULT_POLICY_DICT)
     policy["permissions_default"]["cloud_processing"] = True
     service.policy = Policy.from_dict(policy)
-    service._check_agent_cloud_permission = lambda: None
+    service._check_agent_cloud_permission = lambda provider=None: None
     requests = []
 
     def handler(request):
@@ -275,3 +275,73 @@ def test_partial_verdict_survives_atomic_queue_failure_and_local_recovery(tmp_pa
         seeded.conn.execute("SELECT count(*) FROM jobs WHERE kind='summarize'").fetchone()[0] == 0
     )
     assert seeded.conn.execute("SELECT coverage_complete FROM captures").fetchone()[0] == 0
+
+
+def test_b6_acquisition_midflight_policy_flip_blocks_remote_provider(tmp_path):
+    """B6: flipping policy to HTTPS loopback + revoking cloud blocks acquisition record()."""
+    from tests.agent.test_model import provider as make_provider
+
+    from siftark.policy import Policy
+    from siftark.policy.default import DEFAULT_POLICY_DICT
+    from siftark.service.orchestrator import ClipService
+
+    seeded, service, counts, fetch, job = setup_case(tmp_path)
+    cloud = copy.deepcopy(DEFAULT_POLICY_DICT)
+    cloud["permissions_default"]["cloud_processing"] = True
+    service.policy = Policy.from_dict(cloud)
+    service._llm_is_local = ClipService._llm_is_local
+    service._check_agent_cloud_permission = ClipService._check_agent_cloud_permission.__get__(
+        service
+    )
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        # Flip live policy to HTTPS localhost and revoke cloud_processing mid-flight.
+        local = copy.deepcopy(DEFAULT_POLICY_DICT)
+        local["permissions_default"]["cloud_processing"] = False
+        local["llm"] = {
+            "provider": "openai",
+            "base_url": "https://127.0.0.1:8443/v1",
+            "model": "qwen2.5:7b",
+            "key_ref": "",
+            "allow_local_http": True,
+        }
+        service.policy = Policy.from_dict(local)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "1",
+                                    "type": "function",
+                                    "function": {"name": "fetch_content", "arguments": "{}"},
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 10},
+            },
+        )
+
+    acquire_with_agent(
+        service,
+        seeded.conn,
+        fetch,
+        resource_id=seeded.resource_id,
+        job_id=job,
+        platform="web",
+        provider=make_provider(tmp_path, handler),
+    )
+    assert len(requests) == 1
+    assert counts["fetch"] == 1
+    cost_calls = seeded.conn.execute(
+        "SELECT cost_calls FROM jobs WHERE job_id=?", (job,)
+    ).fetchone()[0]
+    assert cost_calls == 1

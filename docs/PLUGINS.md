@@ -37,18 +37,19 @@ example = "siftark_plugin_example:register_plugin"
 
 ### The `Plugin` Contract
 
-Your entry point returns a frozen `siftark.plugins.Plugin` instance exposing up to eight declarative slots:
+Your entry point returns a frozen `siftark.plugins.Plugin` instance exposing up to nine declarative slots:
 
 | Slot | Type | What It Extends |
 | --- | --- | --- |
-| `platforms` | `tuple[PlatformPlugin, ...]` | Custom platform identity, URL parsing, short-link hosts, capture handler, optional saved-HTML repair, optional ASR/vision media provider, CDN image referer rules, external URL allowlist prefixes, embed rules, `SourcePalette` badge colors, and icon key. |
+| `platforms` | `tuple[PlatformPlugin, ...]` | Custom platform identity, URL parsing, short-link hosts, capture handler, optional `repair_saved_html` hook for recovering missing lazy-loaded images from saved HTML, optional ASR/vision media provider, CDN image referer rules, external URL allowlist prefixes, `embed_rule` / `embed_rules` (`tuple[EmbedRule, ...]`) for inline video playback allowlists, `SourcePalette` badge colors, and icon key. |
 | `browsers` | `tuple[BrowserClientSpec, ...]` | Additional Chromium-family browser profiles (`id`, `display_name`, `app_support_relpath`, `launcher_name`, `preferred`) beyond the built-in Chrome, Arc, Brave, Edge, Vivaldi, and Chromium specs. |
-| `vault_provider` | `VaultProvider \| None` | Optional read-only external archive / companion vault integration. |
+| `vault_provider` | `VaultProvider \| None` | Optional read-only external archive / companion vault integration (`is_configured`, optional `workbench_url_prefix`, `vault_page`, `status`, `query`, `resolve_avatar`, `register_mcp`, `register_agent_tools`, `register_cli`). |
 | `search_providers` | `tuple[SearchProvider, ...]` | Custom opt-in web search API providers alongside built-in Tavily, Brave Search, and SearXNG support. |
 | `mcp_register` | `Callable \| None` | Thin startup hook invoked in `siftark.mcp_server.server` to register additional MCP tools. |
 | `cli_register` | `Callable \| None` | Thin startup hook invoked in `siftark.cli.app` to register additional CLI subcommands. |
-| `packaged_cli_commands` | `frozenset[str]` | Additional safe top-level or `cmd:subcmd` entries merged into the double-allowlisted packaged CLI (`siftark.cli.packaged`). |
-| `bridge_commands` | `Mapping[str, Callable]` | Additional allowlisted RPC handlers mounted in `siftark.desktop.bridge`. |
+| `packaged_cli_commands` | `frozenset[str]` | Additional safe top-level or `cmd:subcmd` entries merged into the double-allowlisted packaged CLI (`siftark.cli.packaged`). Forbidden privileged commands (`approve`, `approve-request`, `deep-read`, `vision-sample`, `backup`, `restore-check`, `restore-backup`, `delete`, `purge`, `init`, `policy`, `worker`, `run-stages`, `gui`, `import`, etc.) and subcommand injections onto core commands are rejected unconditionally (failing fast in `build_native.py`). |
+| `bridge_commands` | `Mapping[str, Callable]` | Additional allowlisted RPC handlers mounted in `siftark.desktop.bridge` (invoked with `(workspace, **args)` from the desktop shell). |
+| `pending_dirs` | `tuple[str, ...]` | Optional crash-recovery staging directory names under the vault root registered alongside core `ALL_PENDING_DIRS` so backups/recovery account for in-flight plugin writes. |
 
 ### Minimal Platform Plugin Example
 
@@ -170,7 +171,12 @@ export default [
 ];
 ```
 
-Pass `--extension-overlay /path/to/extension-overlay` to `packaging/macos/build_native.py` alongside `--extra-package` and `--icons-overlay` to bundle everything into a single self-contained `.app` and matching unpacked extension directory. The extension's strict MV3 CSP (`script-src 'self'; connect-src 'none'`) remains unchanged.
+Pass `--extension-overlay /path/to/extension-overlay` to `packaging/macos/build_native.py` alongside `--extra-package`, `--icons-overlay`, and optional `--overlay-repo <dir>` to bundle everything into a single self-contained `.app` and matching unpacked extension directory.
+
+> **Packaging `--extra-package` Note (`--no-deps`)**
+> `build_native.py` installs every `--extra-package` using `uv pip install --no-deps` to preserve the hash-locked base runtime. Plugin packages should depend only on the Python standard library and dependencies already shipped in Siftark's `uv.lock` (or vendor their own pure-Python helpers).
+
+The extension's strict MV3 CSP (`script-src 'self'; connect-src 'none'`) remains unchanged.
 
 ---
 

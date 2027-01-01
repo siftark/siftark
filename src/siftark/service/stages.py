@@ -22,7 +22,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import sqlite3
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from siftark.jobs.queue import FRESH_SUMMARY_PREFIX
@@ -105,7 +111,7 @@ def register_stage_jobs(
     created: list[str] = []
     owns_transaction = not conn.in_transaction
     if owns_transaction:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
     try:
         for kind in kinds:
             active = conn.execute(_ACTIVE_KIND_SQL, (capture_id, kind)).fetchone()
@@ -128,81 +134,246 @@ def register_stage_jobs(
 
 
 def _finish_stage(
-    conn: sqlite3.Connection, job_id: str, state: JobState, category: str | None
-) -> None:
+    conn: sqlite3.Connection,
+    job_id: str,
+    state: JobState,
+    category: str | None,
+    *,
+    owner: str | None = None,
+) -> bool:
     """阶段 job 终态落库（字面 SQL；失败态 last_error=封闭类别）。"""
-    conn.execute("BEGIN")
+    from siftark.jobs.queue import utc_now_iso
+
+    conn.execute("BEGIN IMMEDIATE")
     try:
+        now_iso = utc_now_iso()
         if state is JobState.COMPLETED:
-            conn.execute(
-                "UPDATE jobs SET state='completed', last_error=NULL,"
-                " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
-                (job_id,),
-            )
+            if owner is not None:
+                cur = conn.execute(
+                    "UPDATE jobs SET state='completed', last_error=NULL,"
+                    " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                    " WHERE job_id=? AND state='queued' AND owner=?"
+                    " AND (lease_expires_at IS NULL OR lease_expires_at >= ?)",
+                    (job_id, owner, now_iso),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE jobs SET state='completed', last_error=NULL,"
+                    " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                    " WHERE job_id=? AND state='queued'",
+                    (job_id,),
+                )
         else:
-            conn.execute(
-                "UPDATE jobs SET state=?, last_error=?,"
-                " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
-                (state.value, category, job_id),
-            )
+            if owner is not None:
+                cur = conn.execute(
+                    "UPDATE jobs SET state=?, last_error=?,"
+                    " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                    " WHERE job_id=? AND state='queued' AND owner=?"
+                    " AND (lease_expires_at IS NULL OR lease_expires_at >= ?)",
+                    (state.value, category, job_id, owner, now_iso),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE jobs SET state=?, last_error=?,"
+                    " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                    " WHERE job_id=? AND state='queued'",
+                    (state.value, category, job_id),
+                )
         conn.commit()
+        return cur.rowcount == 1
     except BaseException:
         conn.rollback()
         raise
 
 
-def run_due_stages(service, *, limit: int = MAX_STAGES_PER_RUN) -> list[StageEvent]:
+@contextmanager
+def _lease_keeper(
+    service,
+    job_id: str,
+    owner: str,
+    lease_seconds: float,
+) -> Iterator[threading.Event]:
+    """Renew job lease in background; signal ``lost_lease`` if renewal fails."""
+    from siftark.jobs.queue import JobQueue
+
+    interval = max(lease_seconds / 3.0, 0.05)
+    done = threading.Event()
+    lost_lease = threading.Event()
+
+    def _loop() -> None:
+        while not done.wait(interval):
+            try:
+                with service.catalog_connection() as lease_conn:
+                    ok = JobQueue(lease_conn, service.engine).renew_lease(
+                        job_id,
+                        owner,
+                        lease_seconds=lease_seconds,
+                        require_state="queued",
+                    )
+                if not ok:
+                    lost_lease.set()
+                    return
+            except Exception:  # noqa: BLE001 — fail closed: abort execution on renewal error
+                lost_lease.set()
+                return
+
+    thread = threading.Thread(
+        target=_loop, name=f"stage-lease-{job_id[-6:]}", daemon=True
+    )
+    thread.start()
+    try:
+        yield lost_lease
+    finally:
+        done.set()
+        thread.join(timeout=interval * 4 + 1.0)
+
+
+def _regenerate_accepts_lease_args(fn) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"claim_job_id", "claim_owner", "lease_lost"} <= set(params)
+
+
+def run_due_stages(
+    service,
+    *,
+    limit: int = MAX_STAGES_PER_RUN,
+    lease_seconds: float = 300.0,
+) -> list[StageEvent]:
     """扫描并执行 queued 的 summarize 阶段 job（index 批量交 T07）。
 
-    runner/CLI 调用；重启安全（状态全在 jobs 表）。
+    runner/CLI 调用；重启安全（状态全在 jobs 表）。通过 JobQueue.claim()
+    原子认领（SQL 内排除手动 fresh 摘要任务），执行期续约并在每次计费调用
+    及落态前校验租约所有权。
     """
+    from siftark.jobs.queue import JobQueue, LeaseLostError
     from siftark.policy.gate import PermissionDenied
     from siftark.service.actions import ActionStatus
 
     events: list[StageEvent] = []
+    owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    seen: set[str] = set()
     # R02-T19：受备份窗协调的连接（原 service._connect 裸连会让阶段扫描
     # 在备份窗内继续写 jobs 表）——同 _session 纪律，窗内等待、窗后放行
     with service.catalog_connection() as conn:
-        rows = conn.execute(_QUEUED_STAGE_SQL, (FRESH_SUMMARY_PREFIX + "%", limit)).fetchall()
-        for row in rows:
-            job_id, kind, capture_id = row["job_id"], row["kind"], row["capture_id"]
-            if capture_id is None:
-                _finish_stage(conn, job_id, JobState.UNAVAILABLE, "schema_mismatch")
-                events.append(StageEvent(job_id, kind, None, "failed"))
-                continue
+        queue = JobQueue(conn, service.engine)
+        budget = max(0, int(limit))
+        while budget > 0:
+            job = queue.claim(
+                "summarize",
+                owner,
+                lease_seconds=lease_seconds,
+                exclude_key_prefixes=(FRESH_SUMMARY_PREFIX,),
+            )
+            if job is None:
+                break
+            if job.job_id in seen:
+                queue.release(job.job_id, owner)
+                break
+            seen.add(job.job_id)
+            budget -= 1
+            job_id, kind, capture_id = job.job_id, job.kind, job.capture_id
             try:
-                result = service.regenerate_summary(capture_id)
-            except PermissionDenied:
-                # 云端未授权：停留 queued 等授权（零 LLM 调用，不算失败）
-                events.append(StageEvent(job_id, kind, capture_id, "waiting_auth"))
-                continue
-            except Exception as exc:  # noqa: BLE001 — 单阶段失败不拖垮扫描
-                log.warning("summarize 阶段失败（%s：%s）", type(exc).__name__, exc)
-                _finish_stage(conn, job_id, JobState.RETRYABLE_FAILURE, "internal_error")
-                events.append(StageEvent(job_id, kind, capture_id, "failed"))
-                continue
-            status = result.action_status
-            if status in (ActionStatus.ACCEPTED, ActionStatus.NOOP):
-                outcome_obj = result.summary_outcome
-                if outcome_obj is not None and not outcome_obj.ok:
-                    # R02-T12 审查修复：内容级失败不得显示为阶段完成——
-                    # 按管道类别独立落态（G-A9「失败阶段独立显示」）
-                    state, category, ev = _STAGE_OUTCOME_MAP.get(
-                        outcome_obj.error_category,
-                        (JobState.RETRYABLE_FAILURE, "internal_error", "failed"),
+                if capture_id is None:
+                    updated = _finish_stage(
+                        conn, job_id, JobState.UNAVAILABLE, "schema_mismatch", owner=owner
                     )
-                    _finish_stage(conn, job_id, state, category)
                     events.append(
-                        StageEvent(job_id, kind, capture_id, ev, detail=outcome_obj.error_category)
+                        StageEvent(job_id, kind, None, "failed" if updated else "superseded")
                     )
                     continue
-                _finish_stage(conn, job_id, JobState.COMPLETED, None)
-                outcome = "completed" if status is ActionStatus.ACCEPTED else "noop"
-                events.append(StageEvent(job_id, kind, capture_id, outcome))
-            else:
-                category = result.error_category or "internal_error"
-                _finish_stage(conn, job_id, JobState.UNAVAILABLE, category)
-                events.append(StageEvent(job_id, kind, capture_id, "failed"))
+                with _lease_keeper(service, job_id, owner, lease_seconds) as lost_lease:
+                    try:
+                        if lost_lease.is_set():
+                            raise LeaseLostError("阶段任务租约已丢失，后续请求已停止。")
+                        regen = service.regenerate_summary
+                        if _regenerate_accepts_lease_args(regen):
+                            result = regen(
+                                capture_id,
+                                claim_job_id=job_id,
+                                claim_owner=owner,
+                                lease_lost=lost_lease,
+                            )
+                        else:
+                            result = regen(capture_id)
+                    except LeaseLostError:
+                        events.append(StageEvent(job_id, kind, capture_id, "superseded"))
+                        continue
+                    except PermissionDenied:
+                        # 云端未授权：停留 queued 等授权（零 LLM 调用，不算失败）
+                        events.append(StageEvent(job_id, kind, capture_id, "waiting_auth"))
+                        continue
+                    except Exception as exc:  # noqa: BLE001 — 单阶段失败不拖垮扫描
+                        if lost_lease.is_set():
+                            events.append(StageEvent(job_id, kind, capture_id, "superseded"))
+                            continue
+                        log.warning("summarize 阶段失败（%s：%s）", type(exc).__name__, exc)
+                        updated = _finish_stage(
+                            conn,
+                            job_id,
+                            JobState.RETRYABLE_FAILURE,
+                            "internal_error",
+                            owner=owner,
+                        )
+                        events.append(
+                            StageEvent(
+                                job_id,
+                                kind,
+                                capture_id,
+                                "failed" if updated else "superseded",
+                            )
+                        )
+                        continue
+                    if lost_lease.is_set():
+                        events.append(StageEvent(job_id, kind, capture_id, "superseded"))
+                        continue
+                status = result.action_status
+                if status in (ActionStatus.ACCEPTED, ActionStatus.NOOP):
+                    outcome_obj = result.summary_outcome
+                    if outcome_obj is not None and not outcome_obj.ok:
+                        # R02-T12 审查修复：内容级失败不得显示为阶段完成——
+                        # 按管道类别独立落态（G-A9「失败阶段独立显示」）
+                        state, category, ev = _STAGE_OUTCOME_MAP.get(
+                            outcome_obj.error_category,
+                            (JobState.RETRYABLE_FAILURE, "internal_error", "failed"),
+                        )
+                        updated = _finish_stage(conn, job_id, state, category, owner=owner)
+                        events.append(
+                            StageEvent(
+                                job_id,
+                                kind,
+                                capture_id,
+                                ev if updated else "superseded",
+                                detail=outcome_obj.error_category,
+                            )
+                        )
+                        continue
+                    updated = _finish_stage(conn, job_id, JobState.COMPLETED, None, owner=owner)
+                    outcome = (
+                        ("completed" if status is ActionStatus.ACCEPTED else "noop")
+                        if updated
+                        else "superseded"
+                    )
+                    events.append(StageEvent(job_id, kind, capture_id, outcome))
+                else:
+                    category = result.error_category or "internal_error"
+                    updated = _finish_stage(
+                        conn, job_id, JobState.UNAVAILABLE, category, owner=owner
+                    )
+                    events.append(
+                        StageEvent(
+                            job_id,
+                            kind,
+                            capture_id,
+                            "failed" if updated else "superseded",
+                        )
+                    )
+            finally:
+                queue.release(job_id, owner)
 
     # index 阶段批量执行（T07 执行器；单条失败隔离在内部处理）。
     # R02-T19：run_due_index_jobs 自开连接写 vec_docs/jobs——包进备份窗

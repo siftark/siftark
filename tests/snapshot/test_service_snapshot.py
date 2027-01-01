@@ -34,7 +34,7 @@ def svc(cfg: LibraryConfig, monkeypatch) -> ClipService:
     """service 层 NetworkGuard 注入假 DNS resolver（离线放行公网域名）。"""
 
     def _factory(policy: Policy) -> NetworkGuard:
-        return NetworkGuard(policy, resolver=lambda host: ["203.0.113.10"])
+        return NetworkGuard(policy, resolver=lambda host: ["93.184.216.34"])
 
     monkeypatch.setattr("siftark.service.orchestrator.NetworkGuard", _factory)
     return ClipService(cfg)
@@ -211,7 +211,7 @@ def test_snapshot_backfill_registers_catalog_row_only(fake_bins, fake_chrome, sv
 
 def test_snapshot_downsample_flag_flows_from_policy(fake_bins, fake_chrome, cfg, monkeypatch):
     def _factory(policy: Policy) -> NetworkGuard:
-        return NetworkGuard(policy, resolver=lambda host: ["203.0.113.10"])
+        return NetworkGuard(policy, resolver=lambda host: ["93.184.216.34"])
 
     monkeypatch.setattr("siftark.service.orchestrator.NetworkGuard", _factory)
     ClipService(cfg)  # 先初始化库根（写出默认政策）

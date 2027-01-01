@@ -35,6 +35,26 @@ _SAFE_CLI_CMD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _SAFE_DNS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
 # Aligned with Chromium Native Messaging and siftark.desktop.native_host.is_valid_host_name.
 _SAFE_HOST_NAME_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
+_CORE_PACKAGED_CLI = frozenset(
+    {
+        "version",
+        "capabilities",
+        "doctor",
+        "resources",
+        "video",
+        "actions",
+        "jobs",
+        "search",
+        "documents",
+        "capture",
+        "summary",
+        "translate",
+        "index",
+        "mcp",
+        "embeddings",
+        "reindex",
+    }
+)
 _FORBIDDEN_PACKAGED_CLI = frozenset(
     {
         "approve",
@@ -42,12 +62,34 @@ _FORBIDDEN_PACKAGED_CLI = frozenset(
         "deep-read",
         "vision-sample",
         "backup",
+        "restore-check",
         "restore-backup",
-        "import-file",
-        "import-video",
+        "delete",
+        "purge",
+        "init",
+        "policy",
+        "worker",
+        "run-stages",
+        "gui",
         "native",
         "ui",
-        "worker",
+        "import",
+        "import-file",
+        "import-video",
+        "drill",
+        "export",
+        "report",
+        "snapshot",
+        "retry",
+        "refetch",
+        "repair-images",
+        "backfill-sites",
+        "check-link",
+        "set-intent",
+        "approvals",
+        "asr-probe",
+        "read",
+        "ask",
     }
 )
 _FORBIDDEN_SITE_PATTERNS = ("pywebview", "webview", "pyobjc", "objc", "AppKit", "WebKit")
@@ -350,6 +392,36 @@ def bundle_runtime(
     )
 
 
+def validate_plugin_cli_commands(raw_entries: list[str]) -> list[str]:
+    """Validate plugin ``packaged_cli_commands`` entries, failing fast on forbidden names."""
+    top_commands: set[str] = set()
+    for entry in raw_entries:
+        if not isinstance(entry, str) or not entry:
+            raise ValueError(f"Invalid empty plugin packaged CLI command: {entry!r}")
+        if ":" in entry:
+            cmd, sub = entry.split(":", 1)
+            if not (_SAFE_CLI_CMD_RE.fullmatch(cmd) and _SAFE_CLI_CMD_RE.fullmatch(sub)):
+                raise ValueError(f"Unsafe plugin packaged CLI command entry: {entry!r}")
+            if (
+                cmd in _FORBIDDEN_PACKAGED_CLI
+                or sub in _FORBIDDEN_PACKAGED_CLI
+                or cmd in _CORE_PACKAGED_CLI
+            ):
+                raise ValueError(
+                    f"Plugin packaged CLI command is forbidden or overrides core: {entry!r}"
+                )
+            top_commands.add(cmd)
+        else:
+            if not _SAFE_CLI_CMD_RE.fullmatch(entry):
+                raise ValueError(f"Unsafe plugin packaged CLI command entry: {entry!r}")
+            if entry in _FORBIDDEN_PACKAGED_CLI or entry in _CORE_PACKAGED_CLI:
+                raise ValueError(
+                    f"Plugin packaged CLI command is forbidden or overrides core: {entry!r}"
+                )
+            top_commands.add(entry)
+    return sorted(top_commands)
+
+
 def inspect_staged_plugins(
     runtime: Path,
     staging: Path,
@@ -376,9 +448,7 @@ def inspect_staged_plugins(
         "            f'{type(plugin).__name__}, expected Plugin'\n"
         "        )\n"
         "    plugins.append(plugin)\n"
-        "cli_cmds = sorted(\n"
-        "    {c.split(':', 1)[0] for p in plugins for c in p.packaged_cli_commands if c}\n"
-        ")\n"
+        "cli_cmds = sorted({c for p in plugins for c in p.packaged_cli_commands})\n"
         "print(json.dumps({\n"
         "    'plugins': [p.name for p in plugins],\n"
         "    'launchers': sorted({b.launcher_name for p in plugins for b in p.browsers}),\n"
@@ -407,11 +477,10 @@ def inspect_staged_plugins(
         for name in data.get("launchers", [])
         if name != "host" and _SAFE_LAUNCHER_RE.fullmatch(name)
     ]
-    cli_commands = [
-        cmd
-        for cmd in data.get("cli_commands", [])
-        if _SAFE_CLI_CMD_RE.fullmatch(cmd) and cmd not in _FORBIDDEN_PACKAGED_CLI
-    ]
+    try:
+        cli_commands = validate_plugin_cli_commands(list(data.get("cli_commands", [])))
+    except ValueError as exc:
+        raise SystemExit(f"Staged plugin CLI allowlist rejected: {exc}") from exc
     return {
         "plugins": list(data.get("plugins", [])),
         "launchers": launchers,
@@ -465,17 +534,40 @@ def _install_cli_wrapper(dest: Path, extra_commands: list[str]) -> None:
     if extra_commands:
         base_cmds = (
             "version|capabilities|doctor|resources|video|actions|jobs|search|documents|"
-            "capture|summary|translate|index|mcp|embeddings"
+            "capture|summary|translate|index|mcp|embeddings|reindex"
+        )
+        base_usage = (
+            "version,capabilities,doctor,resources,video,actions,jobs,search,documents,"
+            "capture,summary,translate,index,mcp,embeddings,reindex"
         )
         extras = [cmd for cmd in extra_commands if cmd not in base_cmds.split("|")]
         if extras:
             joined = "|".join([base_cmds, *extras])
-            if f"    {base_cmds}) ;;" not in text:
+            joined_usage = ",".join([base_usage, *extras])
+            if f"    {base_cmds}) ;;" not in text or f"{{{base_usage}}}" not in text:
                 raise RuntimeError("Unexpected packaging/macos/siftark allowlist format.")
             text = text.replace(f"    {base_cmds}) ;;", f"    {joined}) ;;", 1)
+            text = text.replace(f"{{{base_usage}}}", f"{{{joined_usage}}}", 1)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text, encoding="utf-8")
     dest.chmod(0o755)
+
+
+def write_sha256sums(artifacts: list[Path]) -> list[Path]:
+    """Write ``SHA256SUMS.txt`` next to built DMG/extension ZIP artifacts."""
+    by_dir: dict[Path, list[Path]] = {}
+    for artifact in artifacts:
+        by_dir.setdefault(artifact.parent, []).append(artifact)
+    written: list[Path] = []
+    for directory, items in sorted(by_dir.items()):
+        sums_path = directory / "SHA256SUMS.txt"
+        lines = [
+            f"{sha256_file(path)}  {path.name}\n"
+            for path in sorted(items, key=lambda p: p.name)
+        ]
+        sums_path.write_text("".join(lines), encoding="utf-8")
+        written.append(sums_path)
+    return written
 
 
 def _build_dmg(app_bundle: Path, dmg_path: Path, volume_name: str) -> Path:
@@ -579,6 +671,12 @@ def main() -> None:
         help="Copy plugin <key>.svg files into Contents/Resources/plugins/icons/ (repeatable)",
     )
     parser.add_argument(
+        "--overlay-repo",
+        type=Path,
+        default=None,
+        help="Optional overlay Git repository path recorded in VERSION.json",
+    )
+    parser.add_argument(
         "--dmg",
         action="store_true",
         help="Package the main .app bundle into a compressed UDZO .dmg",
@@ -666,6 +764,16 @@ def main() -> None:
         raise SystemExit(
             "Working tree has uncommitted changes; commit first or pass --allow-dirty for previews."
         )
+    overlay_meta: dict[str, str | bool] | None = None
+    if args.overlay_repo is not None:
+        overlay_repo = args.overlay_repo.expanduser().resolve()
+        if not overlay_repo.is_dir():
+            raise SystemExit(f"--overlay-repo directory not found: {overlay_repo}")
+        overlay_meta = git_release_metadata(overlay_repo)
+        if overlay_meta["dirty"] and not args.allow_dirty:
+            raise SystemExit(
+                "Overlay repository has uncommitted changes; commit first or pass --allow-dirty."
+            )
     built_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     demo_name = f"{app_name} Demo"
@@ -817,6 +925,15 @@ def main() -> None:
             }
             print(ext_zip_target)
 
+        built_archives: list[Path] = []
+        if dmg_target is not None:
+            built_archives.append(dmg_target)
+        if ext_zip_target is not None:
+            built_archives.append(ext_zip_target)
+        sha256sums_paths = write_sha256sums(built_archives) if built_archives else []
+        for sums_path in sha256sums_paths:
+            print(sums_path)
+
         manifest = {
             "version": version,
             "build": int(build),
@@ -826,6 +943,8 @@ def main() -> None:
             "git_commit": meta["commit"],
             "git_branch": meta["branch"],
             "git_dirty": meta["dirty"],
+            "overlay_git_commit": overlay_meta["commit"] if overlay_meta is not None else None,
+            "overlay_git_dirty": overlay_meta["dirty"] if overlay_meta is not None else None,
             "built_at": built_at,
             "embeddings_revision": offline_model.REVISION if snapshot is not None else None,
             "plugins": plugin_info["plugins"],
@@ -834,6 +953,7 @@ def main() -> None:
             "apps": apps_manifest,
             "dmg": dmg_artifact,
             "extension_zip": ext_zip_artifact,
+            "sha256sums": [p.name for p in sha256sums_paths],
         }
         (staging / "VERSION.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from siftark.export.redact import (
     API_SECRET_RE,
@@ -18,13 +18,14 @@ from siftark.export.redact import (
     has_encoded_credentials,
     redact_string,
 )
+from siftark.objects.manifest import bounded_unquote_layers
 
 _CREDENTIAL_ASSIGNMENT = CREDENTIAL_ASSIGNMENT_RE
 _CREDENTIAL_HEADER = CREDENTIAL_HEADER_RE
 _CREDENTIAL_QUERY_KEY = re.compile(
     r"(?:authorization|api[-_]?key|access[-_]?key|access[-_]?token|refresh[-_]?token|"
     r"xsec_token|token|cookie|sessdata|pass_ticket|__biz|chksm|session[-_]?id|apikey|"
-    r"password|passwd|secret|private[-_]?key|signature)",
+    r"password|passwd|secret|private[-_]?key|signature|sig)",
     re.IGNORECASE,
 )
 _TEXT_URL_RE = re.compile(r"https?://(?:[^\s<>\"']|'(?=[A-Za-z0-9_~/%+-]))+", re.IGNORECASE)
@@ -255,21 +256,30 @@ def safe_object(value: Any, library_root: str | Path | None = None) -> Any:
 def url_has_credentials(value: str) -> bool:
     """Reject credentials before either presenting or requesting a public URL.
 
-    Query keys and values are decoded for inspection, but the original URL is
-    never rewritten: normal percent-encoded public paths keep their meaning.
-    One extra bounded decode also catches nested encoding used by redirect URLs.
+    Query keys, values, fragments, and nested percent-encoded redirect URLs are
+    inspected across bounded unquote passes, while the original URL is never
+    rewritten so normal percent-encoded public paths keep their meaning.
     """
     parsed = urlsplit(value)
     if parsed.username or parsed.password or safe_text(value) != value:
         return True
-    for key, item in parse_qsl(parsed.query, keep_blank_values=True):
-        key, item = unquote(key), unquote(item)
-        assignment = f"{key}={item}"
-        if (
-            _CREDENTIAL_QUERY_KEY.fullmatch(key.strip())
-            or safe_text(item) != item
-            or safe_text(assignment) != assignment
-        ):
+    for layer in bounded_unquote_layers(value):
+        if safe_text(layer) != layer:
             return True
-    decoded_fragment = unquote(parsed.fragment)
-    return safe_text(decoded_fragment) != decoded_fragment
+    for raw_key, raw_item in parse_qsl(parsed.query, keep_blank_values=True):
+        keys = [raw_key, *bounded_unquote_layers(raw_key)]
+        items = [raw_item, *bounded_unquote_layers(raw_item)]
+        for key in keys:
+            if _CREDENTIAL_QUERY_KEY.fullmatch(key.strip()):
+                return True
+        for item in items:
+            if safe_text(item) != item:
+                return True
+        for key, item in zip(keys, items, strict=False):
+            assignment = f"{key}={item}"
+            if safe_text(assignment) != assignment:
+                return True
+    for decoded_fragment in bounded_unquote_layers(parsed.fragment):
+        if safe_text(decoded_fragment) != decoded_fragment:
+            return True
+    return False

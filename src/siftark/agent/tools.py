@@ -92,7 +92,11 @@ class AgentTools:
         self.workdir = workdir
         self.on_progress = on_progress
         self.cancel_event = cancel_event
-        self.network = network or PublicNetwork(policy, cancel_event=cancel_event)
+        self.network = network or PublicNetwork(
+            policy,
+            cancel_event=cancel_event,
+            search_config_path=library_root / "policy" / "search.json",
+        )
         self.sources: list[AgentSource] = []
         self._source_keys: dict[tuple[Any, ...], AgentSource] = {}
         self._unit_results: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -716,10 +720,8 @@ class AgentTools:
         capture_id: str | None = None,
     ) -> dict[str, Any]:
         """Propose a pending_confirmation action card. NEVER grants or executes."""
-        from siftark.jobs.queue import utc_now_iso
-        from siftark.jobs.ulid import new_ulid
+        from siftark.agent.action_proposals import create_transcription_action_request
         from siftark.service.resource_state import ACTION_TRANSCRIBE
-        from siftark.service.resource_state import inspect_resource_state as _inspect
 
         self._enter("正在准备待确认操作卡片")
         if action_kind != ACTION_TRANSCRIBE:
@@ -729,56 +731,39 @@ class AgentTools:
             return {"state": "outside_scope", "message": "目标不在当前对话范围内。"}
         target_rid, target_cid = scoped
         try:
-            state = _inspect(
+            result = create_transcription_action_request(
                 self.conn,
                 self.library_root,
                 self.policy,
+                caller="agent",
                 resource_id=target_rid,
                 capture_id=target_cid,
-                probe_provider=False,
+                session_id=getattr(self, "session_id", None),
+                run_id=getattr(self, "run_id", None),
             )
         except LookupError:
             return {"state": "not_found", "message": "未找到对应的视频。"}
-        cid = state["capture_id"]
-        if not cid or not state["transcription"]["can_request_local"]:
+        except ValueError as exc:
+            return {"state": "unavailable", "message": str(exc) or "当前视频暂不支持发起本地转写。"}
+        if result.get("created"):
             return {
-                "state": "unavailable",
-                "message": state["transcription"]["reason"] or "当前视频暂不支持发起本地转写。",
-            }
-        existing = self.conn.execute(
-            "SELECT action_id, state FROM action_requests "
-            "WHERE action_kind=? AND resource_id=? AND capture_id=? "
-            "AND state IN ('pending_confirmation','confirmed','queued','running') LIMIT 1",
-            (ACTION_TRANSCRIBE, state["resource_id"], cid),
-        ).fetchone()
-        if existing is not None:
-            return {
-                "action_id": existing["action_id"],
-                "state": existing["state"],
+                "action_id": result["action_id"],
+                "state": "awaiting_human_confirmation",
                 "executed": False,
+                "message": "已创建待确认请求；模型无法自行批准，请用户在卡片上确认。",
+            }
+        if result.get("action_id"):
+            return {
+                "action_id": result["action_id"],
+                "state": result.get("state", "pending_confirmation"),
+                "executed": bool(result.get("executed")),
                 "message": "已存在待处理请求，等待用户在卡片上确认。",
             }
-        aid = new_ulid()
-        title = state["title"] or state["native_id"] or "视频"
-        self.conn.execute(
-            "INSERT INTO action_requests(action_id, action_kind, resource_id, capture_id, "
-            "caller, state, summary_text, updated_at) "
-            "VALUES (?,?,?,?, 'agent', 'pending_confirmation', ?, ?)",
-            (
-                aid,
-                ACTION_TRANSCRIBE,
-                state["resource_id"],
-                cid,
-                f"转写《{title}》：获取音频并在本机转写服务处理，默认不保留音频。",
-                utc_now_iso(),
-            ),
-        )
-        self.conn.commit()
         return {
-            "action_id": aid,
-            "state": "awaiting_human_confirmation",
+            "action_id": None,
+            "state": result.get("state", "unavailable"),
             "executed": False,
-            "message": "已创建待确认请求；模型无法自行批准，请用户在卡片上确认。",
+            "message": result.get("message") or "当前视频暂不支持发起本地转写。",
         }
 
     async def x_vault_query(
@@ -1045,15 +1030,25 @@ class AgentTools:
 def _safe_url(value: str | None) -> str | None:
     if not value:
         return None
+    raw = value.strip()
+    if not raw:
+        return None
     try:
         from urllib.parse import urlsplit
 
-        parsed = urlsplit(value)
-        if parsed.scheme not in ("http", "https") or url_has_credentials(value):
+        parsed = urlsplit(raw)
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             return None
     except ValueError:
         return None
-    return sanitize_url_for_display(value)
+    cleaned = sanitize_url_for_display(raw)
+    if not cleaned or url_has_credentials(cleaned):
+        return None
+    return cleaned
 
 
 def _adjacent(previous: sqlite3.Row | None, row: sqlite3.Row) -> bool:

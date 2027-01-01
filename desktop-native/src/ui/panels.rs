@@ -78,8 +78,30 @@ impl Ui<'_, '_> {
                     .min_w_0()
                     .gap(px(7.))
                     .flex_wrap()
-                    .children(a.tags.iter().map(|tag| {
-                        self.pill(tag.clone(), p.ink, p.soft)
+                    .children(a.tags.iter().enumerate().map(|(i, tag)| {
+                        row()
+                            .max_w_full()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(rgb(p.soft))
+                            .child(
+                                type_size(11.5, p.ink)
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(tag.clone()),
+                            )
+                            .child(
+                                self.small_icon(
+                                    ("remove-tag", i),
+                                    "x",
+                                    "移除标签",
+                                    Act::RemoveTag(tag.clone()),
+                                )
+                                .flex_shrink_0(),
+                            )
                             .audit_landmark("details-tag-pill")
                     }))
                     .audit_landmark("details-panel"),
@@ -100,12 +122,70 @@ impl Ui<'_, '_> {
                     )
                     .child(self.icon("tag-add", "plus", "添加标签", Act::Metadata("tag"))),
             )
+            .child(
+                row()
+                    .mt(px(14.))
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .justify_between()
+                    .child(type_size(12., p.muted).child("移出收藏后仍可恢复。"))
+                    .child(self.button(
+                        "remove-resource",
+                        "移出收藏",
+                        Act::RemoveResource(a.id.clone()),
+                        false,
+                    )),
+            )
+            .when(!d.removed_resources.is_empty(), |e| {
+                e.child(
+                    col()
+                        .gap(px(6.))
+                        .mt(px(6.))
+                        .child(type_size(12., p.hint).child("最近移出（可恢复）"))
+                        .children(d.removed_resources.iter().rev().enumerate().map(
+                            |(i, (rid, label))| {
+                                row()
+                                    .gap(px(6.))
+                                    .child(
+                                        type_size(12., p.muted)
+                                            .flex_1()
+                                            .truncate()
+                                            .child(label.clone()),
+                                    )
+                                    .child(self.button(
+                                        ("restore-resource", i),
+                                        "恢复",
+                                        Act::RestoreResource(rid.clone()),
+                                        false,
+                                    ))
+                            },
+                        )),
+                )
+            })
     }
 
     fn export_panel(&self, single: bool) -> Div {
         let p = self.p;
+        let heading = match &self.d.export_target {
+            Some(ExportTarget::Capture(cid)) => self
+                .d
+                .active_article()
+                .filter(|a| a.capture.as_deref() == Some(cid.as_str()))
+                .map(|a| a.title.clone())
+                .unwrap_or_else(|| "当前版本".into()),
+            Some(ExportTarget::Topic(tid)) => self
+                .d
+                .nav
+                .topics
+                .iter()
+                .find(|t| &t.id == tid)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "所选专题".into()),
+            None => self.title_text(),
+        };
         col().gap(px(13.)).flex_shrink_0()
-            .child(title(15.,p.ink).child(self.title_text()))
+            .child(title(15.,p.ink).truncate().child(heading))
             .child(type_size(13.,p.muted).child(if single{"只导出正在阅读的版本。"}else{"导出本专题的全部收藏，最多 200 条。"}))
             .child(type_size(13.,p.muted).line_height(px(22.)).child("把原文、引用和笔记保存到本机资料库的 exports 文件夹。包含 Markdown 与 JSON 两种格式，附件只记录说明和校验值。"))
             .child(row().child(self.button("confirm-export",if self.d.busy(){"导出中…"}else{"保存到本机"},Act::Export,true)))
@@ -147,32 +227,78 @@ impl Ui<'_, '_> {
             .child(type_size(12.5, p.muted).child(tip))
             .children(self.d.nav.topics.iter().enumerate().map(|(i, t)| {
                 let present = article.is_some_and(|a| a.topics.contains(&t.id));
-                let action = if article.is_some() {
-                    Act::AddTopic(Some(t.id.clone()))
+                let renaming = self.d.renaming_topic_id.as_deref() == Some(t.id.as_str());
+                if renaming {
+                    return col()
+                        .w_full()
+                        .gap(px(6.))
+                        .p(px(7.))
+                        .rounded(px(8.))
+                        .bg(rgb(p.soft))
+                        .child(Input::new(&self.d.topic_rename_input).aria_label("新专题名"))
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(self.button(
+                                    ("cancel-rename-topic", i),
+                                    "取消",
+                                    Act::CancelRenameTopic,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    ("save-rename-topic", i),
+                                    "保存",
+                                    Act::SaveRenameTopic,
+                                    true,
+                                )),
+                        )
+                        .into_any_element();
+                }
+                let action = if let Some(a) = article {
+                    if present {
+                        Act::RemoveTopicMember(t.id.clone(), a.id.clone())
+                    } else {
+                        Act::AddTopic(Some(t.id.clone()))
+                    }
                 } else {
                     Act::Go(Route::Shelf(Filter::Topic(t.id.clone()), None, 1))
                 };
-                let body = row()
+                row()
                     .w_full()
-                    .gap(px(9.))
-                    .p(px(7.))
-                    .child(glyph("folder", 16., p.muted))
+                    .gap(px(4.))
+                    .items_center()
                     .child(
-                        type_size(14., p.ink)
-                            .truncate()
+                        press(("add-member", i), action, self.cx)
                             .flex_1()
-                            .child(t.title.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .p(px(7.))
+                            .rounded(px(7.))
+                            .hover(move |s| s.bg(rgb(p.soft)))
+                            .child(glyph("folder", 16., p.muted))
+                            .child(
+                                type_size(14., p.ink)
+                                    .truncate()
+                                    .flex_1()
+                                    .child(t.title.clone()),
+                            )
+                            .when(present, |e| e.child(glyph("check", 15., p.good))),
                     )
-                    .when(present, |e| e.child(glyph("check", 16., p.good)));
-                if present {
-                    body.into_any_element()
-                } else {
-                    press(("add-member", i), action, self.cx)
-                        .child(body)
-                        .rounded(px(7.))
-                        .hover(move |s| s.bg(rgb(p.soft)))
-                        .into_any_element()
-                }
+                    .child(self.small_icon(
+                        ("rename-topic", i),
+                        "pencil",
+                        "重命名专题",
+                        Act::StartRenameTopic(t.id.clone(), t.title.clone()),
+                    ))
+                    .child(self.small_icon(
+                        ("delete-topic", i),
+                        "x",
+                        "删除专题",
+                        Act::DeleteTopic(t.id.clone()),
+                    ))
+                    .into_any_element()
             }))
     }
 
@@ -216,6 +342,7 @@ impl Ui<'_, '_> {
             })
             .children(notes.into_iter().enumerate().map(|(i, n)| {
                 let focus = d.hit_note.as_ref() == Some(&n.id);
+                let editing = d.editing_note_id.as_deref() == Some(n.id.as_str());
                 col()
                     .gap(px(7.))
                     .pt(px(10.))
@@ -224,23 +351,62 @@ impl Ui<'_, '_> {
                     .when(focus, |e| e.bg(rgb(p.quote)).rounded(px(8.)).p(px(9.)))
                     .child(
                         row()
-                            .gap(px(8.))
+                            .gap(px(4.))
                             .child(type_size(12., p.muted).child(n.date.clone()))
                             .child(fill())
                             .when_some(n.doc.clone(), |e, id| {
-                                e.child(self.icon(
+                                e.child(self.small_icon(
                                     ("note-source", i),
                                     "arrow-up-right",
                                     "返回批注段落",
                                     Act::Locate(a.target(Some(id))),
                                 ))
-                            }),
+                            })
+                            .child(self.small_icon(
+                                ("edit-note", i),
+                                "pencil",
+                                "编辑笔记",
+                                Act::StartEditNote(n.id.clone(), n.body.clone()),
+                            ))
+                            .child(self.small_icon(
+                                ("delete-note", i),
+                                "x",
+                                "删除笔记",
+                                Act::DeleteNote(n.id.clone()),
+                            )),
                     )
-                    .child(
-                        type_size(14., p.ink)
-                            .line_height(px(23.))
-                            .child(n.body.clone()),
-                    )
+                    .when(editing, |e| {
+                        e.child(
+                            Textarea::new(&d.note_edit)
+                                .aria_label("编辑笔记")
+                                .h(px(96.))
+                                .disabled(d.busy()),
+                        )
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(self.button(
+                                    ("cancel-edit-note", i),
+                                    "取消",
+                                    Act::CancelEditNote,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    ("save-edit-note", i),
+                                    "保存",
+                                    Act::SaveEditNote,
+                                    true,
+                                )),
+                        )
+                    })
+                    .when(!editing, |e| {
+                        e.child(
+                            type_size(14., p.ink)
+                                .line_height(px(23.))
+                                .child(n.body.clone()),
+                        )
+                    })
             }))
     }
 

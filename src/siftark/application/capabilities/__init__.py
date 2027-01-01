@@ -104,6 +104,23 @@ def _cloud_availability(service: Any) -> dict[str, Any]:
     return {"status": "unavailable", "reason": reason}
 
 
+def _vault_availability(_service: Any) -> dict[str, Any]:
+    from siftark.plugins import get_vault_provider
+
+    provider = get_vault_provider()
+    if provider is None:
+        return {"status": "unavailable", "reason": "未安装外部归档插件。"}
+    is_configured = getattr(provider, "is_configured", None)
+    if callable(is_configured):
+        try:
+            configured = bool(is_configured())
+        except Exception:  # noqa: BLE001
+            return {"status": "unavailable", "reason": "无法检查外部归档插件配置。"}
+        if not configured:
+            return {"status": "unconfigured", "reason": "外部归档插件尚未配置。"}
+    return {"status": "available", "reason": None}
+
+
 def build_registry() -> CapabilityRegistry:
     reg: list[CapabilitySpec] = []
 
@@ -657,7 +674,7 @@ def build_registry() -> CapabilityRegistry:
                     allowed_callers=_READ_CALLERS,
                     confirmation="none",
                     idempotency="pure_read",
-                    availability=_always_available,
+                    availability=_vault_availability,
                     handler=lambda s, _c, _a: xvault_status(s),
                 ),
                 CapabilitySpec(
@@ -671,7 +688,7 @@ def build_registry() -> CapabilityRegistry:
                     allowed_callers=_READ_CALLERS,
                     confirmation="none",
                     idempotency="pure_read",
-                    availability=_always_available,
+                    availability=_vault_availability,
                     handler=lambda s, _c, a: xvault_query(s, **a),
                 ),
             ]

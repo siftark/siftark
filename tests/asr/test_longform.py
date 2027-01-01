@@ -279,3 +279,29 @@ def test_zero_duration_returns_empty_outcome(
     assert outcome.segments_n == 0
     assert provider.calls == []
     assert outcome.result.result.coverage_status == "unknown"
+
+
+def test_single_segment_wav_skips_reextraction_and_auto_language(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """ADAPT-BUG-21: single-segment WAV reuses input directly; language='auto' sends None."""
+    wav_path = tmp_path / "already.wav"
+    wav_path.write_bytes(b"RIFF" + b"\x00" * 32)
+    argv_log = install_ffmpeg_fakes(monkeypatch, duration_s=12.0)
+    seen_langs: list[str | None] = []
+
+    class CaptureProvider(FakeProvider):
+        def transcribe(
+            self, audio_path: Path, *, language: str | None = None, timeout_s: float = 600
+        ):
+            seen_langs.append(language)
+            return super().transcribe(audio_path, language=language, timeout_s=timeout_s)
+
+    provider = CaptureProvider(("hello",))
+    outcome = transcribe_long(
+        provider, wav_path, cache_root=tmp_path / "library", language="auto"
+    )
+    assert outcome.segments_n == 1
+    assert provider.calls == [wav_path]
+    assert seen_langs == [None]
+    assert not any(a[0] == "ffmpeg" and "-ss" in a for a in argv_log)

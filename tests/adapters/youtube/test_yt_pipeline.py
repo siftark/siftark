@@ -336,6 +336,8 @@ class TestUnavailableAndFailures:
             ("rate_limited", JobState.RETRYABLE_FAILURE, "rate_limited"),
             ("ytdlp_failed", JobState.RETRYABLE_FAILURE, "internal_error"),
             ("ytdlp_missing", JobState.UNAVAILABLE, "internal_error"),
+            ("bot_check", JobState.NEEDS_CLIENT, "needs_client"),
+            ("ytdlp_env_broken", JobState.UNAVAILABLE, "internal_error"),
         ],
     )
     def test_probe_failure_landings(
@@ -499,6 +501,93 @@ class TestSingleVideoOnlyAndGuards:
             "SELECT title, author, content_type FROM resources WHERE resource_id=?",
             (result.resource_id,),
         ).fetchone()) == original_resource
+
+    def test_failed_refetch_restores_previous_manifest(
+        self, db, tmp_path, run_capture, submit_yt, fake_runner
+    ):
+        """CDX-BUG-04: failed DB registration on refetch restores prior manifest.json."""
+        from types import SimpleNamespace
+
+        result = submit_yt()
+        conn, queue = db
+        first = run_capture(result, runner=fake_runner())
+        assert first.state is JobState.COMPLETED
+        manifest_path = tmp_path / "objects" / result.resource_id / "manifest.json"
+        old_bytes = manifest_path.read_bytes()
+
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_refetch_link BEFORE UPDATE OF capture_id ON jobs "
+            "WHEN NEW.capture_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'test rollback'); END"
+        )
+        j2 = queue.new_job(result.resource_id)
+        outcome = run_capture(
+            SimpleNamespace(job_id=j2, resource_id=result.resource_id), runner=fake_runner()
+        )
+        assert outcome.state is JobState.RETRYABLE_FAILURE
+        assert manifest_path.read_bytes() == old_bytes
+
+    def test_failed_rollback_preserves_pending_journal(
+        self, db, tmp_path, run_capture, submit_yt, fake_runner, monkeypatch
+    ):
+        """B4: failed YouTube manifest rollback leaves pending_file on disk for recovery."""
+        from types import SimpleNamespace
+
+        from siftark.objects import writer as writer_mod
+        from siftark.service import capture_journal as cj_mod
+
+        result = submit_yt()
+        conn, queue = db
+        first = run_capture(result, runner=fake_runner())
+        assert first.state is JobState.COMPLETED
+        pending_dir = tmp_path / cj_mod.ARTICLE_PUBLISH_PENDING_DIR
+        before = set(pending_dir.iterdir()) if pending_dir.exists() else set()
+
+        orig_atomic = writer_mod.atomic_write_bytes
+        manifest_writes = [0]
+
+        def failing_atomic(path, data):
+            if path.name == "manifest.json":
+                manifest_writes[0] += 1
+                if manifest_writes[0] >= 2:
+                    raise OSError("disk full during yt rollback")
+            return orig_atomic(path, data)
+
+        conn.execute(
+            "CREATE TEMP TRIGGER reject_yt_rollback_link BEFORE UPDATE OF capture_id ON jobs "
+            "WHEN NEW.capture_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'test rollback'); END"
+        )
+        monkeypatch.setattr(writer_mod, "atomic_write_bytes", failing_atomic)
+        j2 = queue.new_job(result.resource_id)
+        outcome = run_capture(
+            SimpleNamespace(job_id=j2, resource_id=result.resource_id), runner=fake_runner()
+        )
+        assert outcome.state is JobState.RETRYABLE_FAILURE
+        assert manifest_writes[0] == 2
+        after = set(pending_dir.iterdir()) if pending_dir.exists() else set()
+        assert len(after - before) == 1, "pending journal must remain on disk after rollback error"
+
+    def test_post_commit_journal_unlink_oserror_keeps_completed(
+        self, db, tmp_path, run_capture, submit_yt, fake_runner, monkeypatch
+    ):
+        """Post-commit YouTube journal unlink OSError must not misreport a committed capture."""
+        from siftark.service import capture_journal as cj_mod
+
+        orig_unlink = Path.unlink
+        pending_dir = (tmp_path / cj_mod.ARTICLE_PUBLISH_PENDING_DIR).resolve()
+        blocked = [0]
+
+        def failing_unlink(self, missing_ok=False):
+            if self.parent.resolve() == pending_dir and self.suffix == ".json":
+                blocked[0] += 1
+                raise OSError("EPERM removing journal")
+            return orig_unlink(self, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", failing_unlink)
+        result = submit_yt()
+        outcome = run_capture(result, runner=fake_runner())
+        assert blocked[0] == 1
+        assert outcome.state is JobState.COMPLETED
+        assert _count(db[0], "captures") == 1
 
     def test_half_written_dir_kept_but_not_registered(
         self, db, run_capture, submit_yt, fake_runner, monkeypatch

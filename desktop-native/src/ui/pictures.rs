@@ -59,12 +59,18 @@ impl Ui<'_, '_> {
     }
 
     pub(super) fn preview(&self, image: &Figure) -> Stateful<Div> {
-        let path = PathBuf::from(
-            image
-                .path
-                .as_deref()
-                .expect("only local images have a preview"),
-        );
+        let Some(raw_path) = image.path.as_deref() else {
+            return press("picture-preview", Act::Preview(None), self.cx)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x14151bf5))
+                .child(type_size(14., 0xf3f3f3).child("这张图片无法显示。"));
+        };
+        let path = PathBuf::from(raw_path);
         press("picture-preview", Act::Preview(None), self.cx)
             .absolute()
             .inset_0()

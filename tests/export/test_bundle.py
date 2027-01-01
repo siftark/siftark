@@ -487,3 +487,49 @@ def _scope(*rids: str) -> ExportScope:
 
 def _scope_captures(*cids: str) -> ExportScope:
     return ExportScope(capture_ids=list(cids))
+
+
+def test_copy_local_media_rejects_cross_resource_symlink(tmp_path):
+    from siftark.export.attachments import BundleAttachment, copy_local_media
+
+    libroot = tmp_path / "lib"
+    out_dir = tmp_path / "out"
+    res1 = libroot / "objects" / "res_1" / "captures" / "cap_1"
+    res2 = libroot / "objects" / "res_2"
+    res1.mkdir(parents=True)
+    res2.mkdir(parents=True)
+    other = res2 / "secret.txt"
+    other.write_text("other-resource-data", encoding="utf-8")
+    link = res1 / "cross.txt"
+    link.symlink_to(other)
+
+    att = BundleAttachment(
+        artifact_id="art_cross",
+        capture_id="cap_1",
+        kind="file",
+        path="captures/cap_1/cross.txt",
+        mime="text/plain",
+        bytes=19,
+        sha256="a" * 64,
+        description="cross",
+    )
+    outcomes = copy_local_media([("res_1", att)], library_root=libroot, target_dir=out_dir)
+    assert len(outcomes) == 1
+    assert outcomes[0].copied_file is None
+    assert outcomes[0].note is not None
+    assert list(out_dir.iterdir()) == []
+
+    # Direct non-symlink reference to another resource's objects dir is also denied.
+    att2 = BundleAttachment(
+        artifact_id="art_other",
+        capture_id="cap_1",
+        kind="file",
+        path="objects/res_2/secret.txt",
+        mime="text/plain",
+        bytes=19,
+        sha256="a" * 64,
+        description="other",
+    )
+    outcomes2 = copy_local_media([("res_1", att2)], library_root=libroot, target_dir=out_dir)
+    assert outcomes2[0].copied_file is None
+    assert list(out_dir.iterdir()) == []

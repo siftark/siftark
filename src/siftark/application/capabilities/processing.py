@@ -155,6 +155,7 @@ def request_translation_cap(
     *,
     resource_id: str | None = None,
     capture_id: str | None = None,
+    force_retranslate: bool = False,
 ) -> dict[str, Any]:
     with service.catalog_connection() as conn:
         if resource_id:
@@ -167,7 +168,12 @@ def request_translation_cap(
             capture_id = selected.capture_id
         elif not capture_id:
             raise ValueError("需要指定 resource_id 或 capture_id。")
-        result = request_translation(conn, service.cfg.library_root, capture_id)
+        result = request_translation(
+            conn,
+            service.cfg.library_root,
+            capture_id,
+            force_retranslate=force_retranslate,
+        )
     return {
         "ok": bool(result.get("ok")),
         "capture_id": capture_id,

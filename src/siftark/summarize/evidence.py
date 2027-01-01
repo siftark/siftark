@@ -139,6 +139,7 @@ __all__ = [
     "answer_evidence_failures",
     "bind_evidence",
     "is_evidence_bound",
+    "iter_inline_code_spans",
     "parse_model_output",
     "render_review_sample",
     "render_summary",
@@ -1225,6 +1226,89 @@ _DIRECT_QUOTE_CONTEXT_RE = re.compile(
 )
 
 
+_BLANK_LINE_SPLIT_RE = re.compile(r"\r?\n[ \t]*\r?\n+")
+_CITATION_GROUP_RE = re.compile(r"\[来源\d+\](?:[\s,，、]*\[来源\d+\])*")
+_CITATION_NUM_RE = re.compile(r"\[来源(\d+)\]")
+_EPISTEMIC_ABSENCE_RE = re.compile(
+    r"证据不足|无法确定|无相关|并未提及|未提及|未提到|未说明|未给出|"
+    r"没有提及|没有提到|没有说明|没有给出|未能|未发现|不含|并无|"
+    r"没说|不支持|否认|依据|尚未核实|别推断|不能据此|不应视为|无证据"
+)
+_VALUE_NEG_RE = re.compile(
+    r"(?:并不是|并非|不是|不为|不等于|未达到|并未达到|没有达到|"
+    r"\b(?:is|are|was|were)\s+not\b|\b(?:isn't|aren't|wasn't|weren't)\b|\bnot\s+equal\s+to\b)"
+    r"\s*(?!(?:不到|不超过|不足|少于|多于|低于|高于|小于|大于|至少|至多|超过))"
+    r"(?:大约|约|近|恰好|正好|整整|超过(?=$)|[$€£¥￥])?\s*\d",
+    re.I,
+)
+
+
+def iter_inline_code_spans(text: str) -> list[tuple[int, int]]:
+    """CommonMark §6.1 paragraph-scoped inline code span scanner (strict O(n)).
+
+    Allows soft line breaks within a paragraph while never spanning blank lines.
+    """
+    if "`" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for sep in list(_BLANK_LINE_SPLIT_RE.finditer(text)) + [None]:
+        chunk_end = sep.start() if sep is not None else len(text)
+        chunk = text[cursor:chunk_end]
+        if "`" in chunk:
+            by_len: dict[int, list[tuple[int, int]]] = {}
+            runs: list[tuple[int, int, int]] = []
+            i = 0
+            n = len(chunk)
+            while i < n:
+                if chunk[i] != "`":
+                    i += 1
+                    continue
+                start = i
+                while i < n and chunk[i] == "`":
+                    i += 1
+                tick_len = i - start
+                by_len.setdefault(tick_len, []).append((start, i))
+                runs.append((start, i, tick_len))
+            pos_by_len: dict[int, int] = dict.fromkeys(by_len, 0)
+            limit = 0
+            for start, end, tick_len in runs:
+                if start < limit:
+                    continue
+                bucket = by_len[tick_len]
+                p = pos_by_len[tick_len]
+                while p < len(bucket) and bucket[p][0] < end:
+                    p += 1
+                if p < len(bucket):
+                    _, close_end = bucket[p]
+                    spans.append((cursor + start, cursor + close_end))
+                    limit = close_end
+                    pos_by_len[tick_len] = p + 1
+                else:
+                    pos_by_len[tick_len] = len(bucket)
+        if sep is None:
+            break
+        cursor = sep.end()
+    return spans
+
+
+def _strip_inline_code_spans(text: str, repl: str = "") -> str:
+    spans = iter_inline_code_spans(text)
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        if repl:
+            parts.append(repl)
+        cursor = end
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def _extract_direct_inline_quotes(text: str) -> list[str]:
     """Only explicitly introduced quotations, not quoted terms or headings.
 
@@ -1245,7 +1329,7 @@ def _extract_direct_inline_quotes(text: str) -> list[str]:
             lines.append("")
         else:
             lines.append(line)
-    text = re.sub(r"(`+)(.*?)\1", "", "\n".join(lines), flags=re.DOTALL)
+    text = _strip_inline_code_spans("\n".join(lines), "")
     quotes = []
     previous_end = 0
     for match in _INLINE_DIRECT_QUOTE_RE.finditer(text):
@@ -1255,6 +1339,74 @@ def _extract_direct_inline_quotes(text: str) -> list[str]:
             quotes.append(_TIMECODE_RE.sub(" ", quote).strip())
         previous_end = match.end()
     return quotes
+
+
+def _claim_figure_sentences(
+    cited_texts: Sequence[str], claim_figures: set[tuple[Decimal, str | None]]
+) -> list[str]:
+    matched: list[str] = []
+    for text in cited_texts:
+        sents = _sentences(text)
+        for sent in sents:
+            s_figs, _ = _figures_in(sent, with_cjk=True)
+            if s_figs & claim_figures:
+                matched.append(sent)
+    return matched
+
+
+def _per_source_answer_failures(
+    answer_md: str, evidence_texts: Sequence[str]
+) -> list[str]:
+    """Validate each ``[来源N]`` claim's figures, dates, and negation polarity per source."""
+    if not evidence_texts:
+        return []
+    per_source_figs: list[set[tuple[Decimal, str | None]]] = []
+    per_source_dates: list[set[tuple[int | None, int, int]]] = []
+    for text in evidence_texts:
+        figs, dates = _figures_in(text, with_cjk=True)
+        per_source_figs.append(figs)
+        per_source_dates.append(dates)
+
+    failures: list[str] = []
+    clean = _strip_inline_code_spans(answer_md, "")
+    for paragraph in _BLANK_LINE_SPLIT_RE.split(clean):
+        start = 0
+        for group in _CITATION_GROUP_RE.finditer(paragraph):
+            cited = sorted({int(n) for n in _CITATION_NUM_RE.findall(group.group(0))})
+            claim = paragraph[start : group.start()].strip()
+            start = group.end()
+            if not claim or not cited or any(i < 1 or i > len(evidence_texts) for i in cited):
+                continue
+            cited_texts = [evidence_texts[i - 1] for i in cited]
+            allowed_figs: set[tuple[Decimal, str | None]] = set()
+            allowed_dates: set[tuple[int | None, int, int]] = set()
+            for i in cited:
+                allowed_figs |= per_source_figs[i - 1]
+                allowed_dates |= per_source_dates[i - 1]
+            c_figs, c_dates = _figures_in(claim, with_cjk=False)
+            if c_figs or c_dates:
+                misses = _figure_misses(c_figs, allowed_figs) + sorted(
+                    str(d) for d in c_dates - allowed_dates
+                )
+                label = "".join(f"[来源{i}]" for i in cited)
+                if misses:
+                    failures.append(
+                        f"numbers not in cited source {label}: {', '.join(misses)}"
+                    )
+                    continue
+                if not _EPISTEMIC_ABSENCE_RE.search(claim):
+                    claim_neg = bool(_VALUE_NEG_RE.search(claim))
+                    fig_sents = _claim_figure_sentences(cited_texts, c_figs)
+                    scope_sents = fig_sents if fig_sents else list(cited_texts)
+                    src_any_neg = any(
+                        _has_negation(s) or _has_hedged_negation(s) for s in scope_sents
+                    )
+                    src_all_value_neg = bool(fig_sents) and all(
+                        _VALUE_NEG_RE.search(s) for s in fig_sents
+                    )
+                    if (claim_neg and not src_any_neg) or (src_all_value_neg and not claim_neg):
+                        failures.append(f"negation mismatch with cited source {label}")
+    return failures
 
 
 def answer_evidence_failures(answer_md: str, evidence_texts: Sequence[str]) -> tuple[str, ...]:
@@ -1270,6 +1422,7 @@ def answer_evidence_failures(answer_md: str, evidence_texts: Sequence[str]) -> t
       只查阿拉伯数字**——交互回答里的汉字计数词（两个来源/三方面）多为
       行文结构词，单向口径避免误杀；这是 qa 与摘要的已知口径差，
       documented boundary）；
+    - 带 ``[来源N]`` 的陈述按所引来源单独核对数字/日期与否定极性；
     - ``[来源N]``、钟点、段落序等定位标记与 ulid 回显先剥离（定位元数
       据不是内容数字）。
 
@@ -1294,4 +1447,5 @@ def answer_evidence_failures(answer_md: str, evidence_texts: Sequence[str]) -> t
     )
     if misses:
         failures.append(f"numbers not in evidence: {', '.join(misses)}")
+    failures.extend(_per_source_answer_failures(answer_md, evidence_texts))
     return tuple(failures)

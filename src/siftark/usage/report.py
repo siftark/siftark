@@ -2,16 +2,51 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import sqlite3
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from siftark.usage.ledger import UNKNOWN, model_identity, provider_identity, stamp
 
+log = logging.getLogger(__name__)
+
 PURPOSES = {"chat": "收藏对话", "summary": "收藏总结", "qa": "资料问答", "translation": "中文翻译",
             "acquisition": "内容获取与检查"}
+
+
+def default_timezone() -> str:
+    """Detect local system IANA timezone, falling back cleanly to UTC."""
+    env_tz = os.environ.get("TZ", "").strip().lstrip(":")
+    if env_tz:
+        try:
+            ZoneInfo(env_tz)
+            return env_tz
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    local_tz = datetime.now().astimezone().tzinfo
+    key = getattr(local_tz, "key", None)
+    if isinstance(key, str) and key:
+        try:
+            ZoneInfo(key)
+            return key
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    localtime = Path("/etc/localtime")
+    if localtime.is_symlink():
+        target = os.readlink(localtime)
+        if "zoneinfo/" in target:
+            candidate = target.split("zoneinfo/", 1)[1]
+            try:
+                ZoneInfo(candidate)
+                return candidate
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
+    return "UTC"
 
 
 def rate(value: object) -> str | None:
@@ -23,9 +58,14 @@ def rate(value: object) -> str | None:
         number = Decimal(value.strip())
     except InvalidOperation as exc:
         raise ValueError("单价格式不正确。") from exc
-    if not number.is_finite() or not 0 <= number <= 1_000_000 or number.as_tuple().exponent < -12:
+    if not number.is_finite() or not 0 <= number <= 1_000_000:
         raise ValueError("单价须为非负数字，最多 12 位小数。")
-    return format(number, "f")
+    if number == 0:
+        return "0"
+    normalized = number.normalize()
+    if normalized.as_tuple().exponent < -12:
+        raise ValueError("单价须为非负数字，最多 12 位小数。")
+    return format(normalized, "f")
 
 
 def save_price(
@@ -57,6 +97,18 @@ def save_price(
     conn.commit()
 
 
+def _parse_stored_price(raw: object) -> Decimal | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not val.is_finite() or val < 0:
+        return None
+    return val
+
+
 def _cost(row: dict, price: dict | None) -> Decimal | None:
     inp, out = row["input_tokens"], row["output_tokens"]
     if inp is None or out is None:
@@ -65,10 +117,17 @@ def _cost(row: dict, price: dict | None) -> Decimal | None:
         return Decimal(0)
     if price is None:
         return None
-    normal, output, cache = (
-        Decimal(price[key]) if price[key] is not None else None
-        for key in ("input_per_million", "output_per_million", "cache_per_million")
-    )
+    parsed: list[Decimal | None] = []
+    for key in ("input_per_million", "output_per_million", "cache_per_million"):
+        raw = price.get(key)
+        if raw is None:
+            parsed.append(None)
+            continue
+        val = _parse_stored_price(raw)
+        if val is None:
+            return None
+        parsed.append(val)
+    normal, output, cache = parsed
     # Blank cache price explicitly means a flat input rate in the price editor.
     cache = normal if cache is None else cache
     hit = row["cache_read_tokens"]
@@ -173,20 +232,26 @@ def report(
     model: str = "",
     purpose: str = "",
     currency: str = "USD",
-    timezone: str = "Asia/Shanghai",
+    timezone: str | None = None,
     page: int = 1,
     now: datetime | None = None,
 ) -> dict:
+    resolved_tz = default_timezone() if timezone is None else timezone
     if (
         days not in {7, 30, 90, 365}
         or currency not in {"USD", "CNY"}
         or purpose not in {"", *PURPOSES}
     ):
         raise ValueError("统计筛选条件不正确。")
-    if len(provider) > 260 or len(model) > 256 or len(timezone) > 80 or not 1 <= page <= 1_000_000:
+    if (
+        len(provider) > 260
+        or len(model) > 256
+        or len(resolved_tz) > 80
+        or not 1 <= page <= 1_000_000
+    ):
         raise ValueError("统计筛选条件不正确。")
     try:
-        zone = ZoneInfo(timezone)
+        zone = ZoneInfo(resolved_tz)
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError("时区不正确。") from exc
     now = now or datetime.now(UTC)
@@ -197,7 +262,25 @@ def report(
     prices = [
         dict(r) for r in conn.execute("SELECT * FROM llm_prices ORDER BY provider,model,currency")
     ]
-    price_map = {(p["provider"], p["model"]): p for p in prices if p["currency"] == currency}
+    price_map = {}
+    for p in prices:
+        if p["currency"] != currency:
+            continue
+        valid_row = True
+        for key in ("input_per_million", "output_per_million", "cache_per_million"):
+            raw = p.get(key)
+            if raw is not None and _parse_stored_price(raw) is None:
+                valid_row = False
+                break
+        if valid_row:
+            price_map[(p["provider"], p["model"])] = p
+        else:
+            log.warning(
+                "skipping malformed llm_prices row provider=%s model=%s currency=%s",
+                p.get("provider"),
+                p.get("model"),
+                p.get("currency"),
+            )
     modern = [
         dict(r) | {"legacy": False, "requests": 1}
         for r in conn.execute(
@@ -278,6 +361,6 @@ def report(
         "pairs": [{"provider": p, "model": m} for p, m in sorted(pairs)],
         "days": days,
         "currency": currency,
-        "timezone": timezone,
+        "timezone": resolved_tz,
         "updated_at": now.astimezone(zone).isoformat(timespec="seconds"),
     }

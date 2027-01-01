@@ -549,6 +549,8 @@ def _citation_units(text: str) -> list[str]:
 
 def without_code(text: str) -> str:
     """Ignore legitimate XML examples, while rejecting stray output wrappers."""
+    from siftark.summarize.evidence import iter_inline_code_spans
+
     lines: list[str] = []
     fence: str | None = None
     for line in text.splitlines():
@@ -566,7 +568,19 @@ def without_code(text: str) -> str:
             fence = marker[1]
         else:
             lines.append(line)
-    return re.sub(r"(`+)(.*?)\1", "", "\n".join(lines), flags=re.DOTALL)
+    joined = "\n".join(lines)
+    spans = iter_inline_code_spans(joined)
+    if not spans:
+        return joined
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            parts.append(joined[cursor:start])
+        cursor = end
+    if cursor < len(joined):
+        parts.append(joined[cursor:])
+    return "".join(parts)
 
 
 def _citation_claims(text: str) -> list[str]:

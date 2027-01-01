@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 from siftark.export.bundle import Bundle, BundleItem
@@ -30,16 +31,25 @@ from siftark.summarize.citations import format_citation_timecode
 
 __all__ = ["render_markdown"]
 
+_DANGEROUS_MD_LINK_RE = re.compile(
+    r"\]\(\s*(?=j[\t\r\n]*a[\t\r\n]*v[\t\r\n]*a[\t\r\n]*s[\t\r\n]*c[\t\r\n]*r"
+    r"[\t\r\n]*i[\t\r\n]*p[\t\r\n]*t[\t\r\n]*:"
+    r"|v[\t\r\n]*b[\t\r\n]*s[\t\r\n]*c[\t\r\n]*r[\t\r\n]*i[\t\r\n]*p[\t\r\n]*t[\t\r\n]*:"
+    r"|d[\t\r\n]*a[\t\r\n]*t[\t\r\n]*a[\t\r\n]*:)",
+    re.IGNORECASE,
+)
+
 
 def _display(value: str | None) -> str:
-    """围栏外短字段：控制字符（除 \\n/\\t）→ U+FFFD，再 HTML 实体转义。"""
+    """围栏外短字段：控制字符（除 \\n/\\t）→ U+FFFD，HTML 转义，禁用危险 Markdown 链接协议。"""
     if value is None:
         return ""
     cleaned = "".join(
         ch if ch >= " " or ch in "\n\t" else "\ufffd" for ch in value
     )
     escapes = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
-    return "".join(escapes.get(ch, ch) for ch in cleaned)
+    escaped = "".join(escapes.get(ch, ch) for ch in cleaned)
+    return _DANGEROUS_MD_LINK_RE.sub("&#93;(", escaped)
 
 
 def _fence_text(value: str | None) -> str:
@@ -167,7 +177,8 @@ def _render_item(index: int, item: BundleItem, lines: list[str]) -> None:
             else:
                 timing = ""
             body.append(
-                f"[doc:{block.doc_id}] kind={block.kind} origin={block.origin}"
+                f"[doc:{_fence_text(block.doc_id)}] kind={_fence_text(block.kind)}"
+                f" origin={_fence_text(block.origin)}"
                 f" section={section or '—'}{timing}"
             )
             body.append(_fence_text(block.text))

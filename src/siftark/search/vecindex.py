@@ -228,6 +228,11 @@ def index_documents(
         # vec_docs 与 VEC_TABLE 常量锁步（表名不能绑定参数，用字面 SQL）
         assert VEC_TABLE == "vec_docs"
         conn.execute("DELETE FROM vec_docs")
+    else:
+        assert VEC_TABLE == "vec_docs"
+        conn.execute(
+            "DELETE FROM vec_docs WHERE doc_id NOT IN (SELECT doc_id FROM documents)"
+        )
 
     # 选取分支（固定字面量语句 + 占位符；doc_ids 归一：strip/去空/保序去重）
     clean_ids: tuple[str, ...] = ()

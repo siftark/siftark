@@ -40,7 +40,7 @@ from siftark.service.stages import register_stage_jobs
 
 ARTICLE_URL = "https://blog.example.com/posts/local-first-library"
 FIXTURES_DIR = Path(__file__).parent.parent / "adapters" / "fixtures"
-_PUBLIC_ADDR = ["203.0.113.10"]  # TEST-NET-3：假 DNS，零真实网络
+_PUBLIC_ADDR = ["93.184.216.34"]  # 假 DNS，零真实网络
 
 
 # ---------------------------------------------------------------------------

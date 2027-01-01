@@ -12,7 +12,7 @@ from siftark.identity import is_file_link_url
 from siftark.identity.public import public_link
 from siftark.objects import atomic_write_bytes
 
-FILENAME = "jian-cang-subscriptions.opml"
+FILENAME = "siftark-subscriptions.opml"
 MAX_SOURCES = 250
 _LIMIT = 2 * 1024 * 1024
 
@@ -32,7 +32,7 @@ def source(url: str, title: str) -> dict:
 
 def _encode(items: list[dict]) -> bytes:
     root = etree.Element("opml", version="2.0")
-    etree.SubElement(etree.SubElement(root, "head"), "title").text = "纸燕 · 订阅"
+    etree.SubElement(etree.SubElement(root, "head"), "title").text = "Siftark Subscriptions"
     body = etree.SubElement(root, "body")
     for item in items:
         etree.SubElement(body, "outline", text=item["title"], type="rss", xmlUrl=item["url"])
@@ -72,7 +72,11 @@ def _parse(data: bytes) -> tuple[list[dict], int]:
     sources = []
     skipped = 0
     for entry in body.iter("outline"):
-        url = entry.get("xmlUrl") or entry.get("xmlurl")
+        url = None
+        for attr_name, attr_val in entry.attrib.items():
+            if attr_name.lower() == "xmlurl":
+                url = attr_val
+                break
         if url is None:
             continue
         try:
@@ -90,8 +94,8 @@ def read_sources(root: Path) -> list[dict]:
         return []
     data = _read(path)
     sources, dropped = _parse(data)
-    if dropped or _encode(sources) != data or len({s["url"] for s in sources}) != len(sources):
-        raise SubscriptionError("本地订阅清单有外部变更。请另存为 OPML 后重新导入。")
+    if dropped or len({s["url"] for s in sources}) != len(sources):
+        raise SubscriptionError("本地订阅清单含无效或重复条目。请另存为 OPML 后重新导入。")
     return sources
 
 

@@ -120,12 +120,17 @@ class TestSelectSubtitleTrack:
         # 同语言组内 manual > auto：fr 人工优先
         assert select_subtitle_track(tracks).lang_key == "fr"
 
-    def test_translated_zh_beats_other_langs_but_not_native(self):
-        """zh 机翻轨仍属 zh 系（优先于 en/ja），但同语言内让位于原生 ASR。"""
+    def test_original_beats_translated_zh(self):
+        """Original/manual tracks beat machine-translated tracks; zh wins among translated."""
         tracks = (
             YtTrack("zh-Hans-en", "简体（机翻）", MACHINE_TRANSLATED, "json3"),
             YtTrack("en", "English", MANUAL, "vtt"),
         )
-        assert select_subtitle_track(tracks).lang_key == "zh-Hans-en"
-        tracks = tracks + (YtTrack("zh", "中文", AUTO_GENERATED, "json3"),)
-        assert select_subtitle_track(tracks).lang_key == "zh"
+        assert select_subtitle_track(tracks).lang_key == "en"
+        translated_only = (
+            YtTrack("fr-en", "Français (machine)", MACHINE_TRANSLATED, "json3"),
+            YtTrack("zh-Hans-en", "简体（机翻）", MACHINE_TRANSLATED, "json3"),
+        )
+        assert select_subtitle_track(translated_only).lang_key == "zh-Hans-en"
+        with_native_zh = tracks + (YtTrack("zh", "中文", AUTO_GENERATED, "json3"),)
+        assert select_subtitle_track(with_native_zh).lang_key == "zh"

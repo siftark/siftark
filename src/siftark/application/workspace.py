@@ -54,7 +54,7 @@ class Workspace:
         if count:
             log.info("恢复扫描降级 %d 条遗留 processing job", count)
 
-    def request_translation(self, capture: str) -> dict:
+    def request_translation(self, capture: str, *, force_retranslate: bool = False) -> dict:
         """Queue one authorized translation. Reading an article never starts a request."""
         from siftark.application.experience import ai_wait_reason
         from siftark.service.translation import request
@@ -62,11 +62,16 @@ class Workspace:
         if self.sample or ai_wait_reason(self.service):
             return {
                 "ok": False,
-                "message": "请先在 AI 设置中允许云端处理并配置模型。",
+                "message": "请先配置 AI 模型；若使用云端服务，请同时允许云端处理。",
                 "href": "/settings",
             }
         with self.service.catalog_connection() as db:
-            result = request(db, self.service.cfg.library_root, capture)
+            result = request(
+                db,
+                self.service.cfg.library_root,
+                capture,
+                force_retranslate=force_retranslate,
+            )
         if result.get("queued"):
             self.stages.start()
             self.stages.kick()

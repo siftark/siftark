@@ -27,17 +27,22 @@ R02-T02 文件闸门与抓取限额（契约 §2.1）：
 
 from __future__ import annotations
 
+import codecs
+import re
 import socket
-from collections.abc import Mapping
+import zlib
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
+from urllib.parse import urljoin
 
 import httpx
 
 from siftark.adapters.capture import CaptureOutcome, record_capture_failure
 from siftark.identity.files import classify_file_link, is_file_link_url
 from siftark.jobs import JobQueue, JobState
-from siftark.policy.network import FETCH_EXTERNAL, NetworkGuard
+from siftark.policy.network import FETCH_EXTERNAL, NetworkGuard, make_pinned_client
 
 __all__ = [
     "FETCH_ERROR_CATEGORIES",
@@ -158,19 +163,118 @@ def _redirect_guard_hook(guard: NetworkGuard):
     return hook
 
 
+_META_CHARSET_RE = re.compile(
+    rb"""<meta\b[^>]{0,512}?\bcharset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""",
+    re.IGNORECASE,
+)
+_META_HTTP_EQUIV_RE = re.compile(
+    rb"""<meta\b[^>]{0,512}?\bhttp-equiv\s*=\s*["']?\s*content-type\b[^>]{0,512}?\bcontent\s*=\s*["'][^"']*charset\s*=\s*([A-Za-z0-9._-]+)""",
+    re.IGNORECASE,
+)
+_HEADER_CHARSET_RE = re.compile(r"""charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""", re.IGNORECASE)
+_CHARSET_ALIASES = {"gb2312": "gb18030", "gbk": "gb18030", "gb_2312-80": "gb18030"}
+_COMPRESSED_ENCODINGS = frozenset({"gzip", "x-gzip", "deflate"})
+
+
+def _normalize_encoding(name: str | None) -> str | None:
+    if not name:
+        return None
+    cleaned = name.strip().strip("\"'").lower()
+    if not cleaned:
+        return None
+    cleaned = _CHARSET_ALIASES.get(cleaned, cleaned)
+    try:
+        return codecs.lookup(cleaned).name
+    except LookupError:
+        return None
+
+
+def _decode_html_bytes(raw: bytes, headers: Mapping[str, str]) -> str:
+    content_type = headers.get("content-type", "")
+    header_match = _HEADER_CHARSET_RE.search(content_type)
+    if header_match:
+        enc = _normalize_encoding(header_match.group(1))
+        if enc:
+            return raw.decode(enc, errors="replace")
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16", errors="replace")
+    head = raw[:4096]
+    meta_match = _META_CHARSET_RE.search(head) or _META_HTTP_EQUIV_RE.search(head)
+    if meta_match:
+        enc = _normalize_encoding(meta_match.group(1).decode("ascii", errors="ignore"))
+        if enc:
+            return raw.decode(enc, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        from charset_normalizer import from_bytes
+
+        best = from_bytes(raw[:65536]).best()
+        if best is not None and best.encoding:
+            enc = _normalize_encoding(best.encoding)
+            if enc:
+                return raw.decode(enc, errors="replace")
+    except Exception:
+        pass
+    return raw.decode("utf-8", errors="replace")
+
+
 def _make_client(
     guard: NetworkGuard,
     transport: httpx.BaseTransport | None,
     timeout: float,
 ) -> httpx.Client:
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Encoding": "identity",
+    }
+    if transport is None:
+        return make_pinned_client(
+            guard,
+            timeout=timeout,
+            headers=headers,
+            follow_redirects=False,
+        )
     return httpx.Client(
         transport=transport,
-        follow_redirects=True,
-        max_redirects=MAX_REDIRECTS,
+        trust_env=False,
+        follow_redirects=False,
         timeout=timeout,
-        headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+        headers=headers,
         event_hooks={"request": [_redirect_guard_hook(guard)]},
     )
+
+
+@contextmanager
+def _stream_with_redirects(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    guard: NetworkGuard,
+    *,
+    follow_redirects: bool = True,
+) -> Iterator[httpx.Response]:
+    current = url
+    max_hops = MAX_REDIRECTS if follow_redirects else 0
+    for hop in range(max_hops + 1):
+        guard.check_url(str(httpx.URL(current)), FETCH_EXTERNAL)
+        with client.stream(method, current, follow_redirects=False) as response:
+            location = response.headers.get("location")
+            if follow_redirects and response.is_redirect and location:
+                if hop >= max_hops:
+                    raise FetchError("network_error", status=response.status_code)
+                current = urljoin(str(response.url), location)
+                continue
+            yield response
+            return
+    raise FetchError("network_error")
 
 
 def _translate_transport_error(exc: Exception) -> FetchError:
@@ -205,48 +309,94 @@ def _content_length(headers: Mapping[str, str]) -> int | None:
         return None
 
 
+def _read_bounded_compressed(
+    response: httpx.Response, max_bytes: int, encoding: str
+) -> tuple[bytes, bool]:
+    wbits = 16 + zlib.MAX_WBITS if encoding in ("gzip", "x-gzip") else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    raw_seen = 0
+    out = bytearray()
+    truncated = False
+    for chunk in response.iter_raw():
+        raw_seen += len(chunk)
+        if raw_seen > max_bytes:
+            remaining_raw = max_bytes - (raw_seen - len(chunk))
+            if remaining_raw > 0:
+                piece = decompressor.decompress(chunk[:remaining_raw], max_bytes - len(out) + 1)
+                if len(out) + len(piece) > max_bytes:
+                    out.extend(piece[: max_bytes - len(out)])
+                else:
+                    out.extend(piece)
+            truncated = True
+            break
+        piece = decompressor.decompress(chunk, max_bytes - len(out) + 1)
+        if len(out) + len(piece) > max_bytes:
+            out.extend(piece[: max_bytes - len(out)])
+            truncated = True
+            break
+        out.extend(piece)
+        if decompressor.unconsumed_tail:
+            truncated = True
+            break
+    if not truncated:
+        tail = decompressor.flush(max_bytes - len(out) + 1)
+        if len(out) + len(tail) > max_bytes:
+            out.extend(tail[: max_bytes - len(out)])
+            truncated = True
+        else:
+            out.extend(tail)
+    return bytes(out), truncated
+
+
 def _read_article_response(response: httpx.Response, max_bytes: int) -> FetchedPage:
     """流式读取文章正文，至多保留 ``max_bytes`` 字节，超限截断。
 
-    - 迭代 ``iter_bytes``（应用层 body 消费的唯一通道）；
-    - 保留字节**永不**超过上限；拉取字节至多多出探测截断所需的一块
-      （块粒度由服务端/解码器决定，应用层无法部分拉取）——有
-      Content-Length 声明且已超限时，读满上限即停，不多拉任何一块；
-    - 恰好等于上限不算截断（只有「还有更多」才叫截断）；
+    - 迭代 ``iter_bytes``（identity）或 ``iter_raw`` + 有界解压（gzip/deflate）；
+    - 保留字节**永不**超过上限；
     - 非 2xx 在读 body 之前 raise（错误响应体不进内存）。
     """
     status = response.status_code
     if not 200 <= status < 300:
         raise _status_fetch_error(status)
-    declared = _content_length(response.headers)
-    data = bytearray()
-    truncated = False
-    iterator = response.iter_bytes()
-    for chunk in iterator:
-        remaining = max_bytes - len(data)
-        if len(chunk) > remaining:
-            data += chunk[:remaining]
-            truncated = True
-            break
-        data += chunk
-        if len(data) == max_bytes:
-            if declared is not None:
-                # 声明长度足以判定：> 上限即截断，== 上限恰好读满
-                truncated = declared > max_bytes
-                break
-            # 无声明长度：再拉一块确认「是否还有更多」（只探测不保留）
-            if next(iterator, None) is not None:
+    content_encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if content_encoding in ("", "identity"):
+        declared = _content_length(response.headers)
+        data = bytearray()
+        truncated = False
+        iterator = response.iter_bytes()
+        for chunk in iterator:
+            remaining = max_bytes - len(data)
+            if len(chunk) > remaining:
+                data += chunk[:remaining]
                 truncated = True
-            break
-    encoding = response.encoding or "utf-8"
-    html = bytes(data).decode(encoding, errors="replace")
+                break
+            data += chunk
+            if len(data) == max_bytes:
+                if declared is not None:
+                    truncated = declared > max_bytes
+                    break
+                if next(iterator, None) is not None:
+                    truncated = True
+                break
+        raw_bytes = bytes(data)
+    elif content_encoding in _COMPRESSED_ENCODINGS:
+        try:
+            raw_bytes, truncated = _read_bounded_compressed(
+                response, max_bytes, content_encoding
+            )
+        except zlib.error:
+            raise FetchError("network_error") from None
+    else:
+        raise FetchError("network_error")
+    headers_snap = MappingProxyType(dict(response.headers))
+    html = _decode_html_bytes(raw_bytes, headers_snap)
     return FetchedPage(
         status=status,
         html=html,
         final_url=str(response.url),
-        headers=MappingProxyType(dict(response.headers)),
+        headers=headers_snap,
         truncated=truncated,
-        body_bytes=len(data),
+        body_bytes=len(raw_bytes),
     )
 
 
@@ -281,7 +431,9 @@ def fetch_page(
     guard.check_url(url, FETCH_EXTERNAL)
     with _make_client(guard, transport, timeout) as client:
         try:
-            with client.stream("GET", url, follow_redirects=follow_redirects) as response:
+            with _stream_with_redirects(
+                client, "GET", url, guard, follow_redirects=follow_redirects
+            ) as response:
                 return _read_article_response(response, cap)
         except FetchError:
             raise
@@ -309,22 +461,24 @@ def probe_file_headers(
     guard.check_url(url, FETCH_EXTERNAL)
     with _make_client(guard, transport, timeout) as client:
         try:
-            response = client.head(url)
+            with _stream_with_redirects(client, "HEAD", url, guard) as response:
+                if response.status_code not in _HEAD_UNSUPPORTED:
+                    if not 200 <= response.status_code < 300:
+                        raise _status_fetch_error(response.status_code)
+                    return FileHeaders(
+                        status=response.status_code,
+                        final_url=str(response.url),
+                        headers=MappingProxyType(dict(response.headers)),
+                        method="head",
+                    )
+        except FetchError:
+            raise
         except httpx.HTTPError as exc:
             raise _translate_transport_error(exc) from None
-        if response.status_code not in _HEAD_UNSUPPORTED:
-            if not 200 <= response.status_code < 300:
-                raise _status_fetch_error(response.status_code)
-            return FileHeaders(
-                status=response.status_code,
-                final_url=str(response.url),
-                headers=MappingProxyType(dict(response.headers)),
-                method="head",
-            )
         # HEAD 不被支持（405/501）：流式 GET 只取响应头，退出 with 即关闭，
         # 不迭代 body（任务卡允许的回退路径）
         try:
-            with client.stream("GET", url) as streamed:
+            with _stream_with_redirects(client, "GET", url, guard) as streamed:
                 if not 200 <= streamed.status_code < 300:
                     raise _status_fetch_error(streamed.status_code)
                 return FileHeaders(
@@ -382,7 +536,7 @@ def fetch_document(
     # 2. 文章候选：流式 GET，先看响应头（重定向已逐跳过闸后到手）
     with _make_client(guard, transport, timeout) as client:
         try:
-            with client.stream("GET", url) as response:
+            with _stream_with_redirects(client, "GET", url, guard) as response:
                 # 非 2xx 在分类与读体之前如实失败（错误体不进内存）
                 if not 200 <= response.status_code < 300:
                     raise _status_fetch_error(response.status_code)
@@ -415,7 +569,11 @@ def record_fetch_error(
     queue: JobQueue, job_id: str, exc: FetchError, *, resource_id: str
 ) -> CaptureOutcome:
     if exc.category == "http_4xx":
-        if exc.status == 429:
+        if exc.status == 401:
+            state, category = JobState.NEEDS_LOGIN, "needs_login"
+        elif exc.status == 403:
+            state, category = JobState.NEEDS_CLIENT, "needs_client"
+        elif exc.status == 429:
             state, category = JobState.RETRYABLE_FAILURE, "rate_limited"
         else:
             state, category = JobState.UNAVAILABLE, "upstream_gone"

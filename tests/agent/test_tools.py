@@ -341,7 +341,8 @@ def test_original_link_metadata_filters_encoded_credential_queries(agent_conn, t
         )
         tool = toolkit(agent_conn, tmp_path, policy, resource_id="r")
         context = asyncio.run(tool.initial_context())
-        assert tool.sources[0].url is None
+        assert tool.sources[0].url == "https://example.com/article"
+        assert "?" not in tool.sources[0].url
         assert "FAKE-CREDENTIAL" not in json.dumps(context)
 
 

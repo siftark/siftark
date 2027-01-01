@@ -168,6 +168,103 @@ fn monogram(label: &str) -> String {
         .map(|c| c.to_uppercase().collect::<String>())
         .unwrap_or_else(|| "?".into())
 }
+
+fn truncate_cjk(raw: &str, max_chars: usize) -> String {
+    let flat = raw.replace('\n', " ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Lightweight inline Markdown parser for `**bold**`, `*italic*`, `` `code` ``, and `[text](url)`.
+fn parse_inline_md(raw: &str, p: Ink) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    let mut out = String::with_capacity(raw.len());
+    let mut spans = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after_tick) = rest.strip_prefix('`')
+            && let Some(end) = after_tick.find('`')
+            && end > 0
+        {
+            let start = out.len();
+            out.push_str(&after_tick[..end]);
+            spans.push((
+                start..out.len(),
+                HighlightStyle {
+                    background_color: Some(rgb(p.soft).into()),
+                    color: Some(rgb(p.ink).into()),
+                    ..Default::default()
+                },
+            ));
+            rest = &after_tick[end + 1..];
+            continue;
+        }
+        if let Some(after_bold) = rest.strip_prefix("**")
+            && let Some(end) = after_bold.find("**")
+            && end > 0
+        {
+            let start = out.len();
+            out.push_str(&after_bold[..end]);
+            spans.push((
+                start..out.len(),
+                HighlightStyle {
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            ));
+            rest = &after_bold[end + 2..];
+            continue;
+        }
+        if let Some(after_bracket) = rest.strip_prefix('[')
+            && !after_bracket.starts_with("来源")
+            && let Some(close_b) = after_bracket.find("](")
+            && let Some(close_p) = after_bracket[close_b + 2..].find(')')
+        {
+            let label = &after_bracket[..close_b];
+            if !label.is_empty() {
+                let start = out.len();
+                out.push_str(label);
+                spans.push((
+                    start..out.len(),
+                    HighlightStyle {
+                        color: Some(rgb(p.accent).into()),
+                        ..Default::default()
+                    },
+                ));
+                rest = &after_bracket[close_b + 2 + close_p + 1..];
+                continue;
+            }
+        }
+        if let Some(after_em) = rest.strip_prefix('*')
+            && !after_em.starts_with(' ')
+            && let Some(end) = after_em.find('*')
+            && end > 0
+            && !after_em[..end].ends_with(' ')
+        {
+            let start = out.len();
+            out.push_str(&after_em[..end]);
+            spans.push((
+                start..out.len(),
+                HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+            ));
+            rest = &after_em[end + 1..];
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    (out, spans)
+}
 fn press(id: impl Into<ElementId>, a: Act, cx: &Context<Desk>) -> Stateful<Div> {
     let id = id.into();
     let button = div();
@@ -192,6 +289,10 @@ struct Ui<'a, 'b> {
     side_w: f32,
 }
 impl Ui<'_, '_> {
+    pub(super) fn vault_label(&self) -> &str {
+        let raw = self.d.nav.features.vault_label.trim();
+        if raw.is_empty() { "归档资料" } else { raw }
+    }
     pub(super) fn source_icon_key(&self, source: &str) -> String {
         if let Some(meta) = self.d.nav.source_meta.get(source)
             && crate::assets::is_safe_icon_key(&meta.icon_key)
@@ -357,9 +458,8 @@ impl Ui<'_, '_> {
                             e.child(row().mb(px(16.)).child(self.split_tab_bar(article, true)))
                         })
                         .child(match &self.d.split_vault {
-                            SplitVault::Idle | SplitVault::Loading => {
-                                type_size(14., p.muted).child("正在读取 X 深度资料…")
-                            }
+                            SplitVault::Idle | SplitVault::Loading => type_size(14., p.muted)
+                                .child(format!("正在读取 {}…", self.vault_label())),
                             SplitVault::Error(msg) => {
                                 self.empty("circle-alert", "深度资料暂不可用", msg)
                             }
@@ -560,8 +660,37 @@ impl Ui<'_, '_> {
             Page::Error(msg) => self
                 .column()
                 .items_center()
+                .gap(px(12.))
                 .child(self.empty("circle-alert", "这次没能打开", msg))
-                .when(d.connected, |e| {
+                .when_some(d.upgrade_target.as_ref(), |e, target| {
+                    let from_v = target.from_version;
+                    let to_v = target.to_version;
+                    e.child(
+                        row()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(self.button(
+                                "upgrade-vault",
+                                if d.upgrading_vault {
+                                    "正在备份并升级…".to_owned()
+                                } else {
+                                    format!("备份并升级 (v{from_v} → v{to_v})")
+                                },
+                                Act::UpgradeVault,
+                                true,
+                            ))
+                            .when(d.connected, |r| {
+                                r.child(self.button(
+                                    "choose-other-vault",
+                                    "选择其他目录",
+                                    Act::ChooseLibraryRoot,
+                                    false,
+                                ))
+                            }),
+                    )
+                })
+                .when(d.connected && d.upgrade_target.is_none(), |e| {
                     e.child(self.button("retry-read", "重新读取", Act::Reload, false))
                 }),
             Page::Inbox(list) => self.inbox(list),
@@ -807,6 +936,30 @@ impl Render for Desk {
                 cx.listener(|s, _: &crate::AddBatch, w, cx| s.act(Act::Go(Route::Batch), w, cx)),
             )
             .on_action(cx.listener(|s, _: &crate::FindClips, w, cx| s.act(Act::Search, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::OpenActivity, w, cx| {
+                s.act(Act::Go(Route::Activity(1)), w, cx)
+            }))
+            .on_action(cx.listener(|s, _: &crate::OpenSettings, w, cx| {
+                s.act(Act::OpenSettings(AiTab::Models), w, cx)
+            }))
+            .on_action(
+                cx.listener(|s, _: &crate::CloseOrQuit, w, cx| s.act(Act::CloseOrQuit, w, cx)),
+            )
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                if !s.focus.is_focused(w)
+                    || event.keystroke.modifiers.platform
+                    || event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.alt
+                    || !matches!(s.page, Page::Shelf(_))
+                {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "j" | "down" => s.act(Act::CardStep(1), w, cx),
+                    "k" | "up" => s.act(Act::CardStep(-1), w, cx),
+                    _ => {}
+                }
+            }))
             .on_action(
                 cx.listener(|s, _: &crate::AddClip, w, cx| s.act(Act::Go(Route::Capture), w, cx)),
             )

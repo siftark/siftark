@@ -179,7 +179,7 @@ def _acquire_with_agent(
     def record():
         nonlocal calls
         toolkit.check_active()
-        service._check_agent_cloud_permission()
+        service._check_agent_cloud_permission(provider=provider)
         if calls >= budget:
             raise RuntimeError("acquisition_budget_exceeded")
         calls += 1

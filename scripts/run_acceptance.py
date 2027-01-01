@@ -11,7 +11,7 @@
   P3-5 已单测，本脚本是检索层验收）；
 - ``--embedder fake``（默认）：embedder=None → 纯关键词基线（真实向量
   索引未建也能跑）；``--embedder real``：FastembedProvider（首次运行
-  联网下载约 2.4GB 模型；且需先 ``siftark reindex`` 建向量索引，否则
+  联网下载约 1.2 GB 模型；且需先 ``siftark reindex`` 建向量索引，否则
   向量通道为空、语义问法按宽判据预期 miss）；
 - 打开 catalog 用 ``init_db``：**应用 pending 迁移**（真实库 2026-10-05
   时点 user_version=1 → v2 建 FTS 触发器 + 全量 rebuild、v3 建 vec_docs

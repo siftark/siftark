@@ -1,9 +1,23 @@
 name: CI
 
+# Supply-chain hardening notes:
+# - Pin third-party GitHub Actions to full commit SHAs before public release automation.
+# - Recommended scheduled/release checks (not run on offline PR CI to avoid network flakes):
+#   pip-audit, cargo audit, cargo deny check licenses, and secret scanning (e.g. gitleaks).
+# - Release packaging should also run `scripts/check_oss_hygiene.py --scan-dir <dist>` and
+#   verify emitted `SHA256SUMS.txt` next to the DMG and extension ZIP.
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_offscreen:
+        description: "Run headless Metal/GPUI offscreen regression (requires Metal GPU runner)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -98,3 +112,33 @@ jobs:
       - name: Run Rust headless UI tests (ui-test)
         working-directory: desktop-native
         run: cargo test --locked --no-default-features --features ui-test
+
+  native-offscreen:
+    name: Native Offscreen Metal QA (manual dispatch)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_offscreen
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --frozen
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-native
+
+      - name: Run offscreen GPUI + Metal regression
+        run: make native-offscreen

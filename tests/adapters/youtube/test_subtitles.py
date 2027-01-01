@@ -139,3 +139,26 @@ class TestReadableMarkdown:
     def test_unknown_kind_rejected(self):
         with pytest.raises(ValueError, match="unknown subtitle kind"):
             to_readable_markdown((), subtitle_kind="mystery")
+
+    def test_bom_meta_prefix_lines_and_angle_brackets_preserved(self, tmp_path):
+        """ADAPT-BUG-14 / CDX-BUG-19: BOM stripped; cue body lines & generics kept."""
+        vtt = (
+            "\ufeffWEBVTT\nKind: captions\n\n"
+            "NOTE standalone comment block\nsecond comment line\n\n"
+            "00:00:01.000 --> 00:00:05.000\n"
+            "Language: Python\n"
+            "NOTE: not a comment inside cue\n"
+            "Region: US\n"
+            "Style: clean\n"
+            "<00:00:02.000><c>Use List<String></c> and a < b && c > d\n"
+        )
+        f = tmp_path / "bom.vtt"
+        f.write_bytes(vtt.encode("utf-8"))
+        raw, fmt = read_payload(f)
+        assert fmt == "vtt" and raw.startswith("WEBVTT")
+        cues = parse_cues(raw, fmt)
+        assert len(cues) == 1
+        assert cues[0].text == (
+            "Language: Python NOTE: not a comment inside cue "
+            "Region: US Style: clean Use List<String> and a < b && c > d"
+        )

@@ -23,7 +23,15 @@ from dataclasses import dataclass
 
 from siftark.jobs import new_ulid
 
-__all__ = ["NoteResult", "attach_note", "latest_note", "list_notes", "persist_capture_note"]
+__all__ = [
+    "NoteResult",
+    "attach_note",
+    "delete_note",
+    "latest_note",
+    "list_notes",
+    "persist_capture_note",
+    "update_note",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +98,50 @@ def latest_note(conn: sqlite3.Connection, resource_id: str) -> sqlite3.Row | Non
     ).fetchone()
 
 
+def update_note(conn: sqlite3.Connection, note_id: str, body: str) -> bool:
+    """Update an existing user note's body (non-empty); returns True if updated."""
+    text = (body or "").strip()
+    if not text:
+        raise ValueError("note body cannot be empty")
+    owns = not conn.in_transaction
+    if owns:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            "UPDATE user_notes SET body=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+            "WHERE note_id=? AND kind='note'",
+            (text, note_id),
+        )
+        updated = cur.rowcount == 1
+        if owns:
+            conn.commit()
+    except BaseException:
+        if owns:
+            conn.rollback()
+        raise
+    return updated
+
+
+def delete_note(conn: sqlite3.Connection, note_id: str) -> bool:
+    """Delete an existing user note (kind='note' only); returns True if deleted."""
+    owns = not conn.in_transaction
+    if owns:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = conn.execute(
+            "DELETE FROM user_notes WHERE note_id=? AND kind='note'",
+            (note_id,),
+        )
+        deleted = cur.rowcount == 1
+        if owns:
+            conn.commit()
+    except BaseException:
+        if owns:
+            conn.rollback()
+        raise
+    return deleted
+
+
 def persist_capture_note(
     conn: sqlite3.Connection, resource_id: str, note: str | None
 ) -> None:
@@ -101,7 +153,7 @@ def persist_capture_note(
     """
     if not (note or "").strip():
         return
-    conn.execute("BEGIN")
+    conn.execute("BEGIN IMMEDIATE")
     try:
         attach_note(conn, resource_id, note, source="capture")
     except BaseException:

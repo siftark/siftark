@@ -30,7 +30,19 @@ append_path "/bin"
 append_path "/usr/sbin"
 append_path "/sbin"
 export PATH
-[ "$#" -eq 1 ] || set -- ""
+origin=""
+if [ "$#" -ge 1 ]; then
+    origin="$1"
+    for arg in "$@"; do
+        case "$arg" in
+            chrome-extension://*)
+                origin="$arg"
+                break
+                ;;
+        esac
+    done
+fi
+set -- "$origin"
 base="${0##*/}"
 case "$base" in
     host) ;;

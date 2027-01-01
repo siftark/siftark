@@ -439,3 +439,34 @@ class TestManifestSourceUrlSanitization:
             "images": entries,
         }
         validate_manifest(manifest)  # 不 raise：敏感标记零残留
+
+
+class TestImageRegressions:
+    def test_balanced_parentheses_in_markdown_image_url(self, writer, public_guard):
+        """ADAPT-BUG-09: Foo_(bar).png is localized without truncating at ')'."""
+        paren_url = "https://cdn.example.com/wiki/Foo_(bar).png"
+        transport = _serve({paren_url: (200, PNG_BYTES, "image/png")})
+        new_md, outcomes = localize_images(
+            f"![diagram]({paren_url})",
+            PAGE_URL,
+            writer=writer,
+            guard=public_guard,
+            transport=transport,
+        )
+        assert [o.status for o in outcomes] == ["saved"]
+        assert outcomes[0].source_url == paren_url
+        assert f"![diagram]({outcomes[0].path})" in new_md
+
+    def test_uppercase_data_uri_localized(self, writer, public_guard):
+        """ADAPT-BUG-25: case-insensitive data: URI handling."""
+        payload = base64.b64encode(PNG_BYTES).decode()
+        uri = f"DATA:IMAGE/PNG;BASE64,{payload}"
+        new_md, outcomes = localize_images(
+            f"![upper]({uri})",
+            PAGE_URL,
+            writer=writer,
+            guard=public_guard,
+            transport=httpx.MockTransport(lambda r: httpx.Response(200)),
+        )
+        assert [o.status for o in outcomes] == ["saved"]
+        assert f"![upper]({outcomes[0].path})" in new_md

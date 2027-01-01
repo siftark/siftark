@@ -97,14 +97,19 @@ DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
 #: Default backup base directory (overridable via config.json backup_root / SIFTARK_BACKUP_ROOT).
 DEFAULT_BACKUP_BASE = DEFAULT_BACKUP_ROOT
 
-#: 备份目录名前缀（真实跑生成 ``web-clips-backup-YYYYMMDD-HHMMSS/``）
-BACKUP_DIR_PREFIX = "web-clips-backup-"
+#: 备份目录名前缀（真实跑生成 ``siftark-backup-YYYYMMDD-HHMMSS/``）
+BACKUP_DIR_PREFIX = "siftark-backup-"
+COMPAT_BACKUP_DIR_PREFIXES: tuple[str, ...] = ("siftark-backup-", "web-clips-backup-")
 
 #: 打包的顶层目录（相对库根；存在才复制）
 INCLUDED_TOP_DIRS: tuple[str, ...] = ("articles", "assets", "objects")
 
 #: 打包的顶层文件（相对库根；存在才复制）
-INCLUDED_TOP_FILES: tuple[str, ...] = ("articles.md", "sites.md", subscriptions.FILENAME)
+INCLUDED_TOP_FILES: tuple[str, ...] = (
+    "articles.md",
+    "sites.md",
+    subscriptions.FILENAME,
+)
 
 #: 目录树内排除的文件名（系统杂物）
 EXCLUDED_FILE_NAMES: frozenset[str] = frozenset({".DS_Store"})
@@ -115,16 +120,45 @@ MANIFEST_VERSION = 1
 #: 代码已知最新 user_version（schema.MIGRATIONS 注册表顶格版本）
 _KNOWN_LATEST_VERSION = max(catalog_schema.MIGRATIONS)
 
-#: 计数表 → 字面 SELECT（表清单是有限常量，逐表写死杜绝动态拼接）
+#: v0.1.0 manifest_version=1 原始 8 表计数集（兼容旧备份校验与恢复）
+_LEGACY_V1_TABLES: frozenset[str] = frozenset(
+    {
+        "resources",
+        "captures",
+        "artifacts",
+        "documents",
+        "user_notes",
+        "resource_user_state",
+        "capture_progress",
+        "link_checks",
+    }
+)
+
+#: 计数表 → 字面 SELECT（覆盖 v1-v9 全部业务表，逐表写死杜绝动态拼接）
 _COUNT_SQL: dict[str, str] = {
     "resources": "SELECT COUNT(*) AS n FROM resources",
     "captures": "SELECT COUNT(*) AS n FROM captures",
     "artifacts": "SELECT COUNT(*) AS n FROM artifacts",
+    "jobs": "SELECT COUNT(*) AS n FROM jobs",
     "documents": "SELECT COUNT(*) AS n FROM documents",
+    "relations": "SELECT COUNT(*) AS n FROM relations",
     "user_notes": "SELECT COUNT(*) AS n FROM user_notes",
     "resource_user_state": "SELECT COUNT(*) AS n FROM resource_user_state",
     "capture_progress": "SELECT COUNT(*) AS n FROM capture_progress",
     "link_checks": "SELECT COUNT(*) AS n FROM link_checks",
+    "derived_sets": "SELECT COUNT(*) AS n FROM derived_sets",
+    "capture_quality": "SELECT COUNT(*) AS n FROM capture_quality",
+    "topics": "SELECT COUNT(*) AS n FROM topics",
+    "topic_members": "SELECT COUNT(*) AS n FROM topic_members",
+    "approval_requests": "SELECT COUNT(*) AS n FROM approval_requests",
+    "agent_sessions": "SELECT COUNT(*) AS n FROM agent_sessions",
+    "agent_runs": "SELECT COUNT(*) AS n FROM agent_runs",
+    "agent_messages": "SELECT COUNT(*) AS n FROM agent_messages",
+    "llm_requests": "SELECT COUNT(*) AS n FROM llm_requests",
+    "llm_prices": "SELECT COUNT(*) AS n FROM llm_prices",
+    "action_requests": "SELECT COUNT(*) AS n FROM action_requests",
+    "action_events": "SELECT COUNT(*) AS n FROM action_events",
+    "action_grants": "SELECT COUNT(*) AS n FROM action_grants",
 }
 
 #: restore_check 逐文件 sha 复核的错误上限（防错误串无限膨胀）
@@ -328,8 +362,12 @@ def _validate_backup_args(root: Path, dest: Path) -> Path:
     if not catalog.is_file():
         msg = f"库根缺 catalog.sqlite（不是有效库根）: {root}"
         raise ValueError(msg)
-    if catalog.resolve() != root.resolve() / "catalog.sqlite":
+    root_resolved = root.resolve()
+    if catalog.resolve() != root_resolved / "catalog.sqlite":
         raise ValueError("资料目录越出许可范围，备份未开始")
+    dest_resolved = dest.resolve()
+    if dest_resolved == root_resolved or dest_resolved.is_relative_to(root_resolved):
+        raise ValueError(f"备份目标不能位于库根内: {dest}")
     if dest.exists():
         msg = f"备份目标已存在（不覆盖）: {dest}"
         raise ValueError(msg)
@@ -954,6 +992,69 @@ def _copy_pending_retained_audio(root: Path, dest: Path, files: dict[str, dict[s
 # ---------------------------------------------------------------------------
 
 
+def _verify_catalog_artifacts(
+    conn: sqlite3.Connection,
+    base_dir: Path,
+    *,
+    unavailable_cache_media: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Verify SHA-256 and byte sizes of catalog-registered artifacts on disk."""
+    present = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if not {"artifacts", "captures"} <= present:
+        return []
+    errors: list[str] = []
+    rows = conn.execute(
+        "SELECT a.artifact_id, a.kind, a.path, a.bytes, a.sha256, c.resource_id "
+        "FROM artifacts a JOIN captures c ON c.capture_id = a.capture_id "
+        "ORDER BY a.artifact_id"
+    ).fetchall()
+    base_resolved = base_dir.resolve()
+    for row in rows:
+        rel_str = row["path"]
+        if not isinstance(rel_str, str) or not rel_str:
+            continue
+        if rel_str in unavailable_cache_media:
+            continue
+        try:
+            rel = _validate_rel_posix(rel_str)
+        except ValueError:
+            errors.append(f"artifact_path_invalid:{rel_str}")
+            continue
+        if rel.parts[0] == "captures":
+            full_rel = Path("objects") / str(row["resource_id"]) / rel
+        else:
+            full_rel = rel
+        try:
+            _assert_no_symlink_components(base_dir, full_rel)
+        except ValueError:
+            errors.append(f"artifact_symlink_rejected:{rel_str}")
+            continue
+        target = base_dir / full_rel
+        if not target.resolve().is_relative_to(base_resolved):
+            errors.append(f"artifact_path_escape:{rel_str}")
+            continue
+        if not target.is_file():
+            if rel.parts[0] == "cache" and row["kind"] == "video_cache":
+                continue
+            errors.append(f"artifact_missing:{rel_str}")
+            if len(errors) >= _MAX_CHECK_ERRORS:
+                break
+            continue
+        expected_sha = row["sha256"]
+        expected_bytes = row["bytes"]
+        if expected_sha or expected_bytes is not None:
+            sha, size = sha256_and_size(target)
+            if (expected_sha and sha != expected_sha) or (
+                expected_bytes is not None and size != expected_bytes
+            ):
+                errors.append(f"artifact_corrupt:{rel_str}")
+                if len(errors) >= _MAX_CHECK_ERRORS:
+                    break
+    return errors
+
+
 def snapshot_library(
     root: Path,
     dest: Path,
@@ -978,7 +1079,10 @@ def snapshot_library(
     bid = backup_id or new_ulid()
     started = _utcnow()
     catalog = _validate_backup_args(root, dest)
-    dest.mkdir(parents=True)
+    try:
+        dest.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"备份目标已存在（不覆盖）: {dest}") from None
     try:
         files: dict[str, dict[str, Any]] = {}
 
@@ -1006,20 +1110,25 @@ def snapshot_library(
             if not source.resolve().is_relative_to(allowed_tree):
                 raise ValueError("备份资产目录越出许可范围，备份未完成")
             for node in source.rglob("*"):
+                if node.is_symlink():
+                    raise ValueError("备份资产包含符号链接，备份未完成")
                 if not node.resolve().is_relative_to(allowed_tree):
                     raise ValueError("备份资产符号链接越出许可范围，备份未完成")
             _progress("copy", name)
             shutil.copytree(
-                source, dest / name, ignore=shutil.ignore_patterns(*EXCLUDED_FILE_NAMES)
+                source,
+                dest / name,
+                symlinks=True,
+                ignore=shutil.ignore_patterns(*EXCLUDED_FILE_NAMES),
             )
             _collect_copied_files(dest, name, files)
         for name in INCLUDED_TOP_FILES:
             source = root / name
-            if name == subscriptions.FILENAME:
+            if name == subscriptions.FILENAME and (source.exists() or source.is_symlink()):
                 subscriptions.read_sources(root)
             if not source.is_file():
                 continue
-            if source.resolve() != root.resolve() / name:
+            if source.is_symlink() or source.resolve() != root.resolve() / name:
                 raise ValueError("备份目录索引越出许可范围，备份未完成")
             _progress("copy", name)
             shutil.copy2(source, dest / name)
@@ -1031,10 +1140,17 @@ def snapshot_library(
         unavailable_cache_media = _copy_registered_cache_media(root, dest, files)
         _copy_pending_retained_audio(root, dest, files)
 
-        # 3) 资源计数取自**备份副本**的 catalog（= 备下的真实状态）
+        # 3) 资源计数与登记 artifact 完整性取自备份副本
         counts_conn = sqlite3.connect(dest_catalog)
         counts_conn.row_factory = sqlite3.Row
         try:
+            artifact_errors = _verify_catalog_artifacts(
+                counts_conn,
+                dest,
+                unavailable_cache_media=frozenset(unavailable_cache_media),
+            )
+            if artifact_errors:
+                raise ValueError("登记文件完整性校验失败: " + ",".join(artifact_errors[:3]))
             counts = _count_catalog(counts_conn)
         finally:
             counts_conn.close()
@@ -1124,7 +1240,10 @@ def create_backup(
     try:
         service.begin_backup_window(drain_timeout=drain_timeout)
     except BackupWindowTimeout as exc:
-        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            raise ValueError(f"备份目标已存在（不覆盖）: {dest}") from None
         return _mark_failed(dest, exc, new_ulid())
     try:
         with browser_write_window(root, drain_timeout):
@@ -1132,11 +1251,17 @@ def create_backup(
                 try:
                     service.recover_pending_browser_x(lock=False, strict=True)
                 except Exception as exc:  # noqa: BLE001 — fail closed before snapshotting
-                    dest.mkdir(parents=True, exist_ok=True)
+                    try:
+                        dest.mkdir(parents=True, exist_ok=False)
+                    except FileExistsError:
+                        raise ValueError(f"备份目标已存在（不覆盖）: {dest}") from None
                     return _mark_failed(dest, exc, new_ulid())
             return snapshot_library(root, dest, on_progress=on_progress)
     except BackupWindowTimeout as exc:
-        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            raise ValueError(f"备份目标已存在（不覆盖）: {dest}") from None
         return _mark_failed(dest, exc, new_ulid())
     finally:
         service.end_backup_window()
@@ -1179,6 +1304,17 @@ def restore_check(backup_dir: Path) -> RestoreCheck:
     """
     backup_dir = Path(backup_dir)
     errors: list[str] = []
+    failure_marker = backup_dir / FAILURE_MARKER_NAME
+    if failure_marker.exists() or failure_marker.is_symlink():
+        return RestoreCheck(
+            ok=False,
+            integrity_ok=False,
+            manifest_ok=False,
+            counts_match=False,
+            user_version=0,
+            needs_migration=False,
+            errors=("backup_failed_marker_present",),
+        )
     manifest = _load_manifest(backup_dir)
     if manifest is None:
         return RestoreCheck(
@@ -1239,6 +1375,17 @@ def restore_check(backup_dir: Path) -> RestoreCheck:
                 errors.append("catalog_integrity_failed")
             user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             counts = _count_catalog(conn)
+            raw_unavail = manifest.get("unavailable_cache_media")
+            unavail_set = frozenset(
+                str(x) for x in raw_unavail if isinstance(x, str)
+            ) if isinstance(raw_unavail, list) else frozenset()
+            for art_err in _verify_catalog_artifacts(
+                conn, backup_dir, unavailable_cache_media=unavail_set
+            ):
+                if len(errors) < _MAX_CHECK_ERRORS:
+                    errors.append(art_err)
+                else:
+                    break
         except sqlite3.DatabaseError:
             errors.append("catalog_query_failed")
         finally:
@@ -1281,17 +1428,31 @@ def restore_check(backup_dir: Path) -> RestoreCheck:
                 continue
             extra += 1
 
-    counts_match = counts == manifest_counts if integrity_ok else False
+    legacy_v1_counts = (
+        manifest.get("manifest_version", 1) == 1
+        and frozenset(manifest_counts.keys()) == _LEGACY_V1_TABLES
+    )
+    if integrity_ok:
+        if legacy_v1_counts:
+            counts_match = all(
+                counts.get(key) == manifest_counts[key] for key in _LEGACY_V1_TABLES
+            )
+        else:
+            counts_match = counts == manifest_counts
+    else:
+        counts_match = False
     if integrity_ok and not counts_match and len(errors) < _MAX_CHECK_ERRORS:
+        compare_keys = (
+            _LEGACY_V1_TABLES if legacy_v1_counts else (set(counts) | set(manifest_counts))
+        )
         mismatched = sorted(
-            key
-            for key in set(counts) | set(manifest_counts)
-            if counts.get(key) != manifest_counts.get(key)  # noqa: E501
+            key for key in compare_keys if counts.get(key) != manifest_counts.get(key)
         )
         errors.append("counts_mismatch:" + ",".join(mismatched[:5]))
 
     needs_migration = 0 < user_version < _KNOWN_LATEST_VERSION
-    ok = integrity_ok and manifest_ok and counts_match
+    artifact_ok = not any(e.startswith("artifact_") for e in errors)
+    ok = integrity_ok and manifest_ok and counts_match and artifact_ok
     return RestoreCheck(
         ok=ok,
         integrity_ok=integrity_ok,
@@ -1339,13 +1500,18 @@ def restore_backup(backup_dir: Path, target: Path) -> RestoreCheck:
     copies = []
     for rel in sorted(files):
         source = _contained_manifest_path(backup_dir, rel)
+        _assert_no_symlink_components(backup_dir, Path(rel))
         out = _contained_manifest_path(target, rel)
-        if not source.is_file():
-            raise ValueError("备份缺文件，拒绝恢复")
+        if not source.is_file() or source.is_symlink():
+            raise ValueError("备份缺文件或包含符号链接，拒绝恢复")
         copies.append((source, out))
+    manifest_src = backup_dir / MANIFEST_NAME
+    if manifest_src.is_symlink():
+        raise ValueError("备份 manifest 为符号链接，拒绝恢复")
     if "catalog.sqlite" not in files:
         raise ValueError("备份清单未包含资料目录，拒绝恢复")
 
+    created_target = False
     if target.exists():
         if not target.is_dir():
             msg = f"恢复目标不是目录: {target}"
@@ -1355,12 +1521,31 @@ def restore_backup(backup_dir: Path, target: Path) -> RestoreCheck:
             raise ValueError(msg)
     else:
         target.mkdir(parents=True)
+        created_target = True
 
-    for source, out in copies:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, out)
-    shutil.copy2(backup_dir / MANIFEST_NAME, target / MANIFEST_NAME)
-    return restore_check(target)
+    def _cleanup_target() -> None:
+        if created_target:
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            for child in list(target.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        child.unlink()
+
+    try:
+        for source, out in copies:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, out)
+        shutil.copy2(manifest_src, target / MANIFEST_NAME)
+        check = restore_check(target)
+    except BaseException:
+        _cleanup_target()
+        raise
+    if not check.ok:
+        _cleanup_target()
+    return check
 
 
 # ---------------------------------------------------------------------------
@@ -1380,7 +1565,7 @@ def latest_backup_status(base: Path) -> dict[str, Any]:
     if not base.is_dir():
         return result
     latest: dict[str, Any] | None = None
-    latest_created = ""
+    latest_key: tuple[str, str, str] = ("", "", "")
     last_failure: dict[str, Any] | None = None
     for entry in sorted(base.iterdir(), key=lambda p: p.name):
         if entry.is_symlink() or not entry.is_dir():
@@ -1402,7 +1587,8 @@ def latest_backup_status(base: Path) -> dict[str, Any]:
         if manifest is None:
             continue
         created = str(manifest.get("created_at") or "")
-        if latest is not None and created <= latest_created:
+        entry_key = (created, str(manifest.get("backup_id") or ""), entry.name)
+        if latest is not None and entry_key <= latest_key:
             continue
         files = manifest.get("files")
         try:
@@ -1436,7 +1622,7 @@ def latest_backup_status(base: Path) -> dict[str, Any]:
             "app_revision": manifest.get("app_revision"),
             "files_present_ok": files_present_ok,
         }
-        latest_created = created
+        latest_key = entry_key
     result["latest"] = latest
     result["last_failure"] = last_failure
     return result

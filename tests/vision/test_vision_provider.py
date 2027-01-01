@@ -94,3 +94,14 @@ def test_error_mapping_sanitized(tmp_path):
         p.describe("x", JPEG)
     assert e.value.category == "key_invalid"
     assert CLOUD_KEY not in str(e.value)
+
+
+def test_vision_provider_disables_env_and_bounds_response(tmp_path):
+    """ADAPT-BUG-26: reject oversized JSON responses and pass trust_env=False."""
+    policy, kf = _policy(tmp_path)
+    huge = b"{" + b" " * (4 * 1024 * 1024 + 10) + b"}"
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=huge))
+    p = _provider(policy, kf, transport)
+    with permission_scope(GRANTED), pytest.raises(VisionError) as e:
+        p.describe("x", JPEG)
+    assert e.value.category == "upstream_error"

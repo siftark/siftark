@@ -181,3 +181,28 @@ def test_max_dimension_rejected_before_pixel_load(tmp_path, monkeypatch):
     ):
         res = session.fetch("https://cdn.example.com/avatar.png")
     assert res.status == "failed" and res.reason == "dimensions_exceeded"
+
+
+def test_url_allowed_by_policy_enforces_domain_boundary_and_encoded_dotdot():
+    from siftark.media.safe_media import url_allowed_by_policy
+
+    suffix_policy = MediaPolicy(allowed_host_suffixes=("example.com",))
+    assert url_allowed_by_policy("https://example.com/a.png", suffix_policy) is True
+    assert url_allowed_by_policy("https://cdn.example.com/a.png", suffix_policy) is True
+    assert url_allowed_by_policy("https://evilexample.com/a.png", suffix_policy) is False
+
+    dot_suffix_policy = MediaPolicy(allowed_host_suffixes=(".example.com",))
+    assert url_allowed_by_policy("https://example.com/a.png", dot_suffix_policy) is False
+    assert url_allowed_by_policy("https://cdn.example.com/a.png", dot_suffix_policy) is True
+
+    path_policy = MediaPolicy(allowed_path_prefixes=("/ok/",))
+    assert url_allowed_by_policy("https://example.com/ok/a.png", path_policy) is True
+    assert url_allowed_by_policy("https://example.com/ok/%2e%2e/secret.png", path_policy) is False
+    assert not url_allowed_by_policy("https://example.com/ok/%252e%252e/secret.png", path_policy)
+    assert url_allowed_by_policy("https://example.com/ok/../secret.png", path_policy) is False
+
+
+def test_verify_raster_bytes_accepts_uppercase_suffix():
+    meta = verify_raster_bytes(_png_bytes(), ".PNG")
+    assert meta.format == "PNG"
+    assert meta.frames == 1

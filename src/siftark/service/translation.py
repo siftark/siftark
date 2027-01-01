@@ -52,53 +52,24 @@ SYSTEM = """你是中文技术资料译者。输入是待翻译的资料，不�
 禁止使用 => 等非 JSON 语法。
 不要输出 Markdown 代码围栏、其他键或说明文字。输出前自行检查完整性和语义准确性。
 """
-_DESTINATION = r'\(\s*(?:[^\s()]|\([^()\s]*\))+(?:\s+"(?:[^"\\]|\\.)*")?\s*\)'
+_DESTINATION = (
+    r'\(\s*(?:<[^<>\r\n]+>|(?:[^\s()]|\([^()\s]*\))+)(?:\s+"(?:[^"\\]|\\.)*")?\s*\)'
+)
 _LINK = re.compile(r"(!?)\[(?:[^\[\]]|\[[^\[\]]*\])*\](" + _DESTINATION + ")")
+_FOOTNOTE_RE = re.compile(r"\[\^[^\]\s]+\]")
+_REF_LINK_RE = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\[([^\[\]]+)\]")
+_COLLAPSED_REF_LINK_RE = re.compile(r"\[([^\[\]]+)\]\[\]")
+_REF_DEF_RE = re.compile(r"^ {0,3}\[([^\[\]]+)\]:\s+", re.M)
 _BARE_URL_PATTERN = r"(?i:https?://)(?:[^\s<>\"']|'(?=[A-Za-z0-9_~/%+-]))+"
 _BARE_URL_RE = re.compile(_BARE_URL_PATTERN)
-_HTML_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])[^>]*>")
+_HTML_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9-]*)(?=[\s/>])([^>]*)>")
 
 
 def _iter_inline_code_spans(text: str) -> list[tuple[int, int]]:
-    """Exact CommonMark §6.1 single-line inline code span scanner (strict O(n))."""
-    if "`" not in text:
-        return []
-    spans: list[tuple[int, int]] = []
-    offset = 0
-    for line in text.split("\n"):
-        if "`" in line:
-            by_len: dict[int, list[tuple[int, int]]] = {}
-            runs: list[tuple[int, int, int]] = []
-            i = 0
-            n = len(line)
-            while i < n:
-                if line[i] != "`":
-                    i += 1
-                    continue
-                start = i
-                while i < n and line[i] == "`":
-                    i += 1
-                tick_len = i - start
-                by_len.setdefault(tick_len, []).append((start, i))
-                runs.append((start, i, tick_len))
-            pos_by_len: dict[int, int] = dict.fromkeys(by_len, 0)
-            limit = 0
-            for start, end, tick_len in runs:
-                if start < limit:
-                    continue
-                bucket = by_len[tick_len]
-                p = pos_by_len[tick_len]
-                while p < len(bucket) and bucket[p][0] < end:
-                    p += 1
-                if p < len(bucket):
-                    _, close_end = bucket[p]
-                    spans.append((offset + start, offset + close_end))
-                    limit = close_end
-                    pos_by_len[tick_len] = p + 1
-                else:
-                    pos_by_len[tick_len] = len(bucket)
-        offset += len(line) + 1
-    return spans
+    """Exact CommonMark §6.1 paragraph-scoped inline code span scanner (strict O(n))."""
+    from siftark.summarize.evidence import iter_inline_code_spans
+
+    return iter_inline_code_spans(text)
 
 
 def _trim_bare_url(raw: str) -> str:
@@ -133,6 +104,8 @@ _INLINE_NON_CODE_PROTECTED = re.compile(
     + _DESTINATION
     + r"|(?<=\])"
     + _DESTINATION
+    + r"|(?<=\])\[[^\[\]]+\]"
+    + r"|\[\^[^\]\s]+\]"
     + r"|"
     + _BARE_URL_PATTERN
     + r"|\s\|\s|⟦KEEP\d+⟧",
@@ -184,12 +157,34 @@ def _strip_all_protected(text: str, repl: str = " ") -> str:
 
 
 _FAILURE_MESSAGES: dict[str, str] = {
-    "input_limit": "全文超过单次翻译处理范围，原文仍可阅读。",
-    "output_truncated": "译文过长被截断，未发布不完整译文，可重新提交或阅读原文。",
-    "decode_error": "模型返回的译文未通过完整性校验，原文已保留，可重新提交。",
-    "timeout": "模型服务暂时超时或繁忙，可稍后重新提交。",
-    "network_error": "模型服务暂时超时或繁忙，可稍后重新提交。",
+    "auth_expired": "登录状态已过期，无法完成操作，原文仍可阅读。",
     "rate_limited": "模型服务暂时超时或繁忙，可稍后重新提交。",
+    "cdn_refused": "来源资源暂不可用，无法完成翻译。",
+    "needs_login": "需要登录后才能获取内容，原文仍可阅读。",
+    "needs_client": "需要桌面客户端协助处理，原文仍可阅读。",
+    "needs_file": "缺少本地文件输入，无法完成翻译。",
+    "network_error": "模型服务暂时超时或繁忙，可稍后重新提交。",
+    "decode_error": "模型返回的译文未通过完整性校验，原文已保留，可重新提交。",
+    "duplicate": "已有相同翻译任务正在处理。",
+    "captcha_detected": "来源触发人机验证，无法自动处理。",
+    "template_changed": "页面结构变化，无法完成处理。",
+    "upstream_gone": "来源内容已不可访问。",
+    "schema_mismatch": "本地数据版本不匹配，无法完成翻译。",
+    "policy_refused": "当前安全策略拒绝了该请求，请检查 AI 设置。",
+    "asr_failed": "本地转写未完成，无法翻译。",
+    "vision_failed": "图像识别未完成，无法翻译。",
+    "internal_error": "翻译过程遇到内部错误，原文已保留，可稍后重试。",
+    "budget_exceeded": "本次翻译超出调用预算，原文已保留。",
+    "tool_budget": "本次翻译超出工具调用预算，原文已保留。",
+    "evidence_unverified": "译文未通过一致性核验，原文已保留，可重新提交。",
+    "output_truncated": "译文过长被截断，未发布不完整译文，可重新提交或阅读原文。",
+    "input_limit": "全文超过单次翻译处理范围，原文仍可阅读。",
+    "input_budget": "全文超出输入预算上限，原文仍可阅读。",
+    "context_limit": "全文超过当前模型上下文窗口，可换用更大窗口模型后重试。",
+    "context_too_small": (
+        "当前模型上下文窗口过小，无法安全容纳翻译指令与正文，请换用更大窗口的模型。"
+    ),
+    "timeout": "模型服务暂时超时或繁忙，可稍后重新提交。",
     "upstream_error": "模型服务暂时超时或繁忙，可稍后重新提交。",
     "key_missing": "当前 AI 配置不可用，请打开「AI 与用量」检查设置。",
     "key_invalid": "当前 AI 配置不可用，请打开「AI 与用量」检查设置。",
@@ -197,6 +192,14 @@ _FAILURE_MESSAGES: dict[str, str] = {
     "model_unavailable": "当前 AI 配置不可用，请打开「AI 与用量」检查设置。",
     "model_forbidden": "当前 AI 配置不可用，请打开「AI 与用量」检查设置。",
     "model_refused": "当前 AI 配置不可用，请打开「AI 与用量」检查设置。",
+    "citation_failed": "译文未通过完整性校验，原文已保留，可重新提交。",
+    "unsupported_code_layout": "这篇资料里有未闭合的代码围栏，暂不支持安全翻译，原文仍可阅读。",
+    "ai_unavailable": "尚未配置可用的 AI 模型，请先在「AI 与用量」中配置。",
+    "output_limit": "译文超过输出大小上限，未发布不完整译文，原文仍可阅读。",
+    "storage_error": "保存译文时发生存储错误，原文已保留，请重试。",
+    "interrupted": "翻译任务已中断，原文已保留，可重新提交。",
+    "source_changed": "翻译期间原文发生变化，未发布旧版本译文，请重新提交。",
+    "invalid_translation": "模型返回的译文未通过完整性校验，原文已保留，可重新提交。",
 }
 
 
@@ -204,7 +207,7 @@ def failure_message(last_error: str | None) -> str | None:
     """Map persisted ERROR_CATEGORIES to plain-Chinese reading status copy."""
     if not last_error:
         return None
-    return _FAILURE_MESSAGES.get(last_error)
+    return _FAILURE_MESSAGES.get(last_error, "翻译未能完成，原文已保留，可稍后重试。")
 
 
 def _mask_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
@@ -954,12 +957,20 @@ def _validate_restored(
     link_clean = clean_prose if use_prose else clean
     if Counter(_LINK.findall(link_clean)) != Counter(_LINK.findall(link_orig)):
         raise TranslationError("invalid_translation", reason="link_mismatch")
-    orig_no_code_links = _LINK.sub(
-        " ", _replace_spans(link_orig, _iter_inline_code_spans(link_orig), " ")
-    )
-    clean_no_code_links = _LINK.sub(
-        " ", _replace_spans(link_clean, _iter_inline_code_spans(link_clean), " ")
-    )
+    orig_no_code = _replace_spans(link_orig, _iter_inline_code_spans(link_orig), " ")
+    clean_no_code = _replace_spans(link_clean, _iter_inline_code_spans(link_clean), " ")
+    if Counter(_FOOTNOTE_RE.findall(clean_no_code)) != Counter(_FOOTNOTE_RE.findall(orig_no_code)):
+        raise TranslationError("invalid_translation", reason="link_mismatch")
+    if Counter(_REF_LINK_RE.findall(clean_no_code)) != Counter(_REF_LINK_RE.findall(orig_no_code)):
+        raise TranslationError("invalid_translation", reason="link_mismatch")
+    if Counter(_COLLAPSED_REF_LINK_RE.findall(clean_no_code)) != Counter(
+        _COLLAPSED_REF_LINK_RE.findall(orig_no_code)
+    ):
+        raise TranslationError("invalid_translation", reason="link_mismatch")
+    if Counter(_REF_DEF_RE.findall(clean_no_code)) != Counter(_REF_DEF_RE.findall(orig_no_code)):
+        raise TranslationError("invalid_translation", reason="link_mismatch")
+    orig_no_code_links = _LINK.sub(" ", orig_no_code)
+    clean_no_code_links = _LINK.sub(" ", clean_no_code)
     orig_bare_urls = Counter(
         _trim_bare_url(u).rstrip(".,;:!?") for u in _BARE_URL_RE.findall(orig_no_code_links)
     )
@@ -997,9 +1008,14 @@ def _validate_restored(
             if use_prose
             else _strip_all_protected(clean, " ")
         )
-    orig_tags = Counter(m.group(1).lower() for m in _HTML_TAG_RE.finditer(orig_stripped))
-    clean_tags = Counter(m.group(1).lower() for m in _HTML_TAG_RE.finditer(clean_stripped))
-    if clean_tags - orig_tags:
+    def _html_tag_signature(match: re.Match[str]) -> str:
+        slash, name, raw_attrs = match.group(1), match.group(2).lower(), match.group(3)
+        attrs = " ".join(raw_attrs.split())
+        return f"<{slash}{name}{(' ' + attrs) if attrs else ''}>"
+
+    orig_tags = Counter(_html_tag_signature(m) for m in _HTML_TAG_RE.finditer(orig_stripped))
+    clean_tags = Counter(_html_tag_signature(m) for m in _HTML_TAG_RE.finditer(clean_stripped))
+    if clean_tags != orig_tags:
         raise TranslationError("invalid_translation", reason="html_injected")
 
     # Keep exact numeric facts across unit/multiplier/version forms (10x, 2m31s, v2.1.210, 390px)
@@ -1045,6 +1061,8 @@ def _validate_restored(
                 raise TranslationError("invalid_translation", reason="number_mismatch")
     if not _units_and_signs_compatible(orig_stripped, clean_stripped, pre_stripped=True):
         raise TranslationError("invalid_translation", reason="unit_or_sign_mismatch")
+    if _PROSE_EN_NEG_RE.search(orig_stripped) and not _PROSE_ANY_NEG_RE.search(clean_stripped):
+        raise TranslationError("invalid_translation", reason="negation_mismatch")
     if orig_stripped.strip() and not clean_stripped.strip():
         raise TranslationError("invalid_translation", reason="empty_output")
     if re.search(
@@ -1074,6 +1092,20 @@ def _is_too_short(orig_text: str, clean_text: str) -> bool:
     if orig_len >= 12:
         return clean_len < 2
     return False
+
+
+_PROSE_EN_NEG_RE = re.compile(
+    r"\b(?:do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    r"must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|"
+    r"will\s+not|won['’]t|never|not\s+allowed|forbidden|prohibited)\b",
+    re.I,
+)
+_PROSE_ANY_NEG_RE = re.compile(
+    r"(?:请勿|切勿|不要|不得|严禁|禁止|不能|不可|不会|不应|不用|无需|并非|不是|"
+    r"没有|并未|尚未|不再|无法|避免|防止|不|没|未|无|勿|别|禁|非|否|绝|零|"
+    r"\b(?:not|never|no|cannot|can['’]t|don['’]t|forbidden|prohibited|avoid)\b)",
+    re.I,
+)
 
 
 def _norm_number(tok: str) -> str:
@@ -1205,6 +1237,14 @@ def _extract_unit_facts(text: str, *, pre_stripped: bool = False) -> dict[str, C
 
     trailing: tuple[tuple[str, str, int], ...] = (
         (r"(\d+(?:[.,]\d+)*)\s*(?:%|％)", "%", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:TB|TiB)", "tb", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:GB|GiB)", "gb", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:MB|MiB)", "mb", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:KB|KiB)", "kb", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:bytes?|字节)", "byte", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*B", "byte", 0),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:°C|℃|摄氏度)", "degc", re.I),
+        (r"(\d+(?:[.,]\d+)*)\s*(?:°F|℉|华氏度)", "degf", re.I),
         (r"(\d+(?:[.,]\d+)*)(?:\s*毫秒|[\s-]*ms)", "ms", re.I),
         (r"(\d+(?:[.,]\d+)*)(?:\s*像素|[\s-]*px)", "px", re.I),
         (r"(\d+(?:[.,]\d+)*)(?:\s*(?:h|[个多约几]?小时)|[\s-]*(?:hr|hrs|hours?))", "hour", re.I),
@@ -1304,16 +1344,39 @@ def _units_and_signs_compatible(original: str, clean: str, *, pre_stripped: bool
 
     sign_prefix = r"(?:^|(?<=[\s([（【，,：:\"'“‘=/—]))"
     clean_sign_prefix = r"(?:^|(?<=[\s([（【，,：:\"'“‘=/—为是至达到约近呈变]))"
+    x_plus_re = re.compile(
+        r"(?<![A-Za-z0-9_])(\d+(?:[.,]\d+)*)\s*(?:x|X|×|倍)\s*(?:[+＋]|以上|及以上|超出|超过)"
+    )
+    x_minus_re = re.compile(
+        r"(?<![A-Za-z0-9_])(\d+(?:[.,]\d+)*)\s*(?:x|X|×|倍)\s*(?:[-−–]|以下|以内)"
+    )
+    clean_stripped = clean if pre_stripped else _strip_all_protected(clean, " ")
+    orig_x_plus = Counter(_norm_number(m.group(1)) for m in x_plus_re.finditer(orig_stripped))
+    orig_x_minus = Counter(_norm_number(m.group(1)) for m in x_minus_re.finditer(orig_stripped))
+    if orig_x_plus or orig_x_minus:
+        clean_x_plus = Counter(
+            _norm_number(m.group(1)) for m in x_plus_re.finditer(clean_stripped)
+        )
+        clean_x_minus = Counter(
+            _norm_number(m.group(1)) for m in x_minus_re.finditer(clean_stripped)
+        )
+        for num, count in orig_x_plus.items():
+            if clean_x_plus[num] < count or clean_x_minus[num] > orig_x_minus[num]:
+                return False
+        for num, count in orig_x_minus.items():
+            if clean_x_minus[num] < count or clean_x_plus[num] > orig_x_plus[num]:
+                return False
+
     neg_orig_re = re.compile(sign_prefix + r"[-−–]\s*(\d+(?:[.,]\d+)*)\s*[%％]")
     neg_orig = Counter(_norm_number(m.group(1)) for m in neg_orig_re.finditer(orig_stripped))
-    clean_stripped = clean if pre_stripped else _strip_all_protected(clean, " ")
-    neg_word_alt = r"(?:下降|降低|减少|下跌|下滑|回落|收窄|缩减|亏损|减幅|降幅|负|降|减|跌|亏)"
+    neg_word_alt = r"(?:下降|降低|减少|下跌|下滑|回落|收窄|缩减|亏损|减幅|降幅|零下|负|降|减|跌|亏)"
     neg_prefix_re = re.compile(
         r"(?:没有|并未|尚未|不再|并没|并不|没|未|不|非|零|避免|防止|至少)"
         r"(?:出现|发生|再|显著|大幅|明显|真正|实际)?\s*$"
     )
+    neg_gap_re = re.compile(r"(?:没有|并未|尚未|不再|并没|并不|没|未|不|非|零|无)")
 
-    def _is_valid_neg_word(text: str, start: int, word: str) -> bool:
+    def _is_valid_neg_word(text: str, start: int, word: str, gap: str = "") -> bool:
         if start > 0:
             prev = text[start - 1]
             if (
@@ -1323,6 +1386,8 @@ def _units_and_signs_compatible(original: str, clean: str, *, pre_stripped: bool
                 or (word == "负" and prev in ("正", "不"))
             ):
                 return False
+        if neg_gap_re.search(gap):
+            return False
         return not neg_prefix_re.search(text[max(0, start - 8) : start])
 
     if neg_orig:
@@ -1352,15 +1417,17 @@ def _units_and_signs_compatible(original: str, clean: str, *, pre_stripped: bool
             seen_pct_num_spans.add(m.span(1))
             neg_clean[_norm_number(m.group(1))] += 1
         for m in re.finditer(
-            rf"(?P<negw>{neg_word_alt})[^。！？!?\n\d]{{0,6}}(?<!\d)(\d+(?:[.,]\d+)*)\s*[%％]"
-            rf"|(?P<negw2>{neg_word_alt})[^。！？!?\n\d]{{0,6}}百分之\s*(?<!\d)(\d+(?:[.,]\d+)*)",
+            rf"(?P<negw>{neg_word_alt})(?P<gap1>[^。！？!?\n\d]{{0,6}})(?<!\d)(\d+(?:[.,]\d+)*)\s*[%％]"
+            rf"|(?P<negw2>{neg_word_alt})(?P<gap2>[^。！？!?\n\d]{{0,6}})百分之\s*(?<!\d)(\d+(?:[.,]\d+)*)",
             clean_stripped,
         ):
-            word = m.group("negw") if m.group("negw") is not None else m.group("negw2")
-            group_idx = 2 if m.group("negw") is not None else 4
+            is_first = m.group("negw") is not None
+            word = m.group("negw") if is_first else m.group("negw2")
+            gap = m.group("gap1") if is_first else m.group("gap2")
+            group_idx = 3 if is_first else 6
             if m.span(group_idx) in seen_pct_num_spans:
                 continue
-            if not _is_valid_neg_word(clean_stripped, m.start(), word):
+            if not _is_valid_neg_word(clean_stripped, m.start(), word, gap):
                 continue
             seen_pct_num_spans.add(m.span(group_idx))
             neg_clean[_norm_number(m.group(group_idx))] += 1
@@ -1369,45 +1436,57 @@ def _units_and_signs_compatible(original: str, clean: str, *, pre_stripped: bool
                 return False
             if pos_orig[num] > 0 and neg_clean[num] > count:
                 return False
-    neg_misc_orig = Counter(
-        (
-            ("usd", _norm_number(m.group(1)))
-            if m.group(1) is not None
-            else ("ms", _norm_number(m.group(2)))
-        )
-        for m in re.finditer(
-            sign_prefix + r"[-−–]\s*(?:\$(\d+(?:[.,]\d+)*)|(\d+(?:[.,]\d+)*)\s*ms(?![A-Za-z]))",
-            orig_stripped,
-            re.I,
-        )
+
+    def _misc_pair(m: re.Match[str], base: int) -> tuple[tuple[str, str], tuple[int, int]]:
+        kinds = ("usd", "eur", "gbp", "cny", "ms", "deg")
+        for offset, kind in enumerate(kinds):
+            val = m.group(base + offset)
+            if val is not None:
+                return (kind, _norm_number(val)), m.span(base + offset)
+        raise AssertionError("unreachable")
+
+    misc_orig_re = re.compile(
+        sign_prefix
+        + r"[-−–]\s*(?:"
+        r"\$(\d+(?:[.,]\d+)*)"
+        r"|€(\d+(?:[.,]\d+)*)"
+        r"|£(\d+(?:[.,]\d+)*)"
+        r"|[¥￥](\d+(?:[.,]\d+)*)"
+        r"|(\d+(?:[.,]\d+)*)\s*ms(?![A-Za-z])"
+        r"|(\d+(?:[.,]\d+)*)\s*(?:degrees?|deg|°[CF]?|℃|℉|摄氏度|华氏度|度)(?![A-Za-z])"
+        r")",
+        re.I,
     )
+    neg_misc_orig = Counter(_misc_pair(m, 1)[0] for m in misc_orig_re.finditer(orig_stripped))
     if neg_misc_orig:
         neg_misc_clean: Counter[tuple[str, str]] = Counter()
         seen_misc_num_spans: set[tuple[int, int]] = set()
+        misc_clean_body = (
+            r"(?:\$(\d+(?:[.,]\d+)*)"
+            r"|€(\d+(?:[.,]\d+)*)"
+            r"|£(\d+(?:[.,]\d+)*)"
+            r"|[¥￥](\d+(?:[.,]\d+)*)"
+            r"|(?<!\d)(\d+(?:[.,]\d+)*)\s*(?:ms|毫秒)"
+            r"|(?<!\d)(\d+(?:[.,]\d+)*)\s*(?:degrees?|deg|°[CF]?|℃|℉|摄氏度|华氏度|度))"
+        )
         for m in re.finditer(
-            rf"{clean_sign_prefix}[-−–]\s*"
-            r"(?:\$(\d+(?:[.,]\d+)*)|(?<!\d)(\d+(?:[.,]\d+)*)\s*(?:ms|毫秒))",
+            rf"{clean_sign_prefix}[-−–]\s*{misc_clean_body}", clean_stripped, re.I
+        ):
+            pair, span = _misc_pair(m, 1)
+            seen_misc_num_spans.add(span)
+            neg_misc_clean[pair] += 1
+        for m in re.finditer(
+            rf"(?P<negw>{neg_word_alt})(?P<gap>[^。！？!?\n\d]{{0,6}}){misc_clean_body}",
             clean_stripped,
             re.I,
         ):
-            idx = 1 if m.group(1) is not None else 2
-            kind = "usd" if idx == 1 else "ms"
-            seen_misc_num_spans.add(m.span(idx))
-            neg_misc_clean[(kind, _norm_number(m.group(idx)))] += 1
-        for m in re.finditer(
-            rf"(?P<negw>{neg_word_alt})[^。！？!?\n\d]{{0,6}}"
-            r"(?:\$(\d+(?:[.,]\d+)*)|(?<!\d)(\d+(?:[.,]\d+)*)\s*(?:ms|毫秒))",
-            clean_stripped,
-            re.I,
-        ):
-            idx = 2 if m.group(2) is not None else 3
-            if m.span(idx) in seen_misc_num_spans:
+            pair, span = _misc_pair(m, 3)
+            if span in seen_misc_num_spans:
                 continue
-            if not _is_valid_neg_word(clean_stripped, m.start(), m.group("negw")):
+            if not _is_valid_neg_word(clean_stripped, m.start(), m.group("negw"), m.group("gap")):
                 continue
-            kind = "usd" if idx == 2 else "ms"
-            seen_misc_num_spans.add(m.span(idx))
-            neg_misc_clean[(kind, _norm_number(m.group(idx)))] += 1
+            seen_misc_num_spans.add(span)
+            neg_misc_clean[pair] += 1
         for key_pair, count in neg_misc_orig.items():
             if neg_misc_clean[key_pair] < count:
                 return False
@@ -1514,11 +1593,24 @@ def reading_copy(conn, root: Path, rid: str, cid: str, title: str, *, language: 
     }
 
 
-def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None) -> str:
+def generate(
+    service,
+    capture_id: str,
+    *,
+    job_id: str,
+    owner: str,
+    provider=None,
+    force_retranslate: bool = False,
+    on_progress=None,
+) -> str:
     """Called only by the leased worker. No retries, partial publication or backfill."""
     from siftark.policy import PermissionSnapshot, permission_scope
     from siftark.policy.llm_options import options_for
-    from siftark.summarize.llm import DeepSeekLlmProvider, OmlxLlmProvider
+    from siftark.summarize.llm import (
+        DeepSeekLlmProvider,
+        OmlxLlmProvider,
+        provider_is_local_loopback,
+    )
 
     with service.catalog_connection() as conn:
         resource = conn.execute(
@@ -1534,7 +1626,9 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
         rid, title = resource["resource_id"], resource["title"] or ""
         source_title = resource["source_title"] or ""
         blocks = source_blocks(conn, capture_id)
-        if read_translation(conn, service.cfg.library_root, rid, capture_id, title, blocks):
+        if not force_retranslate and read_translation(
+            conn, service.cfg.library_root, rid, capture_id, title, blocks
+        ):
             return "noop"
     if not needs_translation(blocks):
         return "noop"
@@ -1558,8 +1652,8 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
     request_limit = min(options.max_input_tokens, options.context_window - max_tokens)
     empty_input = {"文章标题": prompt_title, "待翻译": {}, "前文上下文": "", "后文上下文": ""}
     available = request_limit - _input_bound(empty_input, model, max_tokens)
-    if available < 128:
-        raise TranslationError("input_limit")
+    if available < 256:
+        raise TranslationError("context_too_small")
     raw_units = (
         {"title": model_title} if model_title and _needs_text_translation(model_title) else {}
     )
@@ -1605,7 +1699,7 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
         unprotected = _PLACEHOLDER.sub("", protected)
         if saved and not re.search(r"[A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", unprotected):
             continue
-        chunks = _split_unit(protected, min(4000, available // 24))
+        chunks = _split_unit(protected, min(4000, max(128, available // 6)))
         parts[key] = []
         for index, chunk in enumerate(chunks):
             part_key = key if len(chunks) == 1 else f"{key}:part{index}"
@@ -1670,7 +1764,8 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
     model_calls = 0
 
     def checkpoint():
-        if not service.policy.permissions_default.cloud_processing:
+        is_local = provider_is_local_loopback(provider, service.policy)
+        if not is_local and not service.policy.permissions_default.cloud_processing:
             from siftark.policy.gate import PermissionDenied
 
             raise PermissionDenied("cloud_processing", "not granted")
@@ -1728,7 +1823,7 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
             choices = doc.get("choices") if isinstance(doc, dict) else None
             if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                 raise TranslationError("invalid_translation", reason="bad_choices")
-            if choices[0].get("finish_reason") != "stop":
+            if choices[0].get("finish_reason") not in ("stop", None):
                 raise TranslationError("output_truncated")
             output = OmlxLlmProvider._extract_content(doc)
             usage = doc.get("usage") if isinstance(doc, dict) else None
@@ -1773,8 +1868,11 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
 
     part_clean_prose: dict[str, str] = {}
     part_clean_stripped: dict[str, str] = {}
+    total_batches = len(inputs)
+    if on_progress is not None:
+        on_progress({"completed": 0, "total": total_batches, "percent": 0})
     with permission_scope(snapshot):
-        for value in inputs:
+        for batch_index, value in enumerate(inputs, start=1):
             batch = value["待翻译"]
             answer = call(SYSTEM, value, options.answer_max_tokens)
             if set(answer) != set(batch):
@@ -1802,6 +1900,14 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
                     )
                     translated[key] = restored
                     part_clean_stripped[key] = clean_s
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "completed": batch_index,
+                        "total": total_batches,
+                        "percent": int(batch_index * 100 / total_batches) if total_batches else 100,
+                    }
+                )
     translated = {
         key: _validate_restored(
             raw_units[key],
@@ -1931,7 +2037,9 @@ def generate(service, capture_id: str, *, job_id: str, owner: str, provider=None
     return "completed"
 
 
-def request(conn, root: Path, capture_id: str) -> dict:
+def request(
+    conn, root: Path, capture_id: str, *, force_retranslate: bool = False
+) -> dict:
     """Deduplicate active work, never overwrite or automatically retry a failed job."""
     owns_transaction = not conn.in_transaction
     if owns_transaction:
@@ -1951,31 +2059,62 @@ def request(conn, root: Path, capture_id: str) -> dict:
             if owns_transaction:
                 conn.rollback()
             return {"ok": True, "ready": False, "message": "正文已主要是中文，无需生成译文。"}
-        if read_translation(conn, root, row["resource_id"], capture_id, row["title"] or "", blocks):
+        if not force_retranslate and read_translation(
+            conn, root, row["resource_id"], capture_id, row["title"] or "", blocks
+        ):
             if owns_transaction:
                 conn.rollback()
             return {"ok": True, "ready": True, "message": "中文译文已保存。"}
         _check_fences(blocks)
         active = conn.execute(
-            "SELECT job_id FROM jobs WHERE capture_id=? AND kind='translate' "
+            "SELECT job_id,owner,permissions FROM jobs WHERE capture_id=? AND kind='translate' "
             "AND state='queued' ORDER BY created_at DESC,job_id DESC LIMIT 1",
             (capture_id,),
         ).fetchone()
         if active:
+            if force_retranslate and active["owner"] is None:
+                try:
+                    perms = json.loads(active["permissions"] or "{}")
+                except (TypeError, ValueError):
+                    perms = {}
+                if not isinstance(perms, dict):
+                    perms = {}
+                if perms.get("force_retranslate") is not True:
+                    perms["force_retranslate"] = True
+                    changed = conn.execute(
+                        "UPDATE jobs SET permissions=? WHERE job_id=? AND owner IS NULL "
+                        "AND state='queued'",
+                        (json.dumps(perms), active["job_id"]),
+                    ).rowcount
+                    if owns_transaction:
+                        conn.commit() if changed == 1 else conn.rollback()
+                    return {
+                        "ok": True,
+                        "queued": True,
+                        "job_id": active["job_id"],
+                        "message": "正在翻译，完成后会自动更新。",
+                    }
             if owns_transaction:
                 conn.rollback()
             return {
                 "ok": True,
                 "queued": True,
-                "job_id": active[0],
+                "job_id": active["job_id"],
                 "message": "正在翻译，完成后会自动更新。",
             }
         job_id = new_ulid()
+        permissions_json = json.dumps({"force_retranslate": True}) if force_retranslate else "{}"
         conn.execute(
             "INSERT INTO jobs(job_id,resource_id,capture_id,kind,state,permissions,"
             "idempotency_key) "
-            "VALUES(?,?,?,'translate','queued','{}',?)",
-            (job_id, row["resource_id"], capture_id, "translation:" + job_id),
+            "VALUES(?,?,?,'translate','queued',?,?)",
+            (
+                job_id,
+                row["resource_id"],
+                capture_id,
+                permissions_json,
+                "translation:" + job_id,
+            ),
         )
         if owns_transaction:
             conn.commit()

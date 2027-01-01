@@ -117,7 +117,7 @@ def test_no_request_past_boundary_or_implicit_file_body(desk, case):
         assert len(attempts) == 1
         if case == "encoded":
             return httpx.Response(
-                200, headers={"content-type": "text/xml", "content-encoding": "gzip"}, stream=Body()
+                200, headers={"content-type": "text/xml", "content-encoding": "br"}, stream=Body()
             )
         if case == "timeout":
             raise httpx.ReadTimeout("not-public")

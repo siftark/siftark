@@ -123,7 +123,7 @@ def classify_source(url: str, platform: str, content_type: str = "") -> SourceKi
                 try:
                     parsed = plugin.parse_url(urlsplit(url))
                 except Exception:  # noqa: BLE001
-                    return plugin.source_kind
+                    continue
                 if parsed is None:
                     continue
             return plugin.source_kind
@@ -172,6 +172,16 @@ def extract_x_handle(url: str, author: str | None = None) -> str | None:
     if url:
         canonical = x_status_url(url)
         if canonical:
+            try:
+                raw_parts = urlsplit(url).path.strip("/").split("/")
+            except ValueError:
+                raw_parts = []
+            if (
+                len(raw_parts) >= 3
+                and raw_parts[1] == "status"
+                and _HANDLE_RE.fullmatch(raw_parts[0])
+            ):
+                return raw_parts[0]
             parts = canonical.split("/")
             if len(parts) >= 4 and _HANDLE_RE.fullmatch(parts[3]):
                 return parts[3]

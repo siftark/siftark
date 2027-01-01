@@ -33,7 +33,7 @@ def test_reasons_and_local_image_layout_are_not_evidence(tmp_path, kind):
         if kind == "png":
             Image.new("RGB", (32, 20), "#82b585").save(path)
         elif kind == "mp4":
-            path.write_bytes(b"registration only")
+            path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"registration")
         elif kind == "md":
             path.write_text("# 河边的清晨\n\n树影沿着河岸移动。")
         else:

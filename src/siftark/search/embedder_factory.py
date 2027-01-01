@@ -179,9 +179,11 @@ def embedder_status() -> EmbedderStatus:
     )
 
 
-def reset_embedder() -> None:
-    """清空单例与失败缓存（测试隔离用；生产进程无调用点）。
+def reset_embedder(*, close_previous: bool = False) -> None:
+    """清空单例与失败缓存。
 
+    默认不关闭旧实例（``close_previous=False``），避免 ``ClipService`` 等
+    持有的在飞引用在下载/热切换后被突然关闭；仅测试隔离或明确停机时传 True。
     不还原 ``HF_HUB_OFFLINE``（进程环境是全局事实，setdefault 语义本就
     不覆盖用户显式设置）。
     """
@@ -191,7 +193,7 @@ def reset_embedder() -> None:
         _embedder = None
         _attempted = False
         _failure_reason = None
-    if previous is not None and callable(getattr(previous, "close", None)):
+    if close_previous and previous is not None and callable(getattr(previous, "close", None)):
         previous.close()
 
 

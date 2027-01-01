@@ -209,7 +209,7 @@ def test_caps_fixed_model(tmp_path):
 
 
 def test_factory_picks_deepseek_when_configured(tmp_path):
-    policy, _ = _cloud_policy(tmp_path, base_url="https://203.0.113.10/v1")
+    policy, _ = _cloud_policy(tmp_path, base_url="https://93.184.216.34/v1")
     assert isinstance(default_llm_provider(policy), DeepSeekLlmProvider)
 
 

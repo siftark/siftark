@@ -174,3 +174,67 @@ class TestRedirects:
         )
         assert page.final_url == "https://blog.example.com/posts/1-final"
         assert page.status == 200
+
+
+class TestFetchRegressions:
+    def test_gbk_meta_charset_and_bom_decoded(self, public_guard):
+        """ADAPT-BUG-03: detect <meta charset=gbk> when HTTP header omits charset."""
+        gbk_html = (
+            '<html><head><meta charset="gbk"><title>中文标题</title></head>'
+            "<body>正文内容</body></html>"
+        )
+        raw = gbk_html.encode("gbk")
+        page = fetch_page(
+            PAGE_URL,
+            guard=public_guard,
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, content=raw, headers={"Content-Type": "text/html"})
+            ),
+        )
+        assert "中文标题" in page.html and "正文内容" in page.html
+
+    def test_accept_encoding_identity_and_bounded_gzip_bomb(self, public_guard):
+        """SEC-BUG-04: send Accept-Encoding: identity and cap gzip inflation."""
+        import gzip
+
+        seen_enc: list[str | None] = []
+        bomb = gzip.compress(b"A" * (2 * 1024 * 1024))
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_enc.append(req.headers.get("accept-encoding"))
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(bomb),
+                headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+            )
+
+        page = fetch_page(
+            PAGE_URL,
+            guard=public_guard,
+            transport=httpx.MockTransport(handler),
+            max_article_bytes=1024,
+        )
+        assert seen_enc == ["identity"]
+        assert page.truncated is True
+        assert page.body_bytes == 1024
+        assert len(page.html) == 1024
+
+    def test_record_fetch_error_distinguishes_401_and_403(self, db, submit_web):
+        """ADAPT-BUG-16: 401 -> needs_login, 403 -> needs_client (not upstream_gone)."""
+        from siftark.adapters.web.fetch import record_fetch_error
+        from siftark.jobs import JobState
+
+        _, queue = db
+        r401 = submit_web("https://blog.example.com/private-401")
+        queue.transition(r401.job_id, JobState.PROBING)
+        o401 = record_fetch_error(
+            queue, r401.job_id, FetchError("http_4xx", status=401), resource_id=r401.resource_id
+        )
+        assert (o401.state, o401.error_category) == (JobState.NEEDS_LOGIN, "needs_login")
+
+        r403 = submit_web("https://blog.example.com/private-403")
+        queue.transition(r403.job_id, JobState.PROBING)
+        o403 = record_fetch_error(
+            queue, r403.job_id, FetchError("http_4xx", status=403), resource_id=r403.resource_id
+        )
+        assert (o403.state, o403.error_category) == (JobState.NEEDS_CLIENT, "needs_client")

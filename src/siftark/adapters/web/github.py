@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import re
 import sqlite3
 from contextlib import suppress
@@ -29,13 +30,37 @@ from siftark.adapters.web.article import (
     sanitize_submitted_url,
 )
 from siftark.adapters.web.extract import ExtractedArticle
-from siftark.adapters.web.images import localize_images
+from siftark.adapters.web.images import ImageOutcome, localize_images
 from siftark.extract import markdown_to_blocks
 from siftark.jobs import JobQueue, JobState
 from siftark.jobs.ulid import new_ulid
 from siftark.objects.manifest import ManifestInvalid, manifest_permissions
 from siftark.objects.writer import CaptureIntegrityError, CaptureWriter
-from siftark.policy.network import FETCH_EXTERNAL, NetworkForbidden, NetworkGuard
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    NetworkForbidden,
+    NetworkGuard,
+    ResponseTooLarge,
+    make_pinned_client,
+    read_bounded_bytes,
+)
+
+_log = logging.getLogger(__name__)
+_MAX_REDIRECTS = 5
+_BADGE_HOSTS = frozenset(
+    {
+        "shields.io",
+        "img.shields.io",
+        "badgen.net",
+        "badge.fury.io",
+        "codecov.io",
+        "coveralls.io",
+        "travis-ci.org",
+        "travis-ci.com",
+        "circleci.com",
+        "api.securityscorecards.dev",
+    }
+)
 
 __all__ = [
     "MAX_GITHUB_BYTES",
@@ -111,11 +136,61 @@ _EVENT_ATTR_RE = re.compile(
 )
 _JS_SCHEME_RE = re.compile(r"(?i)\b(?:javascript|vbscript)\s*:")
 _MD_CODE_FENCE_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)")
-_MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)(\s+\"[^\"]*\")?\s*\)")
 _HTML_IMG_SRC_RE = re.compile(
     r"""(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2""",
     re.IGNORECASE,
 )
+_HTML_IMG_TAG_RE = re.compile(r"<img\b([^>]*)>", re.IGNORECASE)
+_HTML_ATTR_RE = re.compile(
+    r"""\b([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"""
+)
+
+
+def _strip_dot_slash_prefix(target: str) -> str:
+    cleaned = target
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _is_svg_badge_outcome(outcome: ImageOutcome) -> bool:
+    if outcome.status == "saved" or outcome.reason != "not_image":
+        return False
+    try:
+        parts = urlsplit(outcome.source_url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "").lower()
+    if host in _BADGE_HOSTS or any(host.endswith(f".{bh}") for bh in _BADGE_HOSTS):
+        return True
+    if path.endswith("badge.svg"):
+        return True
+    return host == "github.com" and "/workflows/" in path and path.endswith(".svg")
+
+
+def _convert_html_imgs_to_md(markdown: str) -> str:
+    """Convert raw HTML ``<img>`` tags outside code fences to Markdown for localization."""
+
+    def _to_md(match: re.Match[str]) -> str:
+        attrs: dict[str, str] = {}
+        for attr in _HTML_ATTR_RE.finditer(match.group(1)):
+            name = attr.group(1).lower()
+            value = attr.group(2) if attr.group(2) is not None else (
+                attr.group(3) if attr.group(3) is not None else (attr.group(4) or "")
+            )
+            attrs[name] = value
+        src = attrs.get("src", "").strip()
+        if not src or not src.lower().startswith(("http://", "https://", "data:")):
+            return match.group(0)
+        alt = attrs.get("alt", "").strip().replace("[", "(").replace("]", ")")
+        target = f"<{src}>" if any(c in src for c in (" ", "\t", "(", ")")) else src
+        return f"![{alt}]({target})"
+
+    parts = _MD_CODE_FENCE_RE.split(markdown)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _HTML_IMG_TAG_RE.sub(_to_md, parts[idx])
+    return "".join(parts)
 
 
 def parse_github_repo(url: str) -> tuple[str, str] | None:
@@ -128,12 +203,12 @@ def parse_github_repo(url: str) -> tuple[str, str] | None:
         return None
     if (parts.hostname or "").lower() != "github.com":
         return None
-    if parts.query:
-        return None
     segments = [seg for seg in parts.path.split("/") if seg]
     if len(segments) != 2:
         return None
     owner, repo = segments
+    if repo.endswith(".git") and len(repo) > 4:
+        repo = repo[:-4]
     if owner.lower() in _RESERVED_OWNERS:
         return None
     if not _OWNER_RE.fullmatch(owner):
@@ -161,32 +236,109 @@ def rewrite_readme_relative_urls(
     blob_base = f"https://github.com/{owner}/{repo}/blob/{branch}/"
 
     def _rewrite_segment(segment: str) -> str:
-        def _replace_md(match: re.Match[str]) -> str:
-            bang, label, raw_target, title = match.groups()
-            target = raw_target.strip("<>")
-            if not _is_relative_ref(target):
-                return match.group(0)
-            cleaned = target.lstrip("./") if target.startswith("./") else target
-            cleaned = cleaned.lstrip("/")
-            base = raw_base if bang else blob_base
-            rewritten = urljoin(base, cleaned)
-            if not rewritten.startswith(base):
-                return match.group(0)
-            title_part = title or ""
-            return f"{bang}[{label}]({rewritten}{title_part})"
+        def _rewrite_md_links(text: str) -> str:
+            out: list[str] = []
+            pos = 0
+            length = len(text)
+            while pos < length:
+                bracket = text.find("[", pos)
+                if bracket == -1:
+                    out.append(text[pos:])
+                    break
+                bang = text[bracket - 1] if bracket > pos and text[bracket - 1] == "!" else ""
+                start = bracket - 1 if bang else bracket
+                out.append(text[pos:start])
+                label_end = text.find("]", bracket + 1)
+                if label_end == -1 or label_end + 1 >= length or text[label_end + 1] != "(":
+                    out.append(text[start : bracket + 1])
+                    pos = bracket + 1
+                    continue
+                label = text[bracket + 1 : label_end]
+                cursor = label_end + 2
+                while cursor < length and text[cursor].isspace():
+                    cursor += 1
+                if cursor >= length:
+                    out.append(text[start:])
+                    break
+                if text[cursor] == "<":
+                    url_end = text.find(">", cursor + 1)
+                    if url_end == -1:
+                        out.append(text[start : cursor + 1])
+                        pos = cursor + 1
+                        continue
+                    raw_target = text[cursor : url_end + 1]
+                    cursor = url_end + 1
+                else:
+                    url_start = cursor
+                    depth = 0
+                    while cursor < length:
+                        ch = text[cursor]
+                        if ch == "\\" and cursor + 1 < length:
+                            cursor += 2
+                            continue
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            if depth == 0:
+                                break
+                            depth -= 1
+                        elif ch.isspace():
+                            break
+                        cursor += 1
+                    raw_target = text[url_start:cursor]
+                    if not raw_target:
+                        out.append(text[start:cursor])
+                        pos = cursor
+                        continue
+                title_start = cursor
+                while cursor < length and text[cursor].isspace():
+                    cursor += 1
+                title_part = ""
+                if cursor < length and text[cursor] == '"':
+                    title_end = text.find('"', cursor + 1)
+                    if title_end == -1:
+                        out.append(text[start : cursor + 1])
+                        pos = cursor + 1
+                        continue
+                    title_part = text[title_start : title_end + 1]
+                    cursor = title_end + 1
+                    while cursor < length and text[cursor].isspace():
+                        cursor += 1
+                if cursor < length and text[cursor] == ")":
+                    target = raw_target.strip("<>")
+                    if not _is_relative_ref(target):
+                        out.append(text[start : cursor + 1])
+                    else:
+                        cleaned = _strip_dot_slash_prefix(target)
+                        base = raw_base if bang else blob_base
+                        rewritten = urljoin(base, cleaned)
+                        if not rewritten.startswith(base):
+                            out.append(text[start : cursor + 1])
+                        else:
+                            wrapped = (
+                                f"<{rewritten}>"
+                                if any(c in rewritten for c in (" ", "\t", "(", ")"))
+                                and raw_target.startswith("<")
+                                else rewritten
+                            )
+                            out.append(f"{bang}[{label}]({wrapped}{title_part})")
+                    pos = cursor + 1
+                else:
+                    out.append(text[start : label_end + 2])
+                    pos = label_end + 2
+            return "".join(out)
 
         def _replace_html_img(match: re.Match[str]) -> str:
             prefix, quote, src = match.groups()
             if not _is_relative_ref(src):
                 return match.group(0)
-            cleaned = src.lstrip("./") if src.startswith("./") else src
-            cleaned = cleaned.lstrip("/")
+            cleaned = _strip_dot_slash_prefix(src)
             rewritten = urljoin(raw_base, cleaned)
             if not rewritten.startswith(raw_base):
                 return match.group(0)
             return f"{prefix}{quote}{rewritten}{quote}"
 
-        segment = _MD_LINK_RE.sub(_replace_md, segment)
+        segment = _rewrite_md_links(segment)
         return _HTML_IMG_SRC_RE.sub(_replace_html_img, segment)
 
     parts = _MD_CODE_FENCE_RE.split(markdown)
@@ -217,25 +369,41 @@ def _limited_get(
     *,
     headers: dict[str, str] | None = None,
 ) -> tuple[int | None, bytes, str | None]:
-    try:
-        guard.check_url(url, FETCH_EXTERNAL)
-    except NetworkForbidden:
-        return None, b"", "forbidden"
-    except OSError:
-        return None, b"", "network_error"
-    try:
-        with client.stream("GET", url, headers=headers or {}) as response:
-            status = response.status_code
-            if status not in (200,):
-                return status, b"", None
-            buf = bytearray()
-            for chunk in response.iter_bytes():
-                if len(buf) + len(chunk) > MAX_GITHUB_BYTES:
+    current = url
+    req_headers = {"Accept-Encoding": "identity", **(headers or {})}
+    for hop in range(_MAX_REDIRECTS + 1):
+        try:
+            guard.check_url(str(httpx.URL(current)), FETCH_EXTERNAL)
+        except NetworkForbidden:
+            return None, b"", "forbidden"
+        except (httpx.InvalidURL, OSError, ValueError):
+            return None, b"", "network_error"
+        try:
+            with client.stream(
+                "GET", current, headers=req_headers, follow_redirects=False
+            ) as response:
+                status = response.status_code
+                location = response.headers.get("location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    if hop >= _MAX_REDIRECTS:
+                        return status, b"", "network_error"
+                    current = urljoin(str(response.url), location)
+                    continue
+                if status != 200:
+                    return status, b"", None
+                if response.headers.get("content-encoding", "identity").strip().lower() not in (
+                    "",
+                    "identity",
+                ):
+                    return status, b"", "network_error"
+                try:
+                    body = read_bounded_bytes(response, MAX_GITHUB_BYTES, label="github")
+                    return status, body, None
+                except ResponseTooLarge:
                     return status, b"", "too_large"
-                buf += chunk
-            return status, bytes(buf), None
-    except (httpx.HTTPError, OSError):
-        return None, b"", "network_error"
+        except (httpx.HTTPError, OSError):
+            return None, b"", "network_error"
+    return None, b"", "network_error"
 
 
 def _backtick_fence(content: str, *, min_len: int) -> str:
@@ -275,6 +443,74 @@ def _inline_html_to_md(node: Any) -> str:
         if href:
             return f"[{inner.strip() or href}]({href})"
     return inner
+
+
+def _direct_table_rows_gh(table_el: Any) -> list[Any]:
+    rows: list[Any] = []
+    for child in table_el:
+        tag = child.tag.lower() if isinstance(child.tag, str) else ""
+        if tag == "tr":
+            rows.append(child)
+        elif tag in ("thead", "tbody", "tfoot"):
+            for sub in child:
+                if isinstance(sub.tag, str) and sub.tag.lower() == "tr":
+                    rows.append(sub)
+    return rows
+
+
+def _table_to_markdown(table_el: Any) -> str:
+    rows: list[list[str]] = []
+    for tr in _direct_table_rows_gh(table_el):
+        cells: list[str] = []
+        for cell in tr:
+            if isinstance(cell.tag, str) and cell.tag.lower() in ("th", "td"):
+                text = " ".join(_inline_html_to_md(cell).split()).replace("|", "\\|")
+                cells.append(text)
+        if cells:
+            rows.append(cells)
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    for row in rows:
+        row.extend([""] * (width - len(row)))
+    lines = [
+        "| " + " | ".join(rows[0]) + " |",
+        "| " + " | ".join(["---"] * width) + " |",
+    ]
+    for row in rows[1:]:
+        lines.append("| " + " | ".join(row) + " |")
+    return "\n".join(lines)
+
+
+def _list_to_markdown(list_el: Any, *, ordered: bool, depth: int = 0) -> str:
+    lines: list[str] = []
+    indent = "  " * depth
+    index = 0
+    for child in list_el:
+        if not (isinstance(child.tag, str) and child.tag.lower() == "li"):
+            continue
+        index += 1
+        marker = f"{index}. " if ordered else "- "
+        inline_parts: list[str] = [child.text or ""]
+        nested_blocks: list[str] = []
+        for sub in child:
+            stag = sub.tag.lower() if isinstance(sub.tag, str) else ""
+            if stag == "ul":
+                nested = _list_to_markdown(sub, ordered=False, depth=depth + 1)
+                if nested:
+                    nested_blocks.append(nested)
+            elif stag == "ol":
+                nested = _list_to_markdown(sub, ordered=True, depth=depth + 1)
+                if nested:
+                    nested_blocks.append(nested)
+            else:
+                inline_parts.append(_inline_html_to_md(sub))
+            if sub.tail:
+                inline_parts.append(sub.tail)
+        item_text = "".join(inline_parts).strip()
+        lines.append(f"{indent}{marker}{item_text}".rstrip())
+        lines.extend(nested_blocks)
+    return "\n".join(lines)
 
 
 def _html_node_to_markdown(node: Any) -> str:
@@ -318,6 +554,21 @@ def _html_node_to_markdown(node: Any) -> str:
                 heading_text = _inline_html_to_md(child).strip()
                 if heading_text:
                     blocks.append(f"{'#' * level} {heading_text}")
+            elif tag == "ul":
+                _emit_inline(inline_buf)
+                rendered = _list_to_markdown(child, ordered=False)
+                if rendered:
+                    blocks.append(rendered)
+            elif tag == "ol":
+                _emit_inline(inline_buf)
+                rendered = _list_to_markdown(child, ordered=True)
+                if rendered:
+                    blocks.append(rendered)
+            elif tag == "table":
+                _emit_inline(inline_buf)
+                rendered = _table_to_markdown(child)
+                if rendered:
+                    blocks.append(rendered)
             elif tag == "li":
                 _emit_inline(inline_buf)
                 item_text = _inline_html_to_md(child).strip()
@@ -334,7 +585,7 @@ def _html_node_to_markdown(node: Any) -> str:
                 para = _inline_html_to_md(child).strip()
                 if para:
                     blocks.append(para)
-            elif tag in ("div", "section", "article", "ul", "ol", "table", "thead", "tbody"):
+            elif tag in ("div", "section", "article", "thead", "tbody"):
                 _emit_inline(inline_buf)
                 nested = _html_node_to_markdown(child)
                 if nested:
@@ -521,13 +772,25 @@ def capture_github_repo(
     source_html: str | None = None
     source_html_bytes: bytes | None = None
 
-    with httpx.Client(
-        follow_redirects=False,
-        trust_env=False,
-        timeout=_TIMEOUT_S,
-        transport=transport,
-        headers={"User-Agent": _USER_AGENT, "Accept": "application/vnd.github+json"},
-    ) as client:
+    client_headers = {
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "identity",
+    }
+    client = (
+        make_pinned_client(
+            guard, timeout=_TIMEOUT_S, headers=client_headers, follow_redirects=False
+        )
+        if transport is None
+        else httpx.Client(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=_TIMEOUT_S,
+            transport=transport,
+            headers=client_headers,
+        )
+    )
+    with client:
         status, body, err = _limited_get(client, guard, api_url)
         if err == "forbidden":
             return record_capture_failure(
@@ -672,6 +935,7 @@ def capture_github_repo(
             if branch is not None
             else sanitized
         )
+        rewritten = _convert_html_imgs_to_md(rewritten)
         localized_md, img_outcomes = localize_images(
             rewritten,
             final_page_url,
@@ -679,7 +943,8 @@ def capture_github_repo(
             guard=guard,
             transport=transport,
         )
-        missing.extend(missing_images(img_outcomes))
+        non_badge_outcomes = [o for o in img_outcomes if not _is_svg_badge_outcome(o)]
+        missing.extend(missing_images(non_badge_outcomes))
         body_for_doc = localized_md.strip() or profile.get("description") or profile["full_name"]
         extracted = ExtractedArticle(
             title=profile["full_name"],
@@ -716,12 +981,13 @@ def capture_github_repo(
         from siftark.service.backup import browser_write_window
         from siftark.service.capture_journal import (
             ARTICLE_PUBLISH_PENDING_DIR,
+            capture_publish_lock,
             recover_pending_journal,
             write_pending_journal,
         )
 
         lib_root = Path(library_root)
-        with browser_write_window(lib_root, timeout=10):
+        with browser_write_window(lib_root, timeout=10), capture_publish_lock(lib_root):
             reject_symlinked_ancestors(lib_root, writer.capture_dir)
             reject_symlinked_ancestors(lib_root, writer.manifest_path)
             old_manifest_bytes = (
@@ -763,13 +1029,19 @@ def capture_github_repo(
                     article=extracted,
                     doc_result=doc_result,
                 )
-            except BaseException:
-                with suppress(Exception):
+            except BaseException as exc:
+                try:
                     recover_pending_journal(
                         conn,
                         lib_root,
                         ARTICLE_PUBLISH_PENDING_DIR,
                         capture_id=capture_id,
+                    )
+                except Exception as rec_exc:
+                    _log.warning(
+                        "github capture journal recovery failed (%s after %s)",
+                        type(rec_exc).__name__,
+                        type(exc).__name__,
                     )
                 raise
             pending_file.unlink(missing_ok=True)
@@ -778,7 +1050,8 @@ def capture_github_repo(
             queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
             resource_id=resource_id, capture_dir=writer.capture_dir,
         )
-    except (CaptureIntegrityError, Exception):
+    except (CaptureIntegrityError, Exception) as exc:
+        _log.warning("github repo capture failed (%s)", type(exc).__name__)
         return record_capture_failure(
             queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
             resource_id=resource_id, capture_dir=writer.capture_dir,

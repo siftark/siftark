@@ -123,16 +123,29 @@ impl Desk {
         }) = self.split_return.take()
         {
             let (original, parallel, expanded) = (self.original, self.parallel, self.expanded);
-            self.go(shelf_route, window, cx);
+            if self.past.last().is_some_and(|(r, _)| r == &shelf_route) {
+                self.past.pop();
+            }
+            self.future.clear();
+            self.show(shelf_route, window, cx);
             self.split_pinned_version = pinned_version;
             self.resume_scroll = Some(stream_offset);
             self.resume_detail_scroll = Some(detail_offset);
             (self.original, self.parallel, self.expanded) = (original, parallel, expanded);
-            self.load_split_article(target, cursor, true);
+            self.load_split_article(target, cursor, true, false);
             return;
         }
-        if let Route::Beside(t, cursor, _) = &self.route {
-            self.change_layout(Route::Read(t.clone(), cursor.clone()), window, cx);
+        if let Route::Beside(t, cursor, _) = self.route.clone() {
+            let target_route = Route::Read(t, cursor);
+            let position = self.scroll.offset();
+            let (original, parallel, expanded) = (self.original, self.parallel, self.expanded);
+            if self.past.last().is_some_and(|(r, _)| r == &target_route) {
+                self.past.pop();
+            }
+            self.future.clear();
+            self.show(target_route, window, cx);
+            self.resume_scroll = Some(position);
+            (self.original, self.parallel, self.expanded) = (original, parallel, expanded);
         }
     }
 

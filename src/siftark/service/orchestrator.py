@@ -444,78 +444,78 @@ class ClipService:
             from siftark.service import notes as notes_mod
             from siftark.service import organize as _organize
 
-            existing = conn.execute(
-                "SELECT resource_id, save_intent FROM resources WHERE platform=? AND native_id=? "
-                "AND part_id IS ?",
-                (platform, native_id, part_id),
-            ).fetchone()
-            if existing is not None:
-                rid = str(existing["resource_id"])
-                if existing["save_intent"] != "site_entry":
-                    # 显式网站入口动作=最新用户选择（契约 §2.3 存储以用户
-                    # 选择为准；该路径只经用户显式触发，无自动调用方）
-                    conn.execute("BEGIN")
-                    try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT resource_id, save_intent FROM resources "
+                    "WHERE platform=? AND native_id=? AND part_id IS ?",
+                    (platform, native_id, part_id),
+                ).fetchone()
+                if existing is not None:
+                    rid = str(existing["resource_id"])
+                    if existing["save_intent"] != "site_entry":
+                        # 显式网站入口动作=最新用户选择（契约 §2.3 存储以用户
+                        # 选择为准；该路径只经用户显式触发，无自动调用方）
                         conn.execute(
                             "UPDATE resources SET save_intent='site_entry' WHERE resource_id=?",
                             (rid,),
                         )
-                        conn.commit()
-                    except BaseException:
-                        conn.rollback()
-                        raise
-                for tag in tags:
-                    _organize.add_tag(conn, rid, tag)
-                if clean_note:
-                    conn.execute("BEGIN")
-                    try:
-                        notes_mod.attach_note(conn, rid, clean_note, source="manual")
-                    except BaseException:
-                        conn.rollback()
-                        raise
                     conn.commit()
-                return SiteSaveResult(resource_id=rid, capture_id=None, reused=True)
-            resource_id, capture_id = new_ulid(), new_ulid()
-            conn.execute("BEGIN")
-            try:
-                conn.execute(
-                    "INSERT INTO resources "
-                    "(resource_id, platform, native_id, part_id, content_type, "
-                    "title, author, save_intent) "
-                    "VALUES (?, ?, ?, ?, 'site', ?, NULL, 'site_entry')",
-                    (resource_id, platform, native_id, part_id, resolved_title),
-                )
-                conn.execute(
-                    "INSERT INTO captures "
-                    "(capture_id, resource_id, submitted_url, resolved_page_url, captured_at, "
-                    "access_state, adapter, adapter_revision, coverage_mode, coverage_complete, "
-                    "missing, published_at, dir) "
-                    "VALUES (?, ?, ?, NULL, ?, 'public', 'manual', 'r02-t14', "
-                    "'metadata_only', 1, '[]', NULL, '')",
-                    (capture_id, resource_id, clean_url, _utc_now_iso()),
-                )
-                if clean_note:
+                    reused = True
+                else:
+                    resource_id, capture_id = new_ulid(), new_ulid()
                     conn.execute(
-                        "INSERT INTO documents (doc_id, capture_id, ord, "
-                        "start_ms, end_ms, text, origin) "
-                        "VALUES (?, ?, 0, NULL, NULL, ?, 'user_note')",
-                        (new_ulid(), capture_id, clean_note),
+                        "INSERT INTO resources "
+                        "(resource_id, platform, native_id, part_id, content_type, "
+                        "title, author, save_intent) "
+                        "VALUES (?, ?, ?, ?, 'site', ?, NULL, 'site_entry')",
+                        (resource_id, platform, native_id, part_id, resolved_title),
                     )
-                conn.commit()
+                    conn.execute(
+                        "INSERT INTO captures "
+                        "(capture_id, resource_id, submitted_url, resolved_page_url, captured_at, "
+                        "access_state, adapter, adapter_revision, coverage_mode, "
+                        "coverage_complete, missing, published_at, dir) "
+                        "VALUES (?, ?, ?, NULL, ?, 'public', 'manual', 'r02-t14', "
+                        "'metadata_only', 1, '[]', NULL, '')",
+                        (capture_id, resource_id, clean_url, _utc_now_iso()),
+                    )
+                    if clean_note:
+                        conn.execute(
+                            "INSERT INTO documents (doc_id, capture_id, ord, "
+                            "start_ms, end_ms, text, origin) "
+                            "VALUES (?, ?, 0, NULL, NULL, ?, 'user_note')",
+                            (new_ulid(), capture_id, clean_note),
+                        )
+                    conn.commit()
+                    rid = resource_id
+                    reused = False
             except BaseException:
                 conn.rollback()
                 raise
             for tag in tags:
-                _organize.add_tag(conn, resource_id, tag)
+                _organize.add_tag(conn, rid, tag)
             if clean_note:
-                conn.execute("BEGIN")
+                conn.execute("BEGIN IMMEDIATE")
                 try:
-                    notes_mod.attach_note(conn, resource_id, clean_note, source="capture")
+                    notes_mod.attach_note(
+                        conn, rid, clean_note, source="manual" if reused else "capture"
+                    )
+                    conn.commit()
                 except BaseException:
                     conn.rollback()
                     raise
-                conn.commit()
-            return SiteSaveResult(resource_id=resource_id, capture_id=capture_id, reused=False)
+            return SiteSaveResult(
+                resource_id=rid,
+                capture_id=None if reused else capture_id,
+                reused=reused,
+            )
+
+    @staticmethod
+    def _llm_is_local(policy) -> bool:
+        from siftark.summarize.llm import is_local_loopback_llm
+
+        return is_local_loopback_llm(policy)
 
     def set_save_intent(self, resource_id: str, intent: str) -> str:
         """用户显式改保存意图（R03-T18；契约 §2.3「存储以用户选择为准」）。
@@ -810,10 +810,11 @@ class ClipService:
             # Only newly submitted work enters the acquisition Agent.
             # Duplicate jobs and old queues cannot restart cloud inspection.
             llm = self.policy.llm
-            from siftark.policy.chat import is_loopback_http_url, valid_model_id
+            from siftark.policy.chat import valid_model_id
             from siftark.policy.secrets import secret_is_available
+            from siftark.summarize.llm import is_local_loopback_llm
 
-            llm_is_local = bool(llm and llm.allow_local_http and is_loopback_http_url(llm.base_url))
+            llm_is_local = is_local_loopback_llm(self.policy)
             llm_key_ready = bool(
                 llm
                 and (
@@ -995,29 +996,38 @@ class ClipService:
         """Crash recovery for uncommitted staged captures without re-entering session_guard."""
         from contextlib import closing, nullcontext
 
+        from siftark.objects.layout import reject_symlinked_ancestors
         from siftark.service.backup import browser_write_window
         from siftark.service.capture_journal import (
-            ALL_PENDING_DIRS,
+            capture_publish_lock,
+            iter_all_pending_dirs,
             recover_all_pending_journals,
         )
+
+        def _has_pending() -> bool:
+            found = False
+            for rel_dir in iter_all_pending_dirs():
+                pending_dir = self.cfg.library_root / rel_dir
+                if not pending_dir.exists() and not pending_dir.is_symlink():
+                    continue
+                reject_symlinked_ancestors(self.cfg.library_root, pending_dir)
+                if not pending_dir.is_dir():
+                    raise ValueError("unsafe_journal")
+                if any(p.suffix == ".json" for p in pending_dir.iterdir()):
+                    found = True
+            return found
 
         guard = browser_write_window(self.cfg.library_root, timeout=2) if lock else nullcontext()
         uri = self.cfg.catalog_path.resolve().as_uri() + "?mode=ro"
         try:
-            has_pending = False
-            for rel_dir in ALL_PENDING_DIRS:
-                pending_dir = self.cfg.library_root / rel_dir
-                if not pending_dir.exists():
-                    continue
-                if not pending_dir.is_dir():
-                    raise ValueError("unsafe_journal")
-                if any(p.suffix == ".json" for p in pending_dir.iterdir()):
-                    has_pending = True
-            if not has_pending:
+            if not strict and not _has_pending():
                 return
-            with guard, closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                conn.row_factory = sqlite3.Row
-                recover_all_pending_journals(conn, self.cfg.library_root)
+            with guard, capture_publish_lock(self.cfg.library_root, timeout=10.0):
+                if not _has_pending():
+                    return
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    recover_all_pending_journals(conn, self.cfg.library_root)
         except Exception:  # noqa: BLE001 — fail closed when strict (backup), isolate on startup
             if strict:
                 raise
@@ -1083,7 +1093,7 @@ class ClipService:
             active = self._active_job_of(jobs)
             capture = conn.execute(
                 "SELECT coverage_mode, missing, capture_id FROM captures WHERE resource_id=? "
-                "ORDER BY captured_at DESC, capture_id LIMIT 1",
+                "ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
                 (resource_id,),
             ).fetchone()
             missing = json.loads(capture["missing"]) if capture is not None else None
@@ -1253,16 +1263,36 @@ class ClipService:
                 for scope in scope_set
             )
             if not already_covered:
-                record = approvals_mod.create_request(
-                    conn,
-                    resource_id,
-                    sorted(scope_set),
-                    requested_by=channel,
-                    note="人类通道直接批准",
-                    capture_id=target_capture_id,
-                )
-                if record.status == "pending":
-                    approvals_mod.decide(conn, record.request_id, "approved", decided_by=channel)
+                matched_pending = None
+                if channel in ("cli", "ui"):
+                    target_scopes = sorted(scope_set)
+                    for req in approvals_mod.list_requests(
+                        conn, resource_id=resource_id, status="pending"
+                    ):
+                        try:
+                            req_scopes = sorted(json.loads(req.scopes))
+                        except (TypeError, ValueError):
+                            continue
+                        if req_scopes == target_scopes and req.capture_id == target_capture_id:
+                            matched_pending = req
+                            break
+                if matched_pending is not None:
+                    approvals_mod.decide(
+                        conn, matched_pending.request_id, "approved", decided_by=channel
+                    )
+                else:
+                    record = approvals_mod.create_request(
+                        conn,
+                        resource_id,
+                        sorted(scope_set),
+                        requested_by=channel,
+                        note="人类通道直接批准",
+                        capture_id=target_capture_id,
+                    )
+                    if record.status == "pending":
+                        approvals_mod.decide(
+                            conn, record.request_id, "approved", decided_by=channel
+                        )
                 conn.commit()
             approved_via = (
                 "MCP 复核人类批准记录后合并"
@@ -1675,9 +1705,15 @@ class ClipService:
 
     # ---------------------------------------------------------------- summarize
 
-    def _check_agent_cloud_permission(self) -> None:
+    def _check_agent_cloud_permission(self, provider=None) -> None:
         """A settings revocation stops the next request in an in-flight run."""
-        if not self.policy.permissions_default.cloud_processing:
+        if provider is None:
+            is_local = self._llm_is_local(self.policy)
+        else:
+            from siftark.summarize.llm import provider_is_local_loopback
+
+            is_local = provider_is_local_loopback(provider, self.policy)
+        if not (self.policy.permissions_default.cloud_processing or is_local):
             from siftark.agent.model import AgentModelError
 
             raise AgentModelError("cloud_not_allowed", "你已关闭 AI 处理，后续请求已停止。")
@@ -1720,6 +1756,7 @@ class ClipService:
         resource_id: str,
         *,
         cloud: bool = False,
+        provider=None,
     ) -> Callable[[int], None] | None:
         """摘要计费落账回调（R03-T10 接线）：累计到资源最近一条
         summarize job 的 ``jobs.cost_calls``（T02 record_cost，事务安全；
@@ -1732,7 +1769,7 @@ class ClipService:
 
         def record(n: int) -> None:
             if cloud:
-                self._check_agent_cloud_permission()
+                self._check_agent_cloud_permission(provider)
             if row is not None:
                 queue.record_cost(row["job_id"], n)
 
@@ -1763,7 +1800,11 @@ class ClipService:
             provider = default_llm_provider(self.policy, transport=self.transport)
         # 云端 provider（无论谁构造）一律包 cloud_processing 快照——CLI 曾
         # 显式传 provider 绕过包裹（live 教训）；本地 provider 不需要
-        if isinstance(provider, DeepSeekLlmProvider):
+        from siftark.summarize.llm import provider_is_local_loopback
+
+        if isinstance(provider, DeepSeekLlmProvider) and not provider_is_local_loopback(
+            provider, self.policy
+        ):
             snapshot_cm = permission_scope(
                 PermissionSnapshot(
                     asr=self.policy.permissions_default.asr,
@@ -1818,6 +1859,7 @@ class ClipService:
                     _queue,
                     resource_id,
                     cloud=isinstance(provider, DeepSeekLlmProvider),
+                    provider=provider,
                 ),
             )
             return SummarizeResult(
@@ -1846,7 +1888,7 @@ class ClipService:
                 raise UnknownResource(msg)
             cap = conn.execute(
                 "SELECT submitted_url FROM captures WHERE resource_id = ?"
-                " ORDER BY captured_at DESC, capture_id LIMIT 1",
+                " ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
                 (resource_id,),
             ).fetchone()
             submitted = cap["submitted_url"] if cap is not None else row["native_id"]
@@ -1901,13 +1943,24 @@ class ClipService:
             return actions_refetch(conn, queue, resource_id, executor=self._fetch_executor())
 
     def regenerate_summary(
-        self, capture_id: str, *, fresh: bool = False, auto: bool = False
+        self,
+        capture_id: str,
+        *,
+        fresh: bool = False,
+        auto: bool = False,
+        claim_job_id: str | None = None,
+        claim_owner: str | None = None,
+        lease_lost: object | None = None,
     ) -> ActionResult:
         """R02-T08 regenerate：只影响该 capture 的派生摘要（fresh=受控
         代际绕过一次；auto=受预算的自动路径，T10 用）。云端授权包裹与
         summarize() 同款（不绕过，P09 教训）。"""
+        from siftark.summarize.llm import provider_is_local_loopback
+
         provider = default_llm_provider(self.policy, transport=self.transport)
-        if isinstance(provider, DeepSeekLlmProvider):
+        if isinstance(provider, DeepSeekLlmProvider) and not provider_is_local_loopback(
+            provider, self.policy
+        ):
             snapshot_cm = permission_scope(
                 PermissionSnapshot(
                     asr=self.policy.permissions_default.asr,
@@ -1918,14 +1971,16 @@ class ClipService:
         else:
             snapshot_cm = nullcontext(None)
         with snapshot_cm, self._session() as (conn, _queue):
-            usage_job = conn.execute(
-                "SELECT job_id FROM jobs WHERE capture_id=? AND kind='summarize' "
-                "ORDER BY created_at DESC, job_id DESC LIMIT 1",
-                (capture_id,),
-            ).fetchone()
-            self.bind_llm_usage(
-                provider, purpose="summary", job_id=usage_job["job_id"] if usage_job else None
-            )
+            if claim_job_id is not None:
+                usage_job_id: str | None = claim_job_id
+            else:
+                usage_job = conn.execute(
+                    "SELECT job_id FROM jobs WHERE capture_id=? AND kind='summarize' "
+                    "ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                    (capture_id,),
+                ).fetchone()
+                usage_job_id = usage_job["job_id"] if usage_job else None
+            self.bind_llm_usage(provider, purpose="summary", job_id=usage_job_id)
             return actions_regenerate(
                 conn,
                 library_root=self.cfg.library_root,
@@ -1934,7 +1989,10 @@ class ClipService:
                 policy=self.policy,
                 fresh=fresh,
                 auto=auto,
-                request_gate=self._check_agent_cloud_permission,
+                request_gate=lambda: self._check_agent_cloud_permission(provider),
+                claim_job_id=claim_job_id,
+                claim_owner=claim_owner,
+                lease_lost=lease_lost,
             )
 
     # ------------------------------------------------------------------- search
@@ -2087,7 +2145,9 @@ class ClipService:
             try:
                 llm = default_llm_provider(self.policy, transport=self.transport)
                 if isinstance(llm, DeepSeekLlmProvider):
-                    if not self.policy.permissions_default.cloud_processing:
+                    if self._llm_is_local(self.policy):
+                        llm_note = "default(local_openai)"
+                    elif not self.policy.permissions_default.cloud_processing:
                         # 未授权即降级（与构造失败同语义），不进入调用
                         llm = None
                         llm_note = "degraded(cloud_processing not granted)"
@@ -2154,7 +2214,7 @@ class ClipService:
                 raise UnknownResource(f"资源不存在: {resource_id}")
             capture = conn.execute(
                 "SELECT capture_id, resolved_page_url, submitted_url FROM captures "
-                "WHERE resource_id=? ORDER BY captured_at DESC, capture_id LIMIT 1",
+                "WHERE resource_id=? ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
                 (resource_id,),
             ).fetchone()
             if capture is None:

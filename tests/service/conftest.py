@@ -24,8 +24,8 @@ FIXTURES_DIR = Path(__file__).parent.parent / "adapters" / "fixtures"
 #: 正常文章页的 URL（canonical 形态 = resources.native_id）
 ARTICLE_URL = "https://blog.example.com/posts/local-first-library"
 
-#: 假 DNS 解析结果：TEST-NET-3（203.0.113.0/24，公网保留段，绝不命中内网清单）
-_PUBLIC_ADDR = ["203.0.113.10"]
+#: 假 DNS 解析结果（公网 IP，绝不命中内网/保留段清单）
+_PUBLIC_ADDR = ["93.184.216.34"]
 
 
 @pytest.fixture

@@ -36,6 +36,10 @@ pub fn is_valid_embed_rule(rule: &EmbedRule) -> bool {
         || host.ends_with('.')
         || host.starts_with('-')
         || host.ends_with('-')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.to_ascii_lowercase().ends_with(".local")
         || !host.bytes().all(|b| {
             b.is_ascii_lowercase()
                 || b.is_ascii_uppercase()
@@ -84,8 +88,15 @@ pub fn build_embed_url(
             if !is_valid_query_param(param) {
                 return None;
             }
-            let sep = if u.contains('?') { '&' } else { '?' };
-            u.push_str(&format!("{sep}{param}={secs}"));
+            let (main, frag) = match u.split_once('#') {
+                Some((m, f)) => (m, Some(f)),
+                None => (u.as_str(), None),
+            };
+            let sep = if main.contains('?') { '&' } else { '?' };
+            u = match frag {
+                Some(f) => format!("{main}{sep}{param}={secs}#{f}"),
+                None => format!("{main}{sep}{param}={secs}"),
+            };
         }
         u
     };

@@ -110,6 +110,7 @@ def _insert_article(
     part_id: str | None,
     library_root: Path,
     section: PurePosixPath,
+    manage_tx: bool = True,
 ) -> RegisteredArticle:
     """单事务写入一篇：resources + captures + artifacts + documents。
 
@@ -128,10 +129,11 @@ def _insert_article(
     captured_at = _leading_date(meta.archived_date) or _utc_now_iso()
     published_at = _leading_date(meta.published_raw)
 
-    if conn.in_transaction:
-        msg = "连接已有未决事务；先 COMMIT/ROLLBACK 再执行回填登记"
-        raise RuntimeError(msg)
-    conn.execute("BEGIN")
+    if manage_tx:
+        if conn.in_transaction:
+            msg = "连接已有未决事务；先 COMMIT/ROLLBACK 再执行回填登记"
+            raise RuntimeError(msg)
+        conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(
             "INSERT INTO resources "
@@ -190,9 +192,11 @@ def _insert_article(
                 "VALUES (?, ?, ?, NULL, NULL, ?)",
                 (new_ulid(), capture_id, order, paragraph),
             )
-        conn.commit()
+        if manage_tx:
+            conn.commit()
     except BaseException:
-        conn.rollback()
+        if manage_tx:
+            conn.rollback()
         raise
     return RegisteredArticle(filename=filename, resource_id=resource_id, capture_id=capture_id)
 
@@ -252,17 +256,22 @@ def backfill_articles(
             continue
         platform, native_id, part_id = identity.identity.dedup_key()
 
-        existing = conn.execute(
-            "SELECT resource_id FROM resources "
-            "WHERE platform=? AND native_id=? AND part_id IS ?",
-            (platform, native_id, part_id),
-        ).fetchone()
-        if existing is not None:
-            skipped.append(f"{filename}:{existing['resource_id']}")
-            continue
+        owns_tx = not conn.in_transaction
+        if owns_tx:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                "SELECT resource_id FROM resources "
+                "WHERE platform=? AND native_id=? AND part_id IS ?",
+                (platform, native_id, part_id),
+            ).fetchone()
+            if existing is not None:
+                if owns_tx:
+                    conn.rollback()
+                skipped.append(f"{filename}:{existing['resource_id']}")
+                continue
 
-        registered.append(
-            _insert_article(
+            item = _insert_article(
                 conn,
                 filename=filename,
                 meta=meta,
@@ -273,8 +282,27 @@ def backfill_articles(
                 part_id=part_id,
                 library_root=root,
                 section=section,
+                manage_tx=False,
             )
-        )
+            if owns_tx:
+                conn.commit()
+        except sqlite3.IntegrityError:
+            if owns_tx:
+                conn.rollback()
+            existing = conn.execute(
+                "SELECT resource_id FROM resources "
+                "WHERE platform=? AND native_id=? AND part_id IS ?",
+                (platform, native_id, part_id),
+            ).fetchone()
+            if existing is not None:
+                skipped.append(f"{filename}:{existing['resource_id']}")
+                continue
+            raise
+        except BaseException:
+            if owns_tx:
+                conn.rollback()
+            raise
+        registered.append(item)
     return BackfillReport(
         registered=tuple(registered), failures=tuple(failures), skipped=tuple(skipped)
     )

@@ -11,6 +11,71 @@ const coreEmptyPrefixKeys = [
   "access[_-]?token", "api[_-]?key", "access[_-]?key", "secret", "password",
 ];
 
+const benignColonWords = new Set([
+  "string", "number", "boolean", "bool", "int", "float", "str", "bytes",
+  "null", "none", "undefined", "void", "never", "unknown", "any", "object",
+  "symbol", "bigint", "char", "array", "record", "promise", "optional",
+  "required", "readonly", "function", "true", "false",
+  "foo", "bar", "baz", "redacted", "todo", "tbd", "na",
+]);
+const basicCandidateRe = /(?<![A-Za-z0-9_])basic\s+([A-Za-z0-9+/_-]{4,}={0,2})(?![A-Za-z0-9+/_=-])/gi;
+const basicStrictB64Re = /^[A-Za-z0-9+/_-]{4,}={0,2}$/;
+const basicLongAuthRe = /^(?=[A-Za-z0-9+/_-]{12,}={0,2}$)(?:(?=[A-Za-z0-9+/_=-]*[0-9+/=])|(?=[A-Za-z0-9+/_]+[A-Z])(?=[A-Za-z0-9+/_]*[a-z]))[A-Za-z0-9+/_-]{12,}={0,2}$/;
+
+function isValidShortBasicToken(token) {
+  if (!basicStrictB64Re.test(token)) return false;
+  const rem = token.length % 4;
+  if (rem === 1 || ((rem === 2 || rem === 3) && token.includes("="))) return false;
+  const padded = token + "=".repeat((4 - rem) % 4);
+  const normalized = padded.replace(/-/g, "+").replace(/_/g, "/");
+  try {
+    const bin = atob(normalized);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const decoded = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+    const colon = decoded.indexOf(":");
+    if (colon <= 0 || colon === decoded.length - 1) return false;
+    for (let i = 0; i < decoded.length; i++) {
+      const code = decoded.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasBasicAuth(text) {
+  if (typeof text !== "string" || !/basic/i.test(text)) return false;
+  basicCandidateRe.lastIndex = 0;
+  for (const match of text.matchAll(basicCandidateRe)) {
+    const token = match[1];
+    if (basicLongAuthRe.test(token) || isValidShortBasicToken(token)) return true;
+  }
+  return false;
+}
+
+function redactBasicAuth(text) {
+  if (typeof text !== "string" || !/basic/i.test(text)) return text;
+  basicCandidateRe.lastIndex = 0;
+  return text.replace(basicCandidateRe, (full, token) =>
+    (basicLongAuthRe.test(token) || isValidShortBasicToken(token)) ? "<redacted>" : full
+  );
+}
+
+function isBenignColonValue(rawVal) {
+  if (!rawVal) return true;
+  if (rawVal.startsWith('"') || rawVal.startsWith("'") ||
+      rawVal.startsWith('\\"') || rawVal.startsWith("\\'")) {
+    return false;
+  }
+  const trimmed = rawVal.replace(/[;,|})?]+$/, "");
+  if (!trimmed) return true;
+  if (/^(?:<[^>]{1,32}>|\.{3})$/.test(trimmed)) return true;
+  const bare = trimmed.replace(/\[\]$/, "").toLowerCase();
+  return benignColonWords.has(bare);
+}
+
 let cachedKeysSig = null;
 let cachedMatchers = null;
 
@@ -19,25 +84,21 @@ function getUnsafeMatchers() {
   const sig = extra.join("|");
   if (cachedMatchers && cachedKeysSig === sig) return cachedMatchers;
   const escapedExtra = extra.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const allUnsafe = [...coreUnsafeKeys, ...escapedExtra].join("|");
   const allAssign = [...coreUnsafeKeys, ...coreAssignmentExtra, ...escapedExtra].join("|");
   const allPrefix = [...coreEmptyPrefixKeys, ...escapedExtra].join("|");
+  const headerKeys = "set-cookie|cookie|authorization";
   cachedKeysSig = sig;
   cachedMatchers = {
-    unsafe: new RegExp(
-      `(?:\\b(?:${allUnsafe})\\s*[:=]\\s*\\S|\\b(?:sk-[\\w-]{16,}|gh[pousr]_[\\w-]{20,}|bearer\\s+[A-Za-z0-9._+/=~-]{8,}|eyJ[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,})|set-cookie|\\0)`,
-      "i",
-    ),
-    unsafeEmptyPrefix: new RegExp(
-      `(?:(?:\\b(?:token)|(?:${allPrefix}))\\s*=|authorization\\s*:|set-cookie)`,
-      "i",
-    ),
-    unsafeHeader: /\b(?:set-cookie|cookie|authorization)\s*:\s*[^\r\n]+/gi,
+    unsafeHeader: new RegExp(`\\b(?:${headerKeys})\\s*:\\s*[^\\r\\n]+`, "gi"),
     unsafeAssignment: new RegExp(
-      `(?<![A-Za-z0-9_])(?:${allAssign})\\s*[:=]\\s*(?:(?:bearer|basic)\\s+)?(?:\\\\"(?:\\\\.|[^"\\\\])*\\\\"|\\\\'(?:\\\\.|[^'\\\\])*\\\\'|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;<>&"'，。；！？、]+)`,
+      `(?<![A-Za-z0-9_])(${allAssign})\\s*([:=])\\s*(?:(?:bearer|basic)\\s+)?(\\\\"(?:\\\\.|[^"\\\\])*\\\\"|\\\\'(?:\\\\.|[^'\\\\])*\\\\'|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,;<>&"'，。；！？、]+)`,
       "gi",
     ),
     unsafeToken: /\b(?:sk-[\w-]{16,}|gh[pousr]_[\w-]{20,}|bearer\s+[A-Za-z0-9._+/=~-]{8,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})/gi,
+    unsafeEmptyPrefix: new RegExp(
+      `(?:(?:\\b(?:token)|(?:${allPrefix}))\\s*=|authorization\\s*:|set-cookie|\\0)`,
+      "gi",
+    ),
     unsafePrefix: new RegExp(
       `(?:(?:\\b(?:token)|(?:${allPrefix}))\\s*=|authorization\\s*:|set-cookie)`,
       "gi",
@@ -57,9 +118,29 @@ function decode2(s) {
   const d1 = safeDecodeOnce(s);
   return [d1, safeDecodeOnce(d1)];
 }
+function hasUnsafeAssignment(text, matchers) {
+  matchers.unsafeAssignment.lastIndex = 0;
+  for (const m of text.matchAll(matchers.unsafeAssignment)) {
+    const key = m[1].toLowerCase();
+    const sep = m[2];
+    const val = m[3];
+    if (sep === "=" || key === "authorization" || key === "cookie") return true;
+    if (!isBenignColonValue(val)) return true;
+  }
+  return false;
+}
 function hasPlainUnsafe(text) {
-  const {unsafe, unsafeEmptyPrefix} = getUnsafeMatchers();
-  return unsafe.test(text) || unsafeEmptyPrefix.test(text);
+  const matchers = getUnsafeMatchers();
+  matchers.unsafeHeader.lastIndex = 0;
+  matchers.unsafeToken.lastIndex = 0;
+  matchers.unsafeEmptyPrefix.lastIndex = 0;
+  return (
+    matchers.unsafeHeader.test(text) ||
+    matchers.unsafeToken.test(text) ||
+    matchers.unsafeEmptyPrefix.test(text) ||
+    hasUnsafeAssignment(text, matchers) ||
+    hasBasicAuth(text)
+  );
 }
 function hasEncodedUnsafe(text) {
   if (!text.includes("%")) return false;
@@ -72,14 +153,40 @@ function hasEncodedUnsafe(text) {
 function hasUnsafe(text) {
   return hasPlainUnsafe(text) || hasEncodedUnsafe(text);
 }
-const tildePath = /(?<![A-Za-z0-9_~])~[^\s'"<>()\[\]]*/;
+const tildeHomePath = /(?<![A-Za-z0-9_~])~(?:[/\\]|(?:[A-Za-z0-9._-]+\/\.[^\s'"<>()\[\]]*))/;
 const bidiControl = /[\u202a-\u202e\u2066-\u2069]/;
 const maxBytes = 768 * 1024;
 const maxRawPngTotal = 288 * 1024;
 
+function hasUnsafeTilde(text) {
+  return tildeHomePath.test(text);
+}
+
 export function canonicalizeClipUrl(input) {
   if (typeof input !== "string" || !input) return input;
   return canonicalizeWithCollectors(input);
+}
+
+export function samePageUrl(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const ca = canonicalizeClipUrl(a);
+  const cb = canonicalizeClipUrl(b);
+  if (ca === cb) return true;
+  try {
+    const ua = new URL(ca);
+    const ub = new URL(cb);
+    ua.hash = "";
+    ub.hash = "";
+    const normPath = p => p.replace(/\/+$/, "") || "/";
+    const normQuery = params => [...params.entries()].sort((x, y) =>
+      x[0] === y[0] ? x[1].localeCompare(y[1]) : x[0].localeCompare(y[0])
+    ).map(([k, v]) => `${k}=${v}`).join("&");
+    return ua.origin === ub.origin &&
+      normPath(ua.pathname) === normPath(ub.pathname) &&
+      normQuery(ua.searchParams) === normQuery(ub.searchParams);
+  } catch {
+    return false;
+  }
 }
 
 export function allowedUrl(input) {
@@ -94,11 +201,11 @@ export function allowedUrl(input) {
     for (const [key, value] of url.searchParams) {
       const assignment = key + "=" + (value || "_");
       if (hasUnsafe(assignment) || (/%[0-9a-f]{2}/i.test(assignment) &&
-          hasUnsafe(decodeURIComponent(assignment)))) return false;
+          hasUnsafe(safeDecodeOnce(assignment)))) return false;
     }
-    if (tildePath.test(input) || bidiControl.test(input)) return false;
-    const decoded = decodeURIComponent(input);
-    if (tildePath.test(decoded) || bidiControl.test(decoded)) return false;
+    if (hasUnsafeTilde(input) || bidiControl.test(input)) return false;
+    const decoded = safeDecodeOnce(input);
+    if (hasUnsafeTilde(decoded) || bidiControl.test(decoded)) return false;
     return !hasUnsafe(input) && !hasUnsafe(decoded);
   } catch { return false; }
 }
@@ -189,8 +296,10 @@ function richPayload(item) {
       text: q.text.slice(0, 30000),
     };
   }
+  const rawReplies = Array.isArray(snapshot.replies) ? snapshot.replies : [];
+  if (rawReplies.length > 40) packet.truncated = true;
   const replyIds = new Set();
-  for (const r of (snapshot.replies || []).slice(0, 40)) {
+  for (const r of rawReplies.slice(0, 40)) {
     const rParts = statusParts(r?.url || "");
     if (!rParts || !tweetIdRe.test(r.id || "") || r.id === main.id || replyIds.has(r.id) ||
         rParts.id !== r.id || !handleRe.test(r.handle || "") ||
@@ -204,8 +313,10 @@ function richPayload(item) {
       author_name: (r.author_name || "").slice(0, 120), text: r.text.slice(0, 12000),
     });
   }
+  const rawComments = Array.isArray(snapshot.comments) ? snapshot.comments : [];
+  if (rawComments.length > 60) packet.truncated = true;
   const commentIds = new Set();
-  for (const c of (snapshot.comments || []).slice(0, 60)) {
+  for (const c of rawComments.slice(0, 60)) {
     const cParts = statusParts(c?.url || "");
     if (!cParts || !tweetIdRe.test(c.id || "") || c.id === main.id || replyIds.has(c.id) ||
         commentIds.has(c.id) || cParts.id !== c.id || !handleRe.test(c.handle || "") ||
@@ -219,8 +330,10 @@ function richPayload(item) {
     });
   }
   const owners = new Set([main.id, ...replyIds, ...(packet.quote?.id ? [packet.quote.id] : [])]);
+  const rawMedia = Array.isArray(snapshot.media) ? snapshot.media : [];
+  if (rawMedia.length > 24) packet.truncated = true;
   let avatarSeen = false;
-  for (const m of (snapshot.media || []).slice(0, 24)) {
+  for (const m of rawMedia.slice(0, 24)) {
     if (!m || !allowedXMediaUrl(m.url) || !["photo", "video_poster", "avatar"].includes(m.role)) continue;
     if (m.role === "avatar") {
       if (avatarSeen || m.owner !== main.id || !new URL(m.url).pathname.startsWith("/profile_images/")) continue;
@@ -258,15 +371,33 @@ function sanitizeBlockText(raw) {
     const [d1, d2] = decode2(g1);
     return (hasPlainUnsafe(d1) || hasPlainUnsafe(d2)) ? "<redacted>" : match;
   });
-  const cleaned = encodedCleaned
+  const afterAssign = encodedCleaned
     .replace(unsafeHeader, "<redacted>")
-    .replace(unsafeAssignment, "<redacted>")
+    .replace(unsafeAssignment, (full, key, sep, val) => {
+      const k = key.toLowerCase();
+      if (sep === "=" || k === "authorization" || k === "cookie" || !isBenignColonValue(val)) {
+        return "<redacted>";
+      }
+      return full;
+    })
     .replace(unsafeToken, "<redacted>")
     .replace(unsafePrefix, "<redacted>");
+  const cleaned = redactBasicAuth(afterAssign);
   if (hasUnsafe(cleaned) || !cleaned.replace(/<redacted>/g, "").trim()) {
     return {ok: false, text: ""};
   }
   return {ok: true, text: cleaned};
+}
+
+function truncateCleanly(text, maxLen) {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const tag = "<redacted>";
+  const lastOpen = text.lastIndexOf("<", end - 1);
+  if (lastOpen >= 0 && lastOpen + tag.length > end && text.startsWith(tag, lastOpen)) {
+    end = lastOpen;
+  }
+  return text.slice(0, end);
 }
 
 function richPagePayload(item) {
@@ -310,8 +441,14 @@ function richPagePayload(item) {
       }
       text = res.text;
     }
+    if (totalText + text.length > 120000) {
+      const remaining = 120000 - totalText;
+      truncated = true;
+      if (remaining <= 0) break;
+      text = truncateCleanly(text, remaining);
+      if (!text.trim() || hasUnsafe(text)) break;
+    }
     totalText += text.length;
-    if (totalText > 120000) return {error: "too_long"};
     const row = {type: b.type, text};
     if (b.type === "heading" && Number.isInteger(b.level) && b.level >= 1 && b.level <= 6) {
       row.level = b.level;
@@ -323,15 +460,19 @@ function richPagePayload(item) {
   let remoteCount = 0;
   let chartCount = 0;
   let rawPngTotal = 0;
-  for (const m of (Array.isArray(media) ? media : []).slice(0, 64)) {
+  const rawMedia = Array.isArray(media) ? media : [];
+  if (rawMedia.length > 64) truncated = true;
+  for (const m of rawMedia.slice(0, 64)) {
     if (!m || !Number.isInteger(m.ordinal) || m.ordinal < 1 || m.ordinal > 64) continue;
     if (m.role === "remote_image") {
       if (remoteCount >= 48) {
-        cleanUnavailable.push({ordinal: m.ordinal, reason: "budget_exceeded"});
+        if (cleanUnavailable.length < 128) cleanUnavailable.push({ordinal: m.ordinal, reason: "budget_exceeded"});
+        else truncated = true;
         continue;
       }
       if (typeof m.url !== "string" || m.url.length > 2048 || !allowedUrl(m.url)) {
-        cleanUnavailable.push({ordinal: m.ordinal, reason: "filtered"});
+        if (cleanUnavailable.length < 128) cleanUnavailable.push({ordinal: m.ordinal, reason: "filtered"});
+        else truncated = true;
         continue;
       }
       const alt = typeof m.alt === "string" && !hasUnsafe(m.alt) ? m.alt.slice(0, 200) : "";
@@ -340,7 +481,8 @@ function richPagePayload(item) {
     } else if (m.role === "chart") {
       const size = rawB64Bytes(m.png_b64);
       if (size <= 0 || chartCount >= 6 || rawPngTotal + size > maxRawPngTotal) {
-        cleanUnavailable.push({ordinal: m.ordinal, reason: "budget_exceeded"});
+        if (cleanUnavailable.length < 128) cleanUnavailable.push({ordinal: m.ordinal, reason: "budget_exceeded"});
+        else truncated = true;
         continue;
       }
       const alt = typeof m.alt === "string" && !hasUnsafe(m.alt) ? m.alt.slice(0, 200) : "";
@@ -349,7 +491,13 @@ function richPagePayload(item) {
       rawPngTotal += size;
     }
   }
-  for (const u of (Array.isArray(unavailable) ? unavailable : []).slice(0, 64)) {
+  const rawUnavailable = Array.isArray(unavailable) ? unavailable : [];
+  const unavailCap = 128;
+  for (const u of rawUnavailable) {
+    if (cleanUnavailable.length >= unavailCap) {
+      truncated = true;
+      break;
+    }
     if (!u || !Number.isInteger(u.ordinal) || u.ordinal < 1 || u.ordinal > 64) continue;
     const reason = typeof u.reason === "string" ? u.reason.replace(/[^a-z0-9_:-]/gi, "").slice(0, 40) : "render_failed";
     cleanUnavailable.push({ordinal: u.ordinal, reason: reason || "render_failed"});

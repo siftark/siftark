@@ -26,7 +26,30 @@ impl Desk {
     pub(super) fn receive(&mut self, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
         if reply.id == 0 {
             if let Some(message) = reply.error {
-                self.page = Page::Error(message);
+                if let Some(meta) = reply.data.as_ref()
+                    && meta["upgrade_required"].as_bool() == Some(true)
+                    && let Some(root) = meta["library_root"].as_str().filter(|s| !s.is_empty())
+                {
+                    let from_v = meta["from_version"].as_u64().unwrap_or(0) as u32;
+                    let to_v = meta["to_version"].as_u64().unwrap_or(0) as u32;
+                    let sample = self.sample || meta["sample"].as_bool().unwrap_or(false);
+                    let persist_config =
+                        !sample && meta["persist_config"].as_bool().unwrap_or(false);
+                    self.upgrade_target = Some(UpgradeTarget {
+                        root: PathBuf::from(root),
+                        from_version: from_v,
+                        to_version: to_v,
+                        persist_config,
+                        sample,
+                    });
+                }
+                let fatal_boot = matches!(self.page, Page::Loading)
+                    && (message.contains("版本") || message.contains("独立"));
+                if fatal_boot {
+                    self.page = Page::Error(message);
+                } else {
+                    self.notice = Some(message);
+                }
                 cx.notify();
             }
             return;
@@ -75,8 +98,20 @@ impl Desk {
                     self.ai_action(AiAction::Tab(tab), window, cx);
                     self.notice = Some(error);
                 }
-                Pending::DownloadEmbeddings => {
+                Pending::DownloadEmbeddings | Pending::ReindexEmbeddings => {
                     self.downloading_embeddings = false;
+                    self.notice = Some(error);
+                }
+                Pending::OpenSampleVault => {
+                    self.sample_partial_error =
+                        error.contains("未完成") || error.contains("已有其他内容");
+                    self.notice = Some(error);
+                }
+                Pending::BackupCreate | Pending::BackupVerify | Pending::BackupRestore => {
+                    self.backup_status = Some(error.clone());
+                    self.notice = Some(error);
+                }
+                Pending::TxEndpointSave => {
                     self.notice = Some(error);
                 }
                 _ => self.notice = Some(error),
@@ -100,13 +135,23 @@ impl Desk {
             }
             Pending::Nav => match serde_json::from_value::<Nav>(data) {
                 Ok(nav) => {
+                    let prev_pending = self.nav.pending_actions_count;
                     self.player
                         .borrow_mut()
                         .set_embed_rules(nav.features.embed_rules.clone());
                     if !nav.features.vault_enabled {
                         self.ai.x_vault = false;
                     }
+                    let new_pending = nav.pending_actions_count;
                     self.nav = nav;
+                    if !self.sample
+                        && new_pending > prev_pending
+                        && !matches!(self.route, Route::Activity(_))
+                    {
+                        self.notice = Some(format!(
+                            "有 {new_pending} 项操作等待确认，点击左侧「整理进度」处理。"
+                        ));
+                    }
                     self.apply_appearance(window, cx);
                 }
                 Err(_) => self.notice = Some(invalid.into()),
@@ -117,6 +162,7 @@ impl Desk {
                         .as_str()
                         .unwrap_or("已打开内置示例库，可随时返回你的资料库。")
                         .to_owned();
+                    self.sample_partial_error = false;
                     self.in_session_sample = true;
                     self.reconnect_bridge(true, Some(PathBuf::from(root)), window, cx);
                     self.notice = Some(msg);
@@ -125,6 +171,31 @@ impl Desk {
                 }
             }
             Pending::SetLibraryRoot(chosen_dir) => {
+                if data["upgrade_required"].as_bool() == Some(true) {
+                    let target = data["library_root"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or(chosen_dir);
+                    let from_v = data["from_version"].as_u64().unwrap_or(0) as u32;
+                    let to_v = data["to_version"].as_u64().unwrap_or(0) as u32;
+                    let sample = data["sample"].as_bool().unwrap_or(false);
+                    let persist_config =
+                        !sample && data["persist_config"].as_bool().unwrap_or(true);
+                    let msg = data["message"]
+                        .as_str()
+                        .unwrap_or("目标资料库需要备份并升级后再切换。")
+                        .to_owned();
+                    self.upgrade_target = Some(UpgradeTarget {
+                        root: target,
+                        from_version: from_v,
+                        to_version: to_v,
+                        persist_config,
+                        sample,
+                    });
+                    self.page = Page::Error(msg);
+                    return;
+                }
                 let target = data["library_root"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -150,31 +221,101 @@ impl Desk {
                     self.notice = Some(invalid.into());
                 }
             }
-            Pending::EmbeddingStatus | Pending::DownloadEmbeddings => {
-                self.downloading_embeddings = false;
+            Pending::EmbeddingStatus
+            | Pending::EmbeddingPoll
+            | Pending::DownloadEmbeddings
+            | Pending::CancelEmbeddings
+            | Pending::ReindexEmbeddings => {
                 if let Ok(status) = serde_json::from_value::<EmbeddingStatus>(data) {
-                    if matches!(purpose, Pending::DownloadEmbeddings) && !status.message.is_empty()
-                    {
-                        self.notice = Some(status.message.clone());
+                    let was_active = self.downloading_embeddings;
+                    self.downloading_embeddings = status.job.active;
+                    if status.job.active {
+                        self.schedule_embedding_poll(cx);
+                    } else {
+                        self.embedding_poll = None;
+                        if (was_active
+                            || matches!(
+                                purpose,
+                                Pending::DownloadEmbeddings
+                                    | Pending::CancelEmbeddings
+                                    | Pending::ReindexEmbeddings
+                            ))
+                            && !status.job.message.is_empty()
+                        {
+                            self.notice = Some(status.job.message.clone());
+                        }
                     }
                     self.embedding_status = Some(status);
                 } else {
+                    self.downloading_embeddings = false;
                     self.notice = Some(invalid.into());
                 }
             }
-            Pending::TxSettings | Pending::TxSave => {
+            Pending::TxSettings | Pending::TxSave | Pending::TxEndpointSave => {
                 if let Ok(cfg) = serde_json::from_value::<TranscriptionSettings>(data) {
                     if matches!(purpose, Pending::TxSave) {
+                        self.tx_dirty = false;
                         self.notice = Some(if cfg.enabled {
                             "自动本地转写设置已保存（仅对之后新增的视频生效）。".into()
                         } else {
                             "转写设置已保存，自动本地转写保持关闭。".into()
                         });
+                    } else if matches!(purpose, Pending::TxEndpointSave) {
+                        self.tx_dirty = false;
+                        self.tx_key_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        self.notice = Some("转写服务地址已保存。".into());
                     }
-                    self.tx_settings = Some(cfg);
+                    if !self.tx_dirty || !matches!(purpose, Pending::TxSettings) {
+                        let ep = cfg.endpoint.clone();
+                        self.tx_endpoint_input
+                            .update(cx, |i, cx| i.set_value(ep, window, cx));
+                        self.tx_settings = Some(cfg);
+                    }
                 } else {
                     self.notice = Some(invalid.into());
                 }
+            }
+            Pending::SearchSettings | Pending::SearchSettingsSave => {
+                if let Ok(cfg) = serde_json::from_value::<SearchSettings>(data) {
+                    self.search_provider = cfg.provider.clone();
+                    let s_url = cfg.searxng_url.clone();
+                    self.search_url_input
+                        .update(cx, |i, cx| i.set_value(s_url, window, cx));
+                    if matches!(purpose, Pending::SearchSettingsSave) {
+                        self.search_key_input
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        self.notice = Some("搜索设置已保存。".into());
+                    }
+                    self.search_settings = Some(cfg);
+                } else {
+                    self.notice = Some(invalid.into());
+                }
+            }
+            Pending::BackupCreate => {
+                let msg = data["message"]
+                    .as_str()
+                    .unwrap_or("已完成本地备份。")
+                    .to_owned();
+                self.last_backup_dir = data["path"].as_str().map(PathBuf::from);
+                self.backup_status = Some(msg.clone());
+                self.notice = Some(msg);
+            }
+            Pending::BackupVerify => {
+                let msg = data["message"]
+                    .as_str()
+                    .unwrap_or("备份校验完成。")
+                    .to_owned();
+                self.backup_status = Some(msg.clone());
+                self.notice = Some(msg);
+            }
+            Pending::BackupRestore => {
+                let msg = data["message"]
+                    .as_str()
+                    .unwrap_or("已恢复到新目录。")
+                    .to_owned();
+                self.backup_status = Some(msg.clone());
+                self.notice = Some(msg);
             }
             Pending::TxProbe => {
                 if let Ok(probe) = serde_json::from_value::<LocalAsrProbe>(data) {
@@ -426,13 +567,13 @@ impl Desk {
                                         cx,
                                     );
                                 }
-                                self.load_split_article(target, None, false);
+                                self.load_split_article(target, None, false, false);
                             } else if matches!(
                                 self.split_article,
                                 SplitDetail::Idle | SplitDetail::Error(_)
                             ) {
                                 let cursor = self.split_cursor.clone();
-                                self.load_split_article(target, cursor, true);
+                                self.load_split_article(target, cursor, true, false);
                             }
                         } else {
                             let target = Target {
@@ -456,7 +597,7 @@ impl Desk {
                                     cx,
                                 );
                             }
-                            self.load_split_article(target, None, false);
+                            self.load_split_article(target, None, false, false);
                         }
                     } else {
                         self.reset_note_for_target(window, cx);
@@ -517,6 +658,16 @@ impl Desk {
                 self.refresh_nav();
                 self.address.update(cx, |i, cx| i.set_value("", window, cx));
                 self.purpose.update(cx, |i, cx| i.set_value("", window, cx));
+                if let Some(next_file) = self.drop_queue.first().cloned() {
+                    self.drop_queue.remove(0);
+                    self.file = Some(next_file);
+                    let remaining = self.drop_queue.len();
+                    let saved_msg = data["message"].as_str().unwrap_or("已保存。");
+                    self.notice = Some(format!(
+                        "{saved_msg} 已载入下一份文件（队列还剩 {remaining} 份）。"
+                    ));
+                    return;
+                }
                 self.file = None;
                 self.intent = if self.sample { "site_entry" } else { "page" };
                 if self.epoch == epoch
@@ -553,8 +704,54 @@ impl Desk {
                 if op == "save_limits" {
                     self.limit_edits = None;
                 }
-                if matches!(op, "confirm_action" | "reject_action" | "cancel_action") {
-                    self.tx_confirm_open = false;
+                if op == "save_model_price" {
+                    self.editing_price = None;
+                    self.price_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.price_output
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    self.price_cache
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                if op == "update_note" {
+                    self.editing_note_id = None;
+                    self.note_edit
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                if op == "rename_topic" {
+                    self.renaming_topic_id = None;
+                    self.topic_rename_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                if op == "delete_topic"
+                    && let Some(deleted) = data["id"].as_str()
+                    && self.route.topic() == Some(deleted)
+                {
+                    self.go(Route::home(), window, cx);
+                }
+                if op == "remove_resource"
+                    && let Some(rid) = data["id"].as_str()
+                {
+                    let label = self
+                        .active_article()
+                        .filter(|a| a.id == rid)
+                        .map(|a| a.title.clone())
+                        .unwrap_or_else(|| "已移出收藏".into());
+                    self.removed_resources.push((rid.to_owned(), label));
+                    if self.removed_resources.len() > 8 {
+                        self.removed_resources.remove(0);
+                    }
+                    if matches!(self.route, Route::Read(..)) {
+                        self.go(Route::home(), window, cx);
+                    }
+                }
+                if op == "restore_resource"
+                    && let Some(rid) = data["id"].as_str()
+                {
+                    self.removed_resources.retain(|(id, _)| id != rid);
+                }
+                if matches!(op, "delete_provider" | "delete_model") {
+                    self.ai.editor = None;
                 }
                 self.refresh_nav();
                 if self.epoch == epoch {

@@ -37,7 +37,9 @@ def _setup(tmp_path):
     [
         ("https://github.com/owner/repo", ("owner", "repo")),
         ("https://github.com/owner/repo/", ("owner", "repo")),
-        ("https://github.com/owner/repo?tab=readme", None),
+        ("https://github.com/owner/repo?tab=readme", ("owner", "repo")),
+        ("https://github.com/owner/repo?tab=readme-ov-file", ("owner", "repo")),
+        ("https://github.com/owner/repo.git", ("owner", "repo")),
         ("https://github.com/owner/repo/issues/1", None),
         ("https://github.com/owner/repo/blob/main/README.md", None),
         ("https://github.com/topics/rust", None),
@@ -523,4 +525,114 @@ def test_github_blockers_b1_b3_b4_b5_b6(tmp_path, monkeypatch):
     assert o_sym is not None and o_sym.state is JobState.RETRYABLE_FAILURE
     after_journals = set(pending_dir.iterdir()) if pending_dir.exists() else set()
     assert after_journals == before_journals
+    conn.close()
+
+
+def test_github_regressions_redirects_dotfiles_tables_html_imgs_and_badges(tmp_path):
+    """ADAPT-BUG-04, 10, 12, 28 regressions."""
+    import io
+
+    from PIL import Image
+
+    from siftark.adapters.web.github import _parse_html_fallback
+
+    # ADAPT-BUG-10: ./.github/logo.png keeps leading dot; ./..//foo.png stays untouched
+    rw = rewrite_readme_relative_urls(
+        "![logo](./.github/logo.png)\n![esc](./..//foo.png)\n",
+        owner="acme",
+        repo="demo",
+        branch="main",
+    )
+    assert "https://raw.githubusercontent.com/acme/demo/main/.github/logo.png" in rw
+    assert "![esc](./..//foo.png)" in rw
+
+    # ADAPT-BUG-12: HTML fallback keeps <table> and <ol>
+    fb_html = (
+        '<html><body><article class="markdown-body">'
+        "<h1>T</h1><ol><li>One</li><li>Two</li></ol>"
+        "<table><tr><th>K</th><th>V</th></tr><tr><td>a</td><td>b</td></tr></table>"
+        "</article></body></html>"
+    )
+    _prof, fb_md = _parse_html_fallback(fb_html, owner="acme", repo="demo")
+    assert "1. One" in fb_md and "2. Two" in fb_md
+    assert "| K | V |" in fb_md and "| a | b |" in fb_md
+
+    # ADAPT-BUG-04 + 12 + 28: follow 301 safely, localize raw HTML <img>, ignore SVG badges
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (10, 20, 30)).save(buf, format="PNG")
+    png = buf.getvalue()
+    conn, queue, _policy, guard = _setup(tmp_path)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.github.com" and req.url.path == "/repos/old/demo":
+            return httpx.Response(301, headers={"Location": "https://api.github.com/repos/new/demo"})
+        if req.url.host == "api.github.com" and req.url.path == "/repos/new/demo":
+            return httpx.Response(
+                200, json={"full_name": "new/demo", "default_branch": "main"}
+            )
+        if req.url.host == "api.github.com" and req.url.path == "/repos/old/demo/readme":
+            return httpx.Response(
+                200,
+                text=(
+                    '# Demo\n\n<img src="https://cdn.example.com/pic.png" alt="Pic">\n\n'
+                    "![CI](https://img.shields.io/badge/ci-passing-green.svg)\n"
+                ),
+            )
+        if str(req.url) == "https://cdn.example.com/pic.png":
+            return httpx.Response(200, content=png, headers={"Content-Type": "image/png"})
+        if req.url.host == "img.shields.io":
+            return httpx.Response(
+                200, content=b"<svg></svg>", headers={"Content-Type": "image/svg+xml"}
+            )
+        return httpx.Response(404)
+
+    res = queue.submit(parse("https://github.com/old/demo"))
+    queue.transition(res.job_id, JobState.PROBING)
+    out = capture_github_repo(
+        conn,
+        queue,
+        res.job_id,
+        resource_id=res.resource_id,
+        library_root=tmp_path,
+        fetch_url="https://github.com/old/demo",
+        submitted_url="https://github.com/old/demo",
+        resolved_page_url=None,
+        permissions_json='{"asr":false,"vision":false,"cloud_processing":false}',
+        guard=guard,
+        transport=httpx.MockTransport(handler),
+    )
+    assert out is not None and out.state is JobState.COMPLETED
+    cap = conn.execute(
+        "SELECT coverage_complete, missing FROM captures WHERE capture_id=?",
+        (out.capture_id,),
+    ).fetchone()
+    assert cap["coverage_complete"] == 1
+    assert json.loads(cap["missing"]) == []
+    img_rows = conn.execute(
+        "SELECT COUNT(*) FROM artifacts WHERE capture_id=? AND kind='image'",
+        (out.capture_id,),
+    ).fetchone()[0]
+    assert img_rows == 1  # raw HTML <img> was localized!
+
+    # Redirect to loopback is blocked
+    def evil_redir(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret"})
+
+    r_evil = queue.submit(parse("https://github.com/evil/redir"))
+    queue.transition(r_evil.job_id, JobState.PROBING)
+    o_evil = capture_github_repo(
+        conn,
+        queue,
+        r_evil.job_id,
+        resource_id=r_evil.resource_id,
+        library_root=tmp_path,
+        fetch_url="https://github.com/evil/redir",
+        submitted_url="https://github.com/evil/redir",
+        resolved_page_url=None,
+        permissions_json='{"asr":false,"vision":false,"cloud_processing":false}',
+        guard=guard,
+        transport=httpx.MockTransport(evil_redir),
+    )
+    assert o_evil is not None and o_evil.state is JobState.UNAVAILABLE
+    assert o_evil.error_category == "policy_refused"
     conn.close()

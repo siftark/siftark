@@ -31,7 +31,7 @@ def test_cli_drill_success(library, capsys):
         "verify_offline",
     ]
 
-    backups = list(base.glob("web-clips-backup-*"))
+    backups = list(base.glob("siftark-backup-*"))
     assert len(backups) == 1 and (backups[0] / "catalog.sqlite").is_file()
 
 

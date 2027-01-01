@@ -85,15 +85,129 @@ impl Ui<'_, '_> {
                 active_source.is_none(),
             ))
             .children(self.d.nav.sources.iter().enumerate().map(|(i, s)| {
+                let hide_x = s.id == "x" && s.title == "X";
                 chip(
                     ("source-chip", i).into(),
-                    s.title.clone(),
+                    if hide_x {
+                        String::new()
+                    } else {
+                        s.title.clone()
+                    },
                     Some(s.id.as_str()),
                     active_source == Some(s.id.as_str()),
                 )
             }))
             .into_any_element()
     }
+    fn shelf_combo_filters(&self) -> Div {
+        let p = self.p;
+        let sort_label = match (self.d.shelf_sort, self.d.shelf_order) {
+            ("created", "asc") => "最早收藏",
+            ("captured", "desc") => "最近抓存",
+            ("title", "asc") => "标题 A–Z",
+            _ => "最新收藏",
+        };
+        let next_sort = match (self.d.shelf_sort, self.d.shelf_order) {
+            ("created", "desc") => ("created", "asc"),
+            ("created", "asc") => ("captured", "desc"),
+            ("captured", "desc") => ("title", "asc"),
+            _ => ("created", "desc"),
+        };
+        let chip = |id: &'static str, label: String, active: bool, act: Act| {
+            press(id, act, self.cx)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(22.))
+                .px(px(7.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(if active { p.accent } else { p.line }))
+                .bg(rgb(if active {
+                    if p.dark { p.wash } else { p.paper }
+                } else {
+                    p.soft
+                }))
+                .text_size(px(11.))
+                .text_color(rgb(if active { p.accent } else { p.muted }))
+                .child(label)
+        };
+        row()
+            .gap(px(5.))
+            .flex_wrap()
+            .mb(px(8.))
+            .child(chip(
+                "combo-unread",
+                "仅未读".into(),
+                self.d.shelf_unread,
+                Act::ToggleShelfUnread,
+            ))
+            .child(chip(
+                "combo-pinned",
+                "仅置顶".into(),
+                self.d.shelf_pinned,
+                Act::ToggleShelfPinned,
+            ))
+            .child(chip(
+                "combo-sort",
+                format!("排序：{sort_label}"),
+                self.d.shelf_sort != "created" || self.d.shelf_order != "desc",
+                Act::SetShelfSort(next_sort.0, next_sort.1),
+            ))
+            .when_some(self.d.shelf_tag.as_ref(), |r, t| {
+                r.child(chip(
+                    "combo-tag-clear",
+                    format!("标签：{t} ×"),
+                    true,
+                    Act::SetShelfTag(None),
+                ))
+            })
+    }
+
+    fn search_filter_chips(&self) -> Div {
+        let p = self.p;
+        let rs = self.d.search_read_status;
+        row()
+            .gap(px(5.))
+            .flex_wrap()
+            .mb(px(10.))
+            .child(self.button(
+                "search-filter-all",
+                "全部",
+                Act::SetSearchReadFilter(None),
+                rs.is_none(),
+            ))
+            .child(self.button(
+                "search-filter-unread",
+                "未读",
+                Act::SetSearchReadFilter(Some("unread")),
+                rs == Some("unread"),
+            ))
+            .child(self.button(
+                "search-filter-read",
+                "已读",
+                Act::SetSearchReadFilter(Some("read")),
+                rs == Some("read"),
+            ))
+            .when_some(self.d.search_tag.as_ref(), |r, t| {
+                r.child(self.button(
+                    "search-filter-tag-clear",
+                    format!("标签：{t} ×"),
+                    Act::SetSearchTagFilter(None),
+                    true,
+                ))
+            })
+            .child(fill())
+            .child(
+                press(
+                    "search-settings-link",
+                    Act::OpenSettings(AiTab::General),
+                    self.cx,
+                )
+                .child(type_size(11.5, p.muted).child("搜索与模型设置")),
+            )
+    }
+
     fn magazine_card(&self, i: usize, item: &Entry, split_mode: bool) -> Stateful<Div> {
         let p = self.p;
         let selected = split_mode
@@ -157,6 +271,16 @@ impl Ui<'_, '_> {
             capture: item.capture.clone(),
             doc: None,
         };
+        let truncate_chars = |raw: &str, max_chars: usize| -> String {
+            if raw.chars().count() <= max_chars {
+                return raw.to_owned();
+            }
+            let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+            out.push('…');
+            out
+        };
+        let card_headline = truncate_chars(display_headline, if split_mode { 38 } else { 64 });
+        let card_excerpt = truncate_chars(excerpt_text, if split_mode { 56 } else { 96 });
         let action = if split_mode {
             Act::SelectCard(target)
         } else {
@@ -235,7 +359,7 @@ impl Ui<'_, '_> {
                     .text_color(rgb(p.text))
                     .line_clamp(2)
                     .text_ellipsis()
-                    .child(display_headline.to_owned()),
+                    .child(card_headline),
             )
             .when(!excerpt_text.is_empty(), |e| {
                 e.child(
@@ -244,7 +368,7 @@ impl Ui<'_, '_> {
                         .line_height(px(18.5))
                         .line_clamp(2)
                         .text_ellipsis()
-                        .child(excerpt_text.to_owned()),
+                        .child(card_excerpt),
                 )
             })
             .when_some(item.thumbnail.as_ref(), |e, thumb_path| {
@@ -356,6 +480,14 @@ impl Ui<'_, '_> {
                                 Act::OpenSampleVault,
                                 true,
                             ))
+                            .when(self.d.sample_partial_error, |r| {
+                                r.child(self.button(
+                                    "reset-sample-vault",
+                                    "重置体验库目录",
+                                    Act::ResetSampleVault,
+                                    false,
+                                ))
+                            })
                             .child(self.button(
                                 "empty-collect",
                                 "新建收藏",
@@ -421,6 +553,15 @@ impl Ui<'_, '_> {
                     .child(self.button("collect", "＋ 收藏", Act::Go(Route::Capture), true)),
             )
             .child(self.source_filter_bar(filter, source.as_deref()))
+            .when(
+                self.d.route.topic().is_some()
+                    || self.d.shelf_unread
+                    || self.d.shelf_pinned
+                    || self.d.shelf_sort != "created"
+                    || self.d.shelf_order != "desc"
+                    || self.d.shelf_tag.is_some(),
+                |el| el.child(self.shelf_combo_filters()),
+            )
             .when(l.items.is_empty(), |el| {
                 el.child(self.shelf_empty(filter, source.as_deref()))
             })
@@ -452,6 +593,15 @@ impl Ui<'_, '_> {
                     .child(self.button("collect", "＋  收藏", Act::Go(Route::Capture), true)),
             )
             .child(self.source_filter_bar(filter, source.as_deref()))
+            .when(
+                self.d.route.topic().is_some()
+                    || self.d.shelf_unread
+                    || self.d.shelf_pinned
+                    || self.d.shelf_sort != "created"
+                    || self.d.shelf_order != "desc"
+                    || self.d.shelf_tag.is_some(),
+                |el| el.child(self.shelf_combo_filters()),
+            )
             .when(l.items.is_empty(), |el| {
                 el.child(self.shelf_empty(filter, source.as_deref()))
             })
@@ -608,6 +758,20 @@ impl Ui<'_, '_> {
                     )
                     .when(!self.d.sample, |e| {
                         e.child(type_size(12.5, p.muted).truncate().child(status))
+                            .when(semantic && !h.mode.starts_with("hybrid_"), |r| {
+                                r.child(
+                                    press(
+                                        "search-semantic-setup",
+                                        Act::OpenSettings(AiTab::General),
+                                        self.cx,
+                                    )
+                                    .child(
+                                        type_size(12., p.accent)
+                                            .flex_shrink_0()
+                                            .child("去下载/重建索引 →"),
+                                    ),
+                                )
+                            })
                             .child(fill())
                             .child(self.button(
                                 "search-mode",
@@ -621,6 +785,7 @@ impl Ui<'_, '_> {
                             ))
                     }),
             )
+            .child(self.search_filter_chips())
             .when(h.shifted, |e| {
                 e.child(type_size(13., p.amber).child("翻页期间收藏有变化，建议回到首页重新搜索。"))
             })

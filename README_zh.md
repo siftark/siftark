@@ -25,13 +25,13 @@
 
 市面上的开源剪藏工具大多是 Docker 自建网页应用，需要维护容器、数据库和反向代理；云端稍后读工具则把你的资料锁在他人服务器上，且 AI 摘要往往难以追溯原文出处。纸燕选择了另一条路线：
 
-- **开箱即用的原生桌面，而非服务器运维**：下载约 `300 MB` 的 macOS 原生应用即可直接运行，底层只是本机目录里的 SQLite 索引库（Schema v8）与 SHA-256 校验的不可变原件，随时可备份、可校验、可脱敏导出为 Markdown/JSON。
+- **开箱即用的原生桌面，而非服务器运维**：下载约 `160 MiB` 的 macOS DMG 安装包（解压后 `.app` 约 `285 MiB`，内置约 `70 MiB` `onnxruntime` 运行时）即可直接运行，底层只是本机目录里的 SQLite 索引库（Schema v9）与 SHA-256 校验的不可变原件，随时可备份、可校验、可脱敏导出为 Markdown/JSON。
 - **有据可查的 AI，而非泛泛总结**：问答与摘要由 Pydantic AI 与 `OutputGuardrail` 严格核验引用出处，多篇资料存在分歧时会并列呈现而非强行抹平；英译中全文翻译原生保护 CommonMark 代码围栏、行内代码、签名链接及技术单位（如 `10x+`、`2m31s`、`390px`、`v2.1.210`）。
 - **默认克制的 Agent 边界**：提供 19 项结构化 MCP 工具，默认仅返回 200 字以内摘要片段与分页正文；外部 Agent 只能发起语音转写或视觉分析等高成本操作的**申请**，绝不能越权自批准，所有敏感执行必须由你在桌面确认卡片上亲手点击批准。
 - **工程级安全与隐私底线**：图片抓取内置 Pinned-IP 防 SSRF 内核，全链路自动脱敏 URL 查询参数与凭据，命令计算运行在 macOS Seatbelt 断网沙箱内，浏览器扩展坚持零 Cookie DOM 剪藏。
 
 > **Wave 1 阶段坦诚说明**
-> - 桌面端目前支持 **macOS（Apple Silicon）**，界面语言为简体中文；Python 引擎、命令行（`siftark`）与 19 项 MCP 服务同时支持 **macOS 与 Linux**。
+> - 桌面端目前支持 **macOS（Apple Silicon）**，界面语言为简体中文；Python 引擎、命令行（`siftark`）与 19 项 MCP 服务同时支持 **macOS 与 Linux**（Linux 下向量模型缓存走 `$XDG_CACHE_HOME/siftark/...` 或 `~/.cache/siftark/...`；建议显式设置 `SIFTARK_LIBRARY_ROOT`、`SIFTARK_CONFIG_PATH` 与 `SIFTARK_SECRETS_DIR`）。
 > - Wave 1 发布包采用免费自签名（需首次执行一行解除隔离命令），浏览器扩展以解压包形式加载；Apple 开发者公证、Homebrew Cask、Chrome Web Store 上架及完整英文桌面界面已排入 **Wave 2 路线图**。
 > - 坚持纯本地架构，`v0.1.0` 不提供云端账号同步或移动端 App。
 
@@ -64,7 +64,7 @@
 
 ### 第一步：安装 macOS 桌面端（Apple Silicon）
 
-前往 [GitHub Releases](https://github.com/siftark/siftark/releases) 下载 `Siftark-0.1.0-arm64.dmg`（约 300 MB），将 **Siftark.app** 拖入 `/Applications` 文件夹。
+前往 [GitHub Releases](https://github.com/siftark/siftark/releases) 下载 `Siftark-0.1.0-arm64.dmg`（压缩包约 `160 MiB`，解压后 `.app` 约 `285 MiB`；可用同目录 `SHA256SUMS.txt` 校验），将 **Siftark.app** 拖入 `/Applications` 文件夹。
 
 > **关于 macOS 首次打开提示（Gatekeeper 解除隔离）**
 > Wave 1 版本使用免费自签名，暂未购买 Apple 开发者公证，首次打开时系统会提示「无法验证开发者」或「已损坏」。请打开终端执行以下一行命令解除下载隔离属性后再启动：
@@ -87,7 +87,7 @@
 
 - **零云端费用（推荐先试）**：选择 **Ollama**（`http://127.0.0.1:11434/v1`）、**LM Studio**（`http://127.0.0.1:1234/v1`）或 **oMLX**，填入本地模型名称即可。
 - **云端自带 Key**：选择 **DeepSeek**、**OpenAI**、**Anthropic** 或任意 OpenAI 兼容服务，填入 API Key 即可开启伴读问答、引用摘要与英译中全文翻译；填写各模型单价后可在本地查看每日与累计费用估算。
-- **按需启用本地语义检索**：在设置中按需下载 `Qwen3-Embedding-0.6B` 模型权重（或在命令行执行 `siftark embeddings status` / `siftark embeddings download` 与 `siftark reindex`），即可在关键词之外叠加语义召回。
+- **按需启用本地语义检索**：在设置中按需下载 `Qwen3-Embedding-0.6B` 模型权重（约 `1.2 GB`，固定修订并校验 SHA-256；也可在命令行执行 `siftark embeddings status` / `siftark embeddings download` 与 `siftark reindex` 或 `siftark embeddings reindex`），即可在关键词之外叠加语义召回。
 
 ### 第四步：3 步加载并配对浏览器扩展
 

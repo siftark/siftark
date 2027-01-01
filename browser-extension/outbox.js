@@ -8,7 +8,15 @@ const storage = chrome.storage.local;
 const terminal = new Set(["saved", "updated", "exists", "kept", "linked", "excerpt",
   "annotated", "file_registered", "needs_content", "removed", "blocked"]);
 const attention = new Set(["blocked", "needs_content", "removed", "queue_full",
-  "too_long", "empty", "unsupported", "not_ready", "retry", "offline", "upgrade_required"]);
+  "too_long", "empty", "unsupported", "not_ready", "retry", "offline",
+  "upgrade_required", "protocol_error"]);
+const opAllowedStatuses = {
+  ping: new Set(["ready", "not_ready", "retry", "blocked"]),
+  capabilities: new Set(["v2", "v3", "v3_social", "blocked", "not_ready", "retry"]),
+  claim_bookmarks: new Set(["enable_visible_bookmarks", "no_setup", "not_ready", "retry", "blocked"]),
+  confirm_bookmarks: new Set(["confirmed", "no_setup", "not_ready", "retry", "blocked"]),
+  save: new Set([...terminal, "not_ready", "retry"]),
+};
 
 // No content script may read other pages' clips or notes.
 const isolated = storage.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
@@ -23,9 +31,12 @@ function atomic(operation) {
 export async function native(packet) {
   try {
     const result = await chrome.runtime.sendNativeMessage(host, packet);
-    if (result?.v === 1 && ["ready", "not_ready", "retry", "no_setup", "confirmed",
-      "v2", "v3", "v3_social", "enable_visible_bookmarks", ...terminal].includes(result.status)) {
+    const allowed = opAllowedStatuses[packet?.op];
+    if (result?.v === 1 && allowed?.has(result.status)) {
       return result.status;
+    }
+    if (result?.v === 1 && packet?.op === "save") {
+      return "protocol_error";
     }
   } catch { /* Browser offline or host not linked. The pending item is durable. */ }
   return "offline";
@@ -46,21 +57,58 @@ function digestText(text) {
   return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
-function richKey(packet) {
-  const id = packet.url.split("/").pop();
-  const canonical = JSON.stringify({
+function canonicalTags(tags) {
+  return [...(Array.isArray(tags) ? tags : [])].sort();
+}
+
+function canonicalV2(packet) {
+  return JSON.stringify({
     scope: packet.scope || "card",
-    main: [packet.main?.text || "", packet.main?.expanded !== false],
+    main: [packet.main?.id || "", packet.main?.handle || "", packet.main?.author_name || "",
+      packet.main?.text || "", packet.main?.expanded !== false],
     quote: packet.quote
-      ? [packet.quote.id || "", packet.quote.url || "", packet.quote.text || ""]
+      ? [packet.quote.id || "", packet.quote.url || "", packet.quote.handle || "",
+         packet.quote.author_name || "", packet.quote.text || ""]
       : null,
-    replies: (packet.replies || []).map(r => [r.id, r.text]),
-    comments: (packet.comments || []).map(c => [c.id, c.text]),
-    media: (packet.media || []).map(m => [m.owner, m.role, m.url]),
+    replies: (packet.replies || []).map(r => [r.id || "", r.url || "", r.handle || "", r.author_name || "", r.text || ""]),
+    comments: (packet.comments || []).map(c => [c.id || "", c.url || "", c.handle || "", c.author_name || "", c.text || ""]),
+    media: (packet.media || []).map(m => [m.owner || "", m.role || "", m.url || ""]),
     has_video: packet.has_video === true,
     truncated: packet.truncated === true,
+    note: packet.note || "",
+    tags: canonicalTags(packet.tags),
   });
-  return `${id}:${digestText(canonical)}`;
+}
+
+function canonicalV3(packet) {
+  return JSON.stringify({
+    title: packet.title || "",
+    author: packet.author || "",
+    published_at: packet.published_at || "",
+    blocks: (packet.blocks || []).map(b =>
+      b.type === "figure"
+        ? ["figure", b.ref, b.alt || ""]
+        : [b.type, b.level || 0, b.text || ""]
+    ),
+    media: (packet.media || []).map(m =>
+      m.role === "chart"
+        ? [m.ordinal, m.role, m.alt || "", m.png_b64 || ""]
+        : [m.ordinal, m.role, m.alt || "", m.url || ""]
+    ),
+    comments: (packet.comments || []).map(c =>
+      [c.id || "", c.author_name || "", c.handle || "", c.url || "", c.text || ""]
+    ),
+    unavailable: (packet.unavailable || []).map(u => [u.ordinal, u.reason || ""]),
+    has_video: packet.has_video === true,
+    truncated: packet.truncated === true,
+    note: packet.note || "",
+    tags: canonicalTags(packet.tags),
+  });
+}
+
+function richKey(packet) {
+  const id = packet.url.split("/").pop();
+  return `${id}:${digestText(canonicalV2(packet))}`;
 }
 
 // Paused items retain their original consent. A mode change must not release
@@ -72,14 +120,29 @@ function canSend(row, {enabled, catchUp, visibleOnly = false, richCapture = fals
 }
 
 async function badge() {
-  const state = await storage.get(["queue", "last", "enabled", "catchUp", "visibleOnly", "richCapture"]);
-  const {queue = [], last} = state;
-  const pending = queue.filter(row => canSend(row, state)).length;
-  const issue = attention.has(last?.status);
+  const state = await storage.get(["queue", "last", "enabled", "catchUp", "visibleOnly", "richCapture", "retryAt"]);
+  const {queue = [], last, retryAt = 0} = state;
+  const pendingRows = queue.filter(row => canSend(row, state));
+  const pending = pendingRows.length;
+  const hasUpgrade = pendingRows.some(row => row.lastStatus === "upgrade_required");
+  const hasProtocolError = pendingRows.some(row => row.lastStatus === "protocol_error");
+  const issue = hasUpgrade || hasProtocolError || attention.has(last?.status);
   const text = pending ? String(pending) : (issue ? "!" : (last ? "✓" : ""));
   await chrome.action.setBadgeBackgroundColor({color: issue ? "#AA5822" : "#27795C"});
   await chrome.action.setBadgeText({text});
-  if (!pending) await chrome.alarms.clear(clock);
+  const schedulable = pendingRows.filter(row => !row.protocolError);
+  if (!schedulable.length) {
+    await chrome.alarms.clear(clock);
+    return;
+  }
+  const now = Date.now();
+  const nextAt = Math.min(...schedulable.map(row => Math.max(retryAt || 0, row.upgradeRetryAt || 0)));
+  if (nextAt > now + 60000) {
+    await chrome.alarms.clear(clock);
+    await chrome.alarms.create(clock, {delayInMinutes: Math.max(1, Math.ceil((nextAt - now) / 60000))});
+  } else {
+    await armAlarm();
+  }
 }
 
 async function armAlarm() {
@@ -90,10 +153,20 @@ async function armAlarm() {
 
 export async function overview() {
   await isolated;
-  const {queue = [], enabled = false, visibleOnly = false, richCapture = false, catchUp = false, last, batch} =
-    await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp", "last", "batch"]);
-  const paused = queue.filter(row => !canSend(row, {enabled, catchUp, visibleOnly, richCapture})).length;
-  return {enabled, visibleOnly, richCapture, catchUp, last, pending: queue.length - paused, paused, batch};
+  const state = await storage.get([
+    "queue", "enabled", "visibleOnly", "richCapture", "catchUp", "last", "batch", "batchQueue",
+  ]);
+  const {queue = [], enabled = false, visibleOnly = false, richCapture = false,
+    catchUp = false, last, batch, batchQueue = []} = state;
+  const sendable = queue.filter(row => canSend(row, {enabled, catchUp, visibleOnly, richCapture}));
+  const paused = queue.length - sendable.length;
+  const hasUpgradeRequired = sendable.some(row => row.lastStatus === "upgrade_required");
+  return {
+    enabled, visibleOnly, richCapture, catchUp, last,
+    pending: sendable.length, paused, batch,
+    batchQueueCount: batchQueue.length,
+    hasUpgradeRequired,
+  };
 }
 
 export function record(status) {
@@ -148,14 +221,27 @@ export function switchSync(enabled, visibleOnly, catchUp, richCapture = false) {
   });
 }
 
+function sameQueuedPacket(existing, incoming) {
+  if (existing.mode !== incoming.mode || existing.url !== incoming.url) return false;
+  if (incoming.v === 2) return canonicalV2(existing) === canonicalV2(incoming);
+  if (incoming.v === 3) return canonicalV3(existing) === canonicalV3(incoming);
+  return (existing.title || "") === (incoming.title || "") &&
+    (existing.text || "") === (incoming.text || "") &&
+    (existing.note || "") === (incoming.note || "") &&
+    JSON.stringify(canonicalTags(existing.tags)) === JSON.stringify(canonicalTags(incoming.tags));
+}
+
 export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {}) {
   const checked = items.map(payload);
   const prepared = checked.filter(item => item.packet);
   const rejected = checked.length - prepared.length;
   if (!prepared.length) return record(checked[0].error);
   return atomic(async () => {
-    const {queue = [], enabled, catchUp, visibleOnly = false, richCapture = false, ticket: current} =
-      await storage.get(["queue", "enabled", "catchUp", "visibleOnly", "richCapture", "ticket"]);
+    const state = await storage.get([
+      "queue", "enabled", "catchUp", "visibleOnly", "richCapture", "ticket", "batch", "batchQueue",
+    ]);
+    const {queue = [], enabled, catchUp, visibleOnly = false, richCapture = false,
+      ticket: current, batch: existingBatch, batchQueue = []} = state;
     const expected = expectedAutoMode({visibleOnly, richCapture});
     if (ticket !== undefined && (!enabled || !current || ticket !== current ||
         ((batch || detailEnrich) && !catchUp) ||
@@ -163,27 +249,56 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
       return {status: "paused"};
     }
     const automaticBatch = batch && ticket !== undefined;
-    const {received = [], richReceived = []} = ticket !== undefined
-      ? await chrome.storage.session.get(["received", "richReceived"]) : {};
+    const {received = [], richReceived = [], waitingText = []} = ticket !== undefined
+      ? await chrome.storage.session.get(["received", "richReceived", "waitingText"]) : {};
     const batchID = batch ? crypto.randomUUID() : null;
     const requiresCatchUp = Boolean(batch || detailEnrich);
     let added = 0;
+    let upgraded = 0;
     for (const {packet} of prepared) {
+      const id = packet.url.split("/").pop();
+      const hasBody = typeof packet.text === "string" && packet.text.trim().length > 0;
+      const needsBody = waitingText.includes(id);
       if (packet.v === 2 && packet.mode === "bookmark_rich" && ticket !== undefined) {
         if (richReceived.includes(richKey(packet))) continue;
-      } else if (automaticBatch && received.includes(packet.url.split("/").pop())) {
+      } else if (automaticBatch && received.includes(id) &&
+          !(packet.mode === "bookmark_visible" && hasBody && needsBody)) {
         continue;
       }
-      if (packet.mode.startsWith("bookmark") && queue.some(row =>
-        row.packet.mode === packet.mode && row.packet.url === packet.url &&
-        (packet.v !== 2 || richKey(row.packet) === richKey(packet)) &&
-        canSend(row, {enabled, catchUp, visibleOnly, richCapture}))) {
+      if (packet.mode === "bookmark_visible") {
+        const matchIdx = queue.findIndex(row =>
+          row.packet.mode === packet.mode && row.packet.url === packet.url &&
+          canSend(row, {enabled, catchUp, visibleOnly, richCapture}));
+        if (matchIdx >= 0) {
+          const existingHasBody = typeof queue[matchIdx].packet.text === "string" &&
+            queue[matchIdx].packet.text.trim().length > 0;
+          if (!existingHasBody && hasBody) {
+            queue[matchIdx] = {
+              ...queue[matchIdx],
+              packet,
+              id: queue[matchIdx].id,
+              rev: (queue[matchIdx].rev || 1) + 1,
+              lastStatus: undefined,
+              protocolError: false,
+            };
+            upgraded++;
+          }
+          continue;
+        }
+      } else if (packet.mode.startsWith("bookmark")) {
+        if (queue.some(row =>
+          row.packet.mode === packet.mode && row.packet.url === packet.url &&
+          (packet.v !== 2 || richKey(row.packet) === richKey(packet)) &&
+          canSend(row, {enabled, catchUp, visibleOnly, richCapture}))) {
+          continue;
+        }
+      } else if (queue.some(row => sameQueuedPacket(row.packet, packet))) {
         continue;
       }
-      queue.push({id: crypto.randomUUID(), packet, auto: !!ticket, batchID, requiresCatchUp});
+      queue.push({id: crypto.randomUUID(), rev: 1, packet, auto: !!ticket, batchID, requiresCatchUp});
       added++;
     }
-    if (ticket !== undefined && !added && !rejected) return {status: "exists"};
+    if (!added && !upgraded && !rejected) return {status: "exists", count: 0};
     if (queue.length > 500 || new TextEncoder().encode(JSON.stringify(queue)).length > 7_500_000) {
       await storage.set({last: {status: "queue_full", at: Date.now()}});
       await badge();
@@ -192,13 +307,22 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
     // Arm before committing to avoid losing a wake-up on service worker termination.
     await armAlarm();
     const update = {queue};
-    if (batch) {
-      update.batch = {id: batchID, total: added, done: 0, partial: 0, rejected,
-        skipped: prepared.length - added};
+    if (batch && (added > 0 || rejected > 0)) {
+      const nextBatch = {
+        id: batchID, total: added, done: 0, partial: 0, rejected,
+        skipped: Math.max(0, prepared.length - added - upgraded),
+      };
+      const hasActiveBatch = existingBatch &&
+        queue.some(row => row.batchID === existingBatch.id && canSend(row, state));
+      if (hasActiveBatch) {
+        if (added > 0) update.batchQueue = [...batchQueue, nextBatch];
+      } else {
+        update.batch = nextBatch;
+      }
     }
     await storage.set(update);
     await badge();
-    return {status: "queued", count: added};
+    return {status: "queued", count: added + upgraded};
   }).then(result => {
     if (result.status === "queued") drain(!ticket);
     return result;
@@ -210,14 +334,21 @@ async function deliver(force) {
   while (true) {
     const row = await atomic(async () => {
       const state = await storage.get(["queue", "enabled", "retryAt", "visibleOnly", "richCapture", "catchUp"]);
-      const {queue = [], retryAt} = state;
-      const next = queue.find(item => !skippedIncompatible.has(item.id) && canSend(item, state));
+      const {queue = [], retryAt = 0} = state;
+      const now = Date.now();
+      const next = queue.find(item => {
+        if (skippedIncompatible.has(item.id) || !canSend(item, state)) return false;
+        if (force) return true;
+        if (item.protocolError) return false;
+        if ((item.upgradeRetryAt || 0) > now) return false;
+        return !(retryAt > now);
+      });
       if (!next) {
         await badge();
         return null;
       }
       await armAlarm();
-      return !force && retryAt > Date.now() ? null : next;
+      return next;
     });
     if (!row) return;
     // Do not hold the queue while launching the host. More tabs can enqueue.
@@ -243,11 +374,11 @@ async function deliver(force) {
       const expectedCap = needsSocial ? "v3_social" : (row.packet.v === 3 ? "v3" : "v2");
       const cap = await native(probe);
       if (cap === expectedCap) {
-        // Re-check queue presence and live consent after the async capability round-trip.
+        // Re-check queue presence, revision, and live consent after the async capability round-trip.
         const stillAllowed = await atomic(async () => {
           const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
           const liveRow = (state.queue || []).find(item => item.id === row.id);
-          return Boolean(liveRow && canSend(liveRow, state));
+          return Boolean(liveRow && (liveRow.rev || 1) === (row.rev || 1) && canSend(liveRow, state));
         });
         if (!stillAllowed) continue;
         status = await native(row.packet);
@@ -261,9 +392,23 @@ async function deliver(force) {
       status = await native(row.packet);
     }
     const done = terminal.has(status);
+    let superseded = false;
     await atomic(async () => {
-      const {queue = [], batch, catchUp, failures = 0} =
-        await storage.get(["queue", "batch", "catchUp", "failures"]);
+      const liveState = await storage.get([
+        "queue", "batch", "batchQueue", "enabled", "visibleOnly", "richCapture", "catchUp", "failures",
+      ]);
+      const {queue = [], batch, batchQueue = [], catchUp, failures = 0} = liveState;
+      const liveRow = queue.find(item => item.id === row.id);
+      if (liveRow && (liveRow.rev || 1) !== (row.rev || 1)) {
+        // The row was upgraded in place while this receipt was in flight. Preserve the
+        // newer revision and ignore the stale receipt so upgraded text is never dropped.
+        superseded = true;
+        if (done) {
+          await storage.set({failures: 0, retryAt: 0});
+        }
+        await badge();
+        return;
+      }
       const update = {last: {status, at: Date.now()}};
       if (done) {
         update.queue = queue.filter(item => item.id !== row.id);
@@ -289,14 +434,45 @@ async function deliver(force) {
         }
         update.failures = 0;
         update.retryAt = 0;
+        const stillHasUpgrade = update.queue.some(item =>
+          item.lastStatus === "upgrade_required" && canSend(item, liveState));
+        if (stillHasUpgrade && !attention.has(status)) {
+          update.last = {status: "upgrade_required", at: Date.now()};
+        }
         if (row.batchID && batch?.id === row.batchID) {
-          update.batch = {...batch, done: batch.done + 1,
+          const nextBatch = {...batch, done: batch.done + 1,
             partial: batch.partial + Number(attention.has(status))};
+          const batchDone = !update.queue.some(item => item.batchID === row.batchID);
+          if (batchDone && batchQueue.length) {
+            const [promoted, ...rest] = batchQueue;
+            update.batch = promoted;
+            update.batchQueue = rest;
+          } else {
+            update.batch = nextBatch;
+          }
+        } else if (row.batchID && batchQueue.some(b => b.id === row.batchID)) {
+          update.batchQueue = batchQueue.map(b => b.id === row.batchID
+            ? {...b, done: b.done + 1, partial: b.partial + Number(attention.has(status))}
+            : b);
         }
       } else if (status === "upgrade_required") {
-        // Keep v2 items queued without blocking later compatible v1 records.
-        update.failures = 0;
-        update.retryAt = 0;
+        // Keep incompatible items queued with exponential backoff (2m..360m) without blocking v1.
+        update.queue = queue.map(item => {
+          if (item.id !== row.id) return item;
+          const nextFails = Math.min(9, (item.upgradeFailures || 0) + 1);
+          const delayMin = Math.min(360, 2 ** nextFails);
+          return {
+            ...item,
+            lastStatus: "upgrade_required",
+            upgradeFailures: nextFails,
+            upgradeRetryAt: Date.now() + delayMin * 60000,
+          };
+        });
+      } else if (status === "protocol_error") {
+        // Non-terminal/unexpected save reply (e.g. "ready"): stop spin-retrying and keep durable.
+        update.queue = queue.map(item =>
+          item.id === row.id ? {...item, lastStatus: "protocol_error", protocolError: true} : item
+        );
       } else {
         update.failures = Math.min(6, failures + 1);
         update.retryAt = Date.now() + Math.min(30, 2 ** failures) * 60000;
@@ -304,8 +480,12 @@ async function deliver(force) {
       await storage.set(update);
       await badge();
     });
+    if (superseded) {
+      force = false;
+      continue;
+    }
     if (!done) {
-      if (status === "upgrade_required") {
+      if (status === "upgrade_required" || status === "protocol_error") {
         skippedIncompatible.add(row.id);
         continue;
       }

@@ -298,9 +298,9 @@ class TestIndexAndQuery:
         index_all(vec_db, provider)
         vec_db.execute("DELETE FROM documents WHERE doc_id = 'docVEC0001'")
         vec_db.commit()
-        # 不 rebuild：陈旧向量保留（索引是可重建派生物，增量清理未承诺）
+        # CORE-BUG-29：rebuild=False 也会顺带清理已删除文档对应的孤儿向量行
         assert index_all(vec_db, provider) == 3
-        assert _vec_row_count(vec_db) == 4
+        assert _vec_row_count(vec_db) == 3
         # rebuild：先全量 DELETE 再插，陈旧行清掉
         assert index_all(vec_db, provider, rebuild=True) == 3
         assert _vec_row_count(vec_db) == 3

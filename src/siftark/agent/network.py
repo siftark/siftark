@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -23,10 +25,16 @@ from siftark.identity.files import classify_file_link, is_file_link_url
 from siftark.plugins import iter_search_providers
 from siftark.policy import NetworkForbidden, NetworkGuard, Policy
 from siftark.policy.chat import is_loopback_http_url
-from siftark.policy.network import FETCH_EXTERNAL
-from siftark.policy.secrets import resolve_env_secret
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    ResponseTooLarge,
+    make_pinned_client,
+    read_bounded_bytes,
+)
+from siftark.policy.secrets import SecretRefError, read_secret, resolve_env_secret
 
 MAX_WEB_BYTES = 512_000
+MAX_SEARCH_BYTES = 2_000_000
 MAX_WEB_CHARS = 40_000
 WEB_DEADLINE_SECONDS = 20.0
 MAX_REDIRECTS = 5
@@ -60,10 +68,12 @@ class PublicNetwork:
         guard: NetworkGuard | None = None,
         transport: httpx.AsyncBaseTransport | httpx.BaseTransport | None = None,
         cancel_event: Any = None,
+        search_config_path: Path | None = None,
     ) -> None:
         self.guard = guard or NetworkGuard(policy)
         self.transport = transport
         self.cancel_event = cancel_event
+        self.search_config_path = search_config_path
 
     def _cancelled(self) -> bool:
         return bool(self.cancel_event is not None and self.cancel_event.is_set())
@@ -94,16 +104,87 @@ class PublicNetwork:
         except httpx.HTTPError:
             raise PublicWebError("unavailable") from None
 
+    def _read_pinned(self, url: str, *, require_body: bool) -> PublicPage:
+        headers = {
+            "User-Agent": "Siftark/0.1",
+            "Accept": "text/html",
+            "Accept-Encoding": "identity",
+        }
+        with make_pinned_client(
+            self.guard, timeout=8.0, headers=headers, follow_redirects=False
+        ) as client:
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                if self._cancelled():
+                    raise PublicWebError("cancelled")
+                if url_has_credentials(current):
+                    raise PublicWebError("credential_url_refused")
+                try:
+                    self.guard.check_url(current, FETCH_EXTERNAL)
+                except NetworkForbidden:
+                    raise PublicWebError("target_refused") from None
+                except (ValueError, OSError):
+                    raise PublicWebError("unavailable") from None
+                if is_file_link_url(current):
+                    return PublicPage(
+                        url=current, title="文件链接", text="", status="file_register"
+                    )
+                with client.stream("GET", current) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise PublicWebError("unavailable")
+                        current = urljoin(current, location)
+                        continue
+                    if response.status_code in (401, 403):
+                        raise PublicWebError("needs_login")
+                    if not response.is_success:
+                        raise PublicWebError("unavailable")
+                    encoding = response.headers.get("content-encoding", "").lower().strip()
+                    if encoding and encoding != "identity":
+                        raise PublicWebError("unavailable")
+                    verdict = classify_file_link(
+                        str(response.url), response.headers.get("content-type")
+                    )
+                    if verdict.is_file:
+                        return PublicPage(
+                            url=current, title="文件链接", text="", status="file_register"
+                        )
+                    data = bytearray()
+                    truncated = False
+                    for chunk in response.iter_bytes(chunk_size=16_384):
+                        if self._cancelled():
+                            raise PublicWebError("cancelled")
+                        remaining = MAX_WEB_BYTES - len(data)
+                        data.extend(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            truncated = True
+                            break
+                    html = bytes(data).decode(response.encoding or "utf-8", errors="replace")
+                    return _page(current, html, truncated, require_body=require_body)
+            raise PublicWebError("too_many_redirects")
+
     async def _read(self, url: str, *, require_body: bool = True) -> PublicPage:
         await self._check(url)
         if is_file_link_url(url):
             return PublicPage(url=url, title="文件链接", text="", status="file_register")
+        if self.transport is None:
+            try:
+                return await asyncio.to_thread(
+                    self._read_pinned, url, require_body=require_body
+                )
+            except NetworkForbidden:
+                raise PublicWebError("target_refused") from None
         async with httpx.AsyncClient(
             transport=self.transport,
             follow_redirects=False,
             timeout=8.0,
-            trust_env=self.transport is None,
-            headers={"User-Agent": "Siftark/0.1", "Accept": "text/html"},
+            trust_env=False,
+            headers={
+                "User-Agent": "Siftark/0.1",
+                "Accept": "text/html",
+                "Accept-Encoding": "identity",
+            },
         ) as client:
             current = url
             for _ in range(MAX_REDIRECTS + 1):
@@ -122,6 +203,9 @@ class PublicNetwork:
                     if response.status_code in (401, 403):
                         raise PublicWebError("needs_login")
                     if not response.is_success:
+                        raise PublicWebError("unavailable")
+                    encoding = response.headers.get("content-encoding", "").lower().strip()
+                    if encoding and encoding != "identity":
                         raise PublicWebError("unavailable")
                     verdict = classify_file_link(
                         str(response.url), response.headers.get("content-type")
@@ -182,7 +266,32 @@ class PublicNetwork:
             raise PublicWebError("search_unavailable") from None
         return await self._sanitize_search_results(raw, bounded_limit)
 
+    def _resolve_saved_search(self) -> tuple[str, str] | None:
+        path = self.search_config_path
+        if path is None or path.is_symlink() or not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        provider = str(raw.get("provider") or "").strip().lower()
+        if provider == "searxng":
+            searxng_url = str(raw.get("searxng_url") or "").strip()
+            return ("searxng", searxng_url) if searxng_url else None
+        if provider in ("tavily", "brave"):
+            key_ref = str(raw.get("key_ref") or "").strip()
+            if not key_ref:
+                return None
+            try:
+                return (provider, read_secret(key_ref))
+            except SecretRefError:
+                return None
+        return None
+
     def _resolve_builtin_search(self) -> tuple[str, str] | None:
+        saved = self._resolve_saved_search()
         preferred = os.environ.get("SIFTARK_SEARCH_PROVIDER", "").strip().lower()
         generic_key = resolve_env_secret("SIFTARK_SEARCH_API_KEY")
         tavily_key = resolve_env_secret("TAVILY_API_KEY") or (
@@ -205,35 +314,96 @@ class PublicNetwork:
             return ("brave", brave_key)
         if searxng_url:
             return ("searxng", searxng_url)
-        return None
+        return saved
 
-    async def _search_tavily(self, query: str, api_key: str, *, limit: int) -> list[dict[str, Any]]:
-        await self._check(TAVILY_SEARCH_ENDPOINT)
+    def _request_json_sync(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        allow_loopback: bool = False,
+    ) -> dict[str, Any]:
+        req_headers = {**headers, "Accept-Encoding": "identity"}
+        if allow_loopback:
+            client_ctx = httpx.Client(
+                follow_redirects=False, timeout=10.0, trust_env=False, headers=req_headers
+            )
+        else:
+            client_ctx = make_pinned_client(
+                self.guard, timeout=10.0, headers=req_headers, follow_redirects=False
+            )
+        try:
+            with client_ctx as client, client.stream(method, url, json=json_body) as response:
+                if not response.is_success:
+                    raise PublicWebError("search_unavailable")
+                encoding = response.headers.get("content-encoding", "").lower().strip()
+                if encoding and encoding != "identity":
+                    raise PublicWebError("search_unavailable")
+                raw = read_bounded_bytes(response, MAX_SEARCH_BYTES, label="search response")
+        except (NetworkForbidden, ResponseTooLarge):
+            raise PublicWebError("search_unavailable") from None
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            raise PublicWebError("search_unavailable") from None
+        if not isinstance(payload, dict):
+            raise PublicWebError("search_unavailable")
+        return payload
+
+    async def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_body: dict[str, Any] | None = None,
+        allow_loopback: bool = False,
+    ) -> dict[str, Any]:
+        if self.transport is None:
+            return await asyncio.to_thread(
+                self._request_json_sync,
+                method,
+                url,
+                headers=headers,
+                json_body=json_body,
+                allow_loopback=allow_loopback,
+            )
         async with httpx.AsyncClient(
             transport=self.transport,
             follow_redirects=False,
             timeout=10.0,
-            trust_env=self.transport is None,
-            headers={"User-Agent": "Siftark/0.1", "Accept": "application/json"},
+            trust_env=False,
+            headers={**headers, "Accept-Encoding": "identity"},
         ) as client:
-            response = await client.post(
-                TAVILY_SEARCH_ENDPOINT,
-                json={
-                    "api_key": api_key,
-                    "query": query,
-                    "max_results": limit,
-                    "include_answer": False,
-                },
-            )
+            response = await client.request(method, url, json=json_body)
         if not response.is_success:
             raise PublicWebError("search_unavailable")
         try:
             payload = response.json()
         except ValueError:
             raise PublicWebError("search_unavailable") from None
-        items = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            raise PublicWebError("search_unavailable")
+        return payload
+
+    async def _search_tavily(self, query: str, api_key: str, *, limit: int) -> list[dict[str, Any]]:
+        await self._check(TAVILY_SEARCH_ENDPOINT)
+        payload = await self._request_json(
+            "POST",
+            TAVILY_SEARCH_ENDPOINT,
+            headers={"User-Agent": "Siftark/0.1", "Accept": "application/json"},
+            json_body={
+                "api_key": api_key,
+                "query": query,
+                "max_results": limit,
+                "include_answer": False,
+            },
+        )
+        items = payload.get("results")
         if not isinstance(items, list):
-            return []
+            raise PublicWebError("search_unavailable")
         return [
             {
                 "url": str(item.get("url") or ""),
@@ -247,28 +417,19 @@ class PublicNetwork:
     async def _search_brave(self, query: str, api_key: str, *, limit: int) -> list[dict[str, Any]]:
         url = f"{BRAVE_SEARCH_ENDPOINT}?{urlencode({'q': query, 'count': limit})}"
         await self._check(url)
-        async with httpx.AsyncClient(
-            transport=self.transport,
-            follow_redirects=False,
-            timeout=10.0,
-            trust_env=self.transport is None,
+        payload = await self._request_json(
+            "GET",
+            url,
             headers={
                 "User-Agent": "Siftark/0.1",
                 "Accept": "application/json",
                 "X-Subscription-Token": api_key,
             },
-        ) as client:
-            response = await client.get(url)
-        if not response.is_success:
-            raise PublicWebError("search_unavailable")
-        try:
-            payload = response.json()
-        except ValueError:
-            raise PublicWebError("search_unavailable") from None
-        web_block = payload.get("web") if isinstance(payload, dict) else None
+        )
+        web_block = payload.get("web")
         items = web_block.get("results") if isinstance(web_block, dict) else None
         if not isinstance(items, list):
-            return []
+            raise PublicWebError("search_unavailable")
         return [
             {
                 "url": str(item.get("url") or ""),
@@ -290,27 +451,20 @@ class PublicNetwork:
             else f"{clean_base}/search"
         )
         url = f"{search_base}?{urlencode({'q': query, 'format': 'json'})}"
-        if not is_loopback_http_url(clean_base):
+        is_local = is_loopback_http_url(clean_base)
+        if not is_local:
             if parsed.scheme != "https":
                 raise PublicWebError("target_refused")
             await self._check(url)
-        async with httpx.AsyncClient(
-            transport=self.transport,
-            follow_redirects=False,
-            timeout=10.0,
-            trust_env=self.transport is None,
+        payload = await self._request_json(
+            "GET",
+            url,
             headers={"User-Agent": "Siftark/0.1", "Accept": "application/json"},
-        ) as client:
-            response = await client.get(url)
-        if not response.is_success:
-            raise PublicWebError("search_unavailable")
-        try:
-            payload = response.json()
-        except ValueError:
-            raise PublicWebError("search_unavailable") from None
-        items = payload.get("results") if isinstance(payload, dict) else None
+            allow_loopback=is_local,
+        )
+        items = payload.get("results")
         if not isinstance(items, list):
-            return []
+            raise PublicWebError("search_unavailable")
         return [
             {
                 "url": str(item.get("url") or ""),
@@ -324,9 +478,9 @@ class PublicNetwork:
     async def _sanitize_search_results(
         self, raw_items: Any, limit: int
     ) -> list[dict[str, str]]:
-        results: list[dict[str, str]] = []
-        if not raw_items:
+        if not isinstance(raw_items, list):
             raise PublicWebError("search_unavailable")
+        results: list[dict[str, str]] = []
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
@@ -347,8 +501,6 @@ class PublicNetwork:
             )
             if len(results) >= limit:
                 break
-        if not results:
-            raise PublicWebError("search_unavailable")
         return results
 
 

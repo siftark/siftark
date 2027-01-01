@@ -95,9 +95,10 @@ def verify_image(
     :param max_dim: 可选的更严格单边像素上限（在 ``load()`` 解码前生效）
     :param max_pixels: 可选的更严格总像素上限（在 ``load()`` 解码前生效）
     """
-    if suffix not in IMAGE_IMPORT_SUFFIXES:
+    norm_suffix = suffix.lower()
+    if norm_suffix not in IMAGE_IMPORT_SUFFIXES:
         raise ImageVerifyError("unsupported_format")
-    mime = IMAGE_MIME_BY_SUFFIX[suffix]
+    mime = IMAGE_MIME_BY_SUFFIX[norm_suffix]
     expected = _PIL_FORMAT_BY_MIME[mime]
     eff_dim = min(IMAGE_MAX_DIMENSION, max_dim) if max_dim is not None else IMAGE_MAX_DIMENSION
     eff_pixels = min(IMAGE_MAX_PIXELS, max_pixels) if max_pixels is not None else IMAGE_MAX_PIXELS

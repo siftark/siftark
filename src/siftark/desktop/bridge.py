@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Annotated, Literal, TextIO
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, validate_call
 
@@ -82,8 +84,6 @@ def capture(
         suffix = path.suffix.lower()
         if not path.is_file():
             raise Notice("找不到这个文件，请重新选择。")
-        if not url.strip() and suffix in (*IMPORT_SUFFIXES["file"], *IMPORT_SUFFIXES["video"]):
-            raise Notice("请补充来源链接，用来识别这份内容。")
         if suffix in IMPORT_SUFFIXES["image"]:
             status, receipt = intake.import_image_payload(service, path, url or None, note)
         elif suffix in IMPORT_SUFFIXES["video"]:
@@ -338,11 +338,236 @@ def organize_article(
     return {"message": "标签已保存"}
 
 
-def translate(workspace: Workspace, capture: str) -> dict:
-    result = workspace.request_translation(capture)
+def translate(workspace: Workspace, capture: str, force_retranslate: bool = False) -> dict:
+    result = workspace.request_translation(capture, force_retranslate=force_retranslate)
     if not result["ok"]:
         raise Notice(result["message"])
     return {"message": result["message"]}
+
+
+def remove_tag(workspace: Workspace, rid: str, tag: str) -> dict:
+    cleaned = tag.strip()
+    if not cleaned:
+        raise Notice("标签不能为空。")
+    with workspace.service.catalog_connection() as db:
+        organize.remove_tag(db, rid, cleaned)
+    return {"id": rid, "message": "标签已移除"}
+
+
+def update_note(
+    workspace: Workspace, note_id: str, body: Annotated[str, Field(max_length=8000)]
+) -> dict:
+    from siftark.service import notes as notes_svc
+
+    cleaned = body.strip()
+    if not cleaned:
+        raise Notice("笔记内容不能为空。")
+    with workspace.service.catalog_connection() as db:
+        if not notes_svc.update_note(db, note_id, cleaned):
+            raise LookupError(note_id)
+    return {"id": note_id, "message": "笔记已更新"}
+
+
+def delete_note(workspace: Workspace, note_id: str) -> dict:
+    from siftark.service import notes as notes_svc
+
+    with workspace.service.catalog_connection() as db:
+        if not notes_svc.delete_note(db, note_id):
+            raise LookupError(note_id)
+    return {"id": note_id, "message": "笔记已删除"}
+
+
+def rename_topic(
+    workspace: Workspace, topic_id: str, title: Annotated[str, Field(max_length=200)]
+) -> dict:
+    cleaned = title.strip()
+    if not cleaned:
+        raise Notice("专题名称不能为空。")
+    with workspace.service.catalog_connection() as db, db:
+        topics.rename_topic(db, topic_id, cleaned)
+    return {"id": topic_id, "message": "专题名称已更新"}
+
+
+def delete_topic(workspace: Workspace, topic_id: str) -> dict:
+    with workspace.service.catalog_connection() as db, db:
+        topics.delete_topic(db, topic_id)
+    return {"id": topic_id, "message": "专题已删除"}
+
+
+def remove_topic_member(workspace: Workspace, topic_id: str, rid: str) -> dict:
+    with workspace.service.catalog_connection() as db, db:
+        topics.remove_member(db, topic_id, rid)
+    return {"id": topic_id, "rid": rid, "message": "已移出专题"}
+
+
+def remove_resource(workspace: Workspace, rid: str) -> dict:
+    with workspace.service.catalog_connection() as db:
+        organize.soft_remove(db, rid)
+    return {"id": rid, "message": "已移出收藏（可在需要时恢复）"}
+
+
+def restore_resource(workspace: Workspace, rid: str) -> dict:
+    with workspace.service.catalog_connection() as db:
+        organize.restore(db, rid)
+    return {"id": rid, "message": "已恢复收藏"}
+
+
+def delete_provider(workspace: Workspace, version: str, pid: str) -> dict:
+    return connections.delete_provider(workspace.service, version, pid)
+
+
+def delete_model(workspace: Workspace, version: str, pid: str, mid: str) -> dict:
+    return connections.delete_model(workspace.service, version, pid, mid)
+
+
+def save_model_price(
+    workspace: Workspace,
+    provider: str,
+    model: str,
+    currency: Literal["USD", "CNY"],
+    input_per_million: str | None = None,
+    output_per_million: str | None = None,
+    cache_per_million: str | None = None,
+) -> dict:
+    if workspace.sample:
+        raise Notice("体验库未接入云端模型，无法保存单价。")
+    try:
+        return connections.save_model_price(
+            workspace.service,
+            provider=provider,
+            model=model,
+            currency=currency,
+            input_per_million=input_per_million or None,
+            output_per_million=output_per_million or None,
+            cache_per_million=cache_per_million or None,
+        )
+    except ValueError as exc:
+        raise Notice(str(exc)) from None
+
+
+def search_settings(workspace: Workspace) -> dict:
+    return connections.load_search_settings(workspace.service)
+
+
+def save_search_settings(
+    workspace: Workspace,
+    provider: str = "",
+    searxng_url: str = "",
+    api_key: SecretStr | None = None,
+    env_var: str = "",
+    clear_key: bool = False,
+) -> dict:
+    if workspace.sample:
+        raise Notice("体验库无法修改搜索设置。")
+    return connections.save_search_settings(
+        workspace.service,
+        provider=provider,
+        searxng_url=searxng_url,
+        api_key=api_key,
+        env_var=env_var,
+        clear_key=clear_key,
+    )
+
+
+def save_asr_endpoint(
+    workspace: Workspace,
+    endpoint: str,
+    api_key: SecretStr | None = None,
+    unbind_key: bool = False,
+    expected_revision: int | None = None,
+) -> dict:
+    from siftark.application.transcription_settings import save_asr_endpoint as _save_ep
+
+    if workspace.sample:
+        raise Notice("体验库无法修改转写服务地址。")
+    try:
+        return _save_ep(
+            workspace.service,
+            endpoint=endpoint,
+            api_key=api_key,
+            unbind_key=unbind_key,
+            expected_revision=expected_revision,
+        )
+    except ValueError as exc:
+        raise Notice(str(exc)) from None
+
+
+def create_backup(workspace: Workspace, dest: str) -> dict:
+    from siftark.service.backup import create_backup as _create_backup
+
+    if workspace.sample:
+        raise Notice("体验库不需要备份。")
+    raw = dest.strip()
+    if not raw:
+        raise Notice("请选择备份保存位置。")
+    target = Path(raw).expanduser()
+    if not target.is_absolute() or target.is_symlink():
+        raise Notice("备份路径必须为有效绝对路径。")
+    resolved = target.resolve()
+    if _is_in_secrets_root(resolved):
+        raise Notice("不能备份到凭证目录。")
+    result = _create_backup(workspace.service, resolved)
+    if not result.ok:
+        raise Notice(f"备份未完成：{result.error or '请检查目标目录权限与空间。'}")
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "backup_id": result.backup_id,
+        "message": f"已完成本地备份：{resolved.name}",
+    }
+
+
+def verify_backup(workspace: Workspace, backup_dir: str) -> dict:
+    from siftark.service.backup import restore_check
+
+    del workspace
+    raw = backup_dir.strip()
+    target = Path(raw).expanduser()
+    if not raw or not target.is_absolute() or target.is_symlink():
+        raise Notice("请选择有效的备份目录。")
+    resolved = target.resolve()
+    if _is_in_secrets_root(resolved):
+        raise Notice("不能校验凭证目录。")
+    check = restore_check(resolved)
+    return {
+        "ok": bool(check.ok),
+        "counts_match": bool(getattr(check, "counts_match", False)),
+        "message": (
+            "备份校验通过，可安全恢复到新目录。"
+            if check.ok
+            else f"备份校验未通过：{'；'.join(check.errors) or '文件损坏或不完整。'}"
+        ),
+    }
+
+
+def restore_backup_cmd(workspace: Workspace, backup_dir: str, target: str) -> dict:
+    from siftark.service.backup import restore_backup as _restore_backup
+
+    if workspace.sample:
+        raise Notice("请先切回正式资料库后再执行恢复。")
+    src = Path(backup_dir.strip()).expanduser()
+    dst = Path(target.strip()).expanduser()
+    if not src.is_absolute() or not dst.is_absolute() or src.is_symlink() or dst.is_symlink():
+        raise Notice("备份目录和恢复目标都必须为有效绝对路径。")
+    src_r, dst_r = src.resolve(), dst.resolve()
+    if _is_in_secrets_root(src_r) or _is_in_secrets_root(dst_r):
+        raise Notice("不能操作凭证目录。")
+    current_root = workspace.service.cfg.library_root.resolve()
+    if dst_r == current_root or dst_r.is_relative_to(current_root):
+        raise Notice("请恢复到一个全新的空文件夹，不要覆盖当前资料库。")
+    if dst_r == Path.home().resolve() or dst_r == Path(dst_r.anchor):
+        raise Notice("不能将主目录或磁盘根目录作为恢复目标。")
+    try:
+        check = _restore_backup(src_r, dst_r)
+    except (OSError, ValueError) as exc:
+        raise Notice(f"恢复失败：{exc}") from None
+    if not check.ok:
+        raise Notice(f"恢复失败：{'；'.join(check.errors) or '请检查备份与目标目录。'}")
+    return {
+        "ok": True,
+        "path": str(dst_r),
+        "message": "已恢复到新目录。可以在「资料库目录」中选择它并切换过去。",
+    }
 
 
 def summarize(workspace: Workspace, capture: str, fresh: bool) -> dict:
@@ -671,13 +896,13 @@ def vault_page(
     )
 
 
-def open_sample_vault(workspace: Workspace) -> dict:
+def open_sample_vault(workspace: Workspace, reset_partial: bool = False) -> dict:
     del workspace
     from siftark.desktop.sample import SAMPLE_ROOT, prepare_sample
 
     target = SAMPLE_ROOT.expanduser().resolve()
     try:
-        prepare_sample(target)
+        prepare_sample(target, reset_partial=reset_partial)
     except ValueError as exc:
         raise Notice(str(exc)) from None
     return {
@@ -685,6 +910,164 @@ def open_sample_vault(workspace: Workspace) -> dict:
         "sample": True,
         "message": "内置示例库已就绪。",
     }
+
+
+def _read_catalog_version(catalog_path: Path) -> int:
+    uri = catalog_path.resolve().as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+    finally:
+        db.close()
+    return int(version)
+
+
+def _looks_like_sample_vault(resolved: Path) -> bool:
+    from siftark.desktop.sample import _LEGACY_SAMPLE_MARKER, SAMPLE_MARKER, SAMPLE_ROOT
+
+    try:
+        if resolved == SAMPLE_ROOT.expanduser().resolve():
+            return True
+    except OSError:
+        pass
+    return (resolved / SAMPLE_MARKER).is_file() or (resolved / _LEGACY_SAMPLE_MARKER).is_file()
+
+
+def backup_and_upgrade_vault(
+    root: Path,
+    *,
+    persist_config: bool = False,
+    is_sample: bool = False,
+) -> dict:
+    """Create and verify a full snapshot backup BEFORE migrating an older vault."""
+    import datetime
+
+    from siftark.catalog.db import migrate
+    from siftark.catalog.schema import MIGRATIONS
+    from siftark.service.backup import restore_check, snapshot_library
+
+    raw = str(root).strip()
+    target = Path(raw).expanduser()
+    if not raw or not target.is_absolute() or target.is_symlink():
+        raise Notice("资料库路径无效，无法执行备份升级。")
+    resolved = target.resolve()
+    home = Path.home().resolve()
+    if resolved == home or resolved == Path(resolved.anchor) or _is_in_secrets_root(resolved):
+        raise Notice("不能对主目录、磁盘根目录或凭证目录执行升级。")
+    catalog_path = resolved / "catalog.sqlite"
+    if not catalog_path.exists() or catalog_path.is_symlink() or not catalog_path.is_file():
+        raise Notice("未找到有效的 catalog.sqlite。")
+    effective_sample = bool(is_sample or _looks_like_sample_vault(resolved))
+    required = max(MIGRATIONS)
+    try:
+        version = _read_catalog_version(catalog_path)
+    except sqlite3.Error:
+        raise Notice("资料库已损坏或无法读取，请手动检查后再升级。") from None
+    if version == required:
+        persisted = False
+        if persist_config and not effective_sample:
+            try:
+                save_user_config({"library_root": str(resolved)})
+                persisted = True
+            except (OSError, ValueError) as exc:
+                raise Notice(f"保存资料库路径失败：{exc}") from None
+        return {
+            "ok": True,
+            "library_root": str(resolved),
+            "from_version": version,
+            "to_version": required,
+            "backup_dir": "",
+            "sample": effective_sample,
+            "persisted": persisted,
+            "message": f"资料库已是最新版本（v{required}）。",
+        }
+    if version <= 0 or version > required:
+        raise Notice(f"资料库版本 v{version} 不支持自动升级（需要 1..{required - 1}）。")
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup_dir = resolved.parent / f"{resolved.name}-backup-v{version}-{stamp}"
+    seq = 1
+    while backup_dir.exists():
+        backup_dir = resolved.parent / f"{resolved.name}-backup-v{version}-{stamp}-{seq}"
+        seq += 1
+    if backup_dir.is_relative_to(resolved) or _is_in_secrets_root(backup_dir.resolve()):
+        raise Notice("无法在安全位置创建升级前备份。")
+    try:
+        snap = snapshot_library(resolved, backup_dir)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise Notice(f"创建升级前备份失败，原资料库未作任何修改：{exc}") from None
+    if not snap.ok:
+        detail = snap.error or "快照未完成"
+        raise Notice(f"创建升级前备份失败，原资料库未作任何修改：{detail}")
+    check = restore_check(backup_dir)
+    if not check.ok:
+        detail = "；".join(check.errors) or "文件损坏或不完整"
+        raise Notice(f"升级前备份校验未通过（{detail}），原资料库未作任何修改。")
+    conn = sqlite3.connect(catalog_path)
+    try:
+        migrate(conn)
+        conn.commit()
+        after = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise Notice(f"升级失败，可用备份恢复（{backup_dir}）：{exc}") from None
+    finally:
+        conn.close()
+    if after != required:
+        raise Notice(f"升级后版本异常（v{after}），备份保留在：{backup_dir}")
+    persisted = False
+    if persist_config and not effective_sample:
+        try:
+            save_user_config({"library_root": str(resolved)})
+            persisted = True
+        except (OSError, ValueError) as exc:
+            raise Notice(
+                f"已备份至 {backup_dir.name} 并升级到 v{required}，但保存默认资料库路径失败：{exc}"
+            ) from None
+    return {
+        "ok": True,
+        "library_root": str(resolved),
+        "from_version": version,
+        "to_version": required,
+        "backup_dir": str(backup_dir),
+        "sample": effective_sample,
+        "persisted": persisted,
+        "message": f"已备份至 {backup_dir.name} 并升级到 v{required}。",
+    }
+
+
+def _validate_target_vault_schema(resolved: Path) -> dict | None:
+    catalog_path = resolved / "catalog.sqlite"
+    if not catalog_path.exists():
+        return None
+    if catalog_path.is_symlink() or not catalog_path.is_file():
+        raise Notice("目标目录中的 catalog.sqlite 无效，已保留当前资料库。")
+    from siftark.catalog.schema import MIGRATIONS
+
+    required = max(MIGRATIONS)
+    try:
+        version = _read_catalog_version(catalog_path)
+    except sqlite3.Error:
+        raise Notice("目标资料库已损坏或无法读取，已保留当前资料库。") from None
+    if 0 < version < required:
+        is_sample = _looks_like_sample_vault(resolved)
+        return {
+            "upgrade_required": True,
+            "library_root": str(resolved),
+            "from_version": version,
+            "to_version": required,
+            "sample": is_sample,
+            "persist_config": not is_sample,
+            "message": (
+                f"目标资料库为版本 v{version}，当前客户端需要 v{required}。"
+                "可点击「备份并升级」先生成已校验备份再安全升级。"
+            ),
+        }
+    if version != required:
+        raise Notice(
+            f"目标资料库为版本 v{version}，当前客户端需要版本 v{required}。请先备份并核对版本。"
+        )
+    return None
 
 
 def set_library_root(workspace: Workspace, path: str) -> dict:
@@ -698,18 +1081,24 @@ def set_library_root(workspace: Workspace, path: str) -> dict:
     if target.is_symlink():
         raise Notice("资料库路径不能是符号链接。")
     resolved = target.resolve()
+    home = Path.home().resolve()
+    if resolved == home or resolved == Path(resolved.anchor):
+        raise Notice("不能将主目录或磁盘根目录设为资料库，请选择单独的文件夹。")
     if _is_in_secrets_root(resolved):
         raise Notice("不能将凭证目录设为资料库。")
     if resolved.exists() and not resolved.is_dir():
         raise Notice("目标路径已存在且不是文件夹。")
+    upgrade = _validate_target_vault_schema(resolved)
+    if upgrade is not None:
+        return upgrade
     try:
         save_user_config({"library_root": str(resolved)})
     except (OSError, ValueError) as exc:
         raise Notice(f"保存资料库路径失败：{exc}") from None
     return {
         "library_root": str(resolved),
-        "restart_required": True,
-        "message": "资料库路径已保存，重启应用后生效。",
+        "restart_required": False,
+        "message": "已切换到新资料库。如路径有变，请到「资料库与 MCP」更新客户端配置。",
     }
 
 
@@ -717,20 +1106,228 @@ def mcp_config(workspace: Workspace) -> dict:
     return build_mcp_config(workspace.service.cfg.library_root)
 
 
+class _EmbeddingJobManager:
+    """Dedicated background download/reindex runner isolated from the 2-worker slow pool."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict = {
+            "active": False,
+            "kind": "",
+            "stage": "idle",
+            "percent": 0,
+            "message": "",
+            "error": None,
+            "cancelled": False,
+        }
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._state)
+
+    def _update(self, **fields) -> None:
+        with self._lock:
+            self._state.update(fields)
+
+    def cancel(self) -> dict:
+        with self._lock:
+            active = bool(self._state["active"])
+            if active:
+                self._cancel.set()
+                self._state["stage"] = "cancelling"
+                self._state["message"] = "正在取消…"
+            return dict(self._state)
+
+    def start_download(self, workspace: Workspace, hf_endpoint: str) -> dict:
+        cleaned_ep = _validate_hf_endpoint(hf_endpoint)
+        with self._lock:
+            if self._state["active"]:
+                return dict(self._state)
+            self._cancel = threading.Event()
+            cancel_ev = self._cancel
+            self._state = {
+                "active": True,
+                "kind": "download",
+                "stage": "starting",
+                "percent": 5,
+                "message": "正在准备下载本地语义模型（约 1.2 GB）…",
+                "error": None,
+                "cancelled": False,
+            }
+
+        def _worker() -> None:
+            prev_ep = os.environ.get("HF_ENDPOINT")
+            if cleaned_ep:
+                os.environ["HF_ENDPOINT"] = cleaned_ep
+            try:
+
+                def _on_progress(ev: dict) -> None:
+                    stage = str(ev.get("stage") or "downloading")
+                    pct = {
+                        "starting": 10,
+                        "downloading": 45,
+                        "finalizing": 85,
+                        "done": 95,
+                        "cancelled": 0,
+                    }.get(stage, 50)
+                    msg = str(ev.get("message") or "正在下载模型权重…")
+                    self._update(stage=stage, percent=pct, message=msg)
+
+                _download_embeddings(progress_callback=_on_progress, cancel_event=cancel_ev)
+                if cancel_ev.is_set():
+                    self._update(
+                        active=False,
+                        stage="cancelled",
+                        percent=0,
+                        cancelled=True,
+                        message="已取消下载语义模型。",
+                    )
+                    return
+                reset_embedder(close_previous=False)
+                self._update(
+                    kind="reindex",
+                    stage="reindexing",
+                    percent=96,
+                    message="模型已下载，正在后台重建语义索引…",
+                )
+                count = _run_reindex_internal(workspace)
+                self._update(
+                    active=False,
+                    stage="done",
+                    percent=100,
+                    message=f"语义模型已就绪，已索引 {count} 段内容。",
+                )
+            except Exception as exc:  # noqa: BLE001
+                if cancel_ev.is_set() or str(exc) == "download_cancelled":
+                    self._update(
+                        active=False,
+                        stage="cancelled",
+                        percent=0,
+                        cancelled=True,
+                        message="已取消下载语义模型。",
+                    )
+                else:
+                    self._update(
+                        active=False,
+                        stage="error",
+                        percent=0,
+                        error=f"下载失败（{type(exc).__name__}），当前仍可使用关键词检索。",
+                        message=f"下载失败（{type(exc).__name__}），当前仍可使用关键词检索。",
+                    )
+            finally:
+                if cleaned_ep:
+                    if prev_ep is None:
+                        os.environ.pop("HF_ENDPOINT", None)
+                    else:
+                        os.environ["HF_ENDPOINT"] = prev_ep
+
+        t = threading.Thread(target=_worker, name="siftark-embedding-dl", daemon=True)
+        self._thread = t
+        t.start()
+        return self.snapshot()
+
+    def start_reindex(self, workspace: Workspace) -> dict:
+        with self._lock:
+            if self._state["active"]:
+                return dict(self._state)
+            self._cancel = threading.Event()
+            self._state = {
+                "active": True,
+                "kind": "reindex",
+                "stage": "reindexing",
+                "percent": 20,
+                "message": "正在重建本地语义索引…",
+                "error": None,
+                "cancelled": False,
+            }
+
+        def _worker() -> None:
+            try:
+                count = _run_reindex_internal(workspace)
+                self._update(
+                    active=False,
+                    stage="done",
+                    percent=100,
+                    message=f"语义索引已重建（{count} 段内容）。",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._update(
+                    active=False,
+                    stage="error",
+                    percent=0,
+                    error=f"重建索引失败（{type(exc).__name__}）。",
+                    message=f"重建索引失败（{type(exc).__name__}）。",
+                )
+
+        t = threading.Thread(target=_worker, name="siftark-embedding-idx", daemon=True)
+        self._thread = t
+        t.start()
+        return self.snapshot()
+
+
+_EMBEDDING_JOBS = _EmbeddingJobManager()
+
+
+def _validate_hf_endpoint(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise Notice("镜像地址必须为公开 https:// 域名（不可包含账号或参数）。")
+    if parsed.query or parsed.fragment:
+        raise Notice("镜像地址不可包含查询参数或片段。")
+    return f"https://{parsed.netloc}{parsed.path.rstrip('/')}"
+
+
+def _run_reindex_internal(workspace: Workspace) -> int:
+    from siftark.search.embedder_factory import lazy_embedder
+    from siftark.search.vecindex import index_all
+
+    embedder = workspace.service.embedder or lazy_embedder()
+    if embedder is None:
+        raise RuntimeError("embedding_unavailable")
+    workspace.service.embedder = embedder
+    with workspace.service.catalog_connection() as db:
+        return int(index_all(db, embedder, rebuild=False))
+
+
+def _with_job_status(status: dict) -> dict:
+    return {
+        **status,
+        "approx_size_label": "~1.2 GB",
+        "job": _EMBEDDING_JOBS.snapshot(),
+    }
+
+
 def embedding_status(workspace: Workspace) -> dict:
     del workspace
-    return embedding_cache_status()
+    return _with_job_status(embedding_cache_status())
 
 
-def download_embeddings(workspace: Workspace) -> dict:
+def download_embeddings(workspace: Workspace, hf_endpoint: str = "") -> dict:
+    if workspace.sample:
+        raise Notice("体验库不下载本地模型。")
+    _EMBEDDING_JOBS.start_download(workspace, hf_endpoint)
+    return _with_job_status(embedding_cache_status())
+
+
+def cancel_embedding_download(workspace: Workspace) -> dict:
     del workspace
-    try:
-        status = _download_embeddings()
-    except Exception as exc:  # noqa: BLE001
-        msg = f"语义模型下载失败（{type(exc).__name__}），当前可继续使用关键词检索。"
-        raise Notice(msg) from None
-    reset_embedder()
-    return status
+    _EMBEDDING_JOBS.cancel()
+    return _with_job_status(embedding_cache_status())
+
+
+def reindex_embeddings(workspace: Workspace) -> dict:
+    if workspace.sample:
+        raise Notice("体验库不重建语义索引。")
+    st = embedding_cache_status()
+    if not st.get("installed"):
+        raise Notice("请先下载本地语义模型，再重建索引。")
+    _EMBEDDING_JOBS.start_reindex(workspace)
+    return _with_job_status(st)
 
 
 # Closed command set. There is no SQL, generic HTTP, process or approval command.
@@ -745,6 +1342,25 @@ _COMMANDS = {
         mcp_config,
         embedding_status,
         download_embeddings,
+        cancel_embedding_download,
+        reindex_embeddings,
+        create_backup,
+        verify_backup,
+        restore_backup_cmd,
+        remove_tag,
+        update_note,
+        delete_note,
+        rename_topic,
+        delete_topic,
+        remove_topic_member,
+        remove_resource,
+        restore_resource,
+        delete_provider,
+        delete_model,
+        save_model_price,
+        search_settings,
+        save_search_settings,
+        save_asr_endpoint,
         browser.register_chrome,
         browser.register_browser,
         browser.retry_public_post,
@@ -804,24 +1420,35 @@ _COMMANDS = {
 }
 
 
-def _resolve_command(op: str):
+def _resolve_command(op: str) -> tuple[object | None, bool, bool]:
+    """Return ``(handler, is_plugin, is_readonly)``."""
     cmd = _COMMANDS.get(op)
     if cmd is not None:
-        return cmd
+        return cmd, False, False
     for plugin in get_plugins():
         if op in plugin.bridge_commands:
-            return plugin.bridge_commands[op]
-    return None
+            handler = plugin.bridge_commands[op]
+            readonly_names = getattr(plugin, "readonly_bridge_commands", ()) or ()
+            is_readonly = bool(
+                op in readonly_names or getattr(handler, "siftark_readonly", False)
+            )
+            return handler, True, is_readonly
+    return None, False, False
 
 
 def respond(workspace: Workspace, request: Request) -> dict:
-    command = _resolve_command(request.op)
+    command, is_plugin, is_readonly = _resolve_command(request.op)
     if not command:
         return {"id": request.id, "error": "客户端版本不匹配，请重新构建。"}
     try:
-        if workspace.sample and request.op in {
+        mutating_ops = {
             "save_provider",
             "save_model",
+            "delete_provider",
+            "delete_model",
+            "save_model_price",
+            "save_search_settings",
+            "save_asr_endpoint",
             "select_default",
             "save_rules",
             "test_connection",
@@ -837,9 +1464,21 @@ def respond(workspace: Workspace, request: Request) -> dict:
             "cancel_action",
             "save_transcription_settings",
             "probe_local_asr",
-        }:
+            "create_backup",
+            "restore_backup_cmd",
+            "download_embeddings",
+            "reindex_embeddings",
+        }
+        if workspace.sample and (request.op in mutating_ops or (is_plugin and not is_readonly)):
             raise Notice("体验库仅在本机运行。可以搜索原文，或从最近对话查看带出处的示例。")
-        if request.op in {"capture", "retry", "retry_public_post", "collect_link", "repair_images"}:
+        needs_intake_lock = request.op in {
+            "capture",
+            "retry",
+            "retry_public_post",
+            "collect_link",
+            "repair_images",
+        } or (is_plugin and not is_readonly)
+        if needs_intake_lock:
             # The second intake worker can answer searches while the first fetches.
             # Never let a delayed duplicate refetch displace the in-flight capture.
             if not workspace.intake_lock.acquire(blocking=False):
@@ -906,7 +1545,9 @@ def serve(workspace: Workspace, incoming: TextIO, outgoing: TextIO) -> None:
                 "translate",
                 "repair_images",
                 "open_sample_vault",
-                "download_embeddings",
+                "create_backup",
+                "verify_backup",
+                "restore_backup_cmd",
             }:
                 slow.submit(process, request)
             else:
@@ -917,46 +1558,96 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path)
     parser.add_argument("--sample", action="store_true")
+    parser.add_argument("--upgrade-vault", type=Path)
+    parser.add_argument("--persist-config", action="store_true")
+    parser.add_argument("--sample-vault", action="store_true")
     args = parser.parse_args()
-    channel = sys.stdout
-    with redirect_stdout(sys.stderr):
-        from siftark.catalog.schema import MIGRATIONS
-        from siftark.search.embedder_factory import lazy_embedder
-        from siftark.service.config import default_config
-
-        if args.sample:
-            from siftark.desktop.sample import SAMPLE_ROOT, prepare_sample
-
-            cfg = LibraryConfig((args.root or SAMPLE_ROOT).expanduser().resolve())
-            try:
-                prepare_sample(cfg.library_root)
-            except ValueError:
-                print(json.dumps({"id": 0, "error": "体验库需要一个独立的空目录。"}), file=channel)
-                return
-        else:
-            cfg = default_config(args.root)
-        if cfg.catalog_path.is_file():
-            # Never auto-upgrade a user's old catalog just by opening the new window.
-            uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
-            db = sqlite3.connect(uri, uri=True)
-            try:
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-            finally:
-                db.close()
-            if version != max(MIGRATIONS):
-                message = (
-                    f"此资料库为版本 {version}，客户端需要版本 {max(MIGRATIONS)}。"
-                    "请先备份并核对版本。"
-                )
-                print(json.dumps({"id": 0, "error": message}), file=channel)
-                return
-        service = ClipService(cfg, embedder=None if args.sample else lazy_embedder())
-        workspace = Workspace(service, sample=args.sample)
+    if args.upgrade_vault is not None:
         try:
-            workspace.start()
-            serve(workspace, sys.stdin, channel)
-        finally:
-            workspace.close()
+            result = backup_and_upgrade_vault(
+                args.upgrade_vault,
+                persist_config=args.persist_config,
+                is_sample=args.sample_vault,
+            )
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        except Notice as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), flush=True)
+            raise SystemExit(1) from None
+        return
+    # Reserve real OS fd 1 strictly for the JSON-RPC channel and redirect fd 1 -> fd 2
+    # so C extensions/subprocesses emitting stray stdout bytes cannot corrupt the pipe.
+    raw_channel_fd = os.dup(1)
+    os.dup2(2, 1)
+    channel = os.fdopen(raw_channel_fd, "w", encoding="utf-8", buffering=1)
+    try:
+        with redirect_stdout(sys.stderr):
+            from siftark.catalog.schema import MIGRATIONS
+            from siftark.search.embedder_factory import lazy_embedder
+            from siftark.service.config import default_config
+
+            if args.sample:
+                from siftark.desktop.sample import SAMPLE_ROOT, prepare_sample
+
+                cfg = LibraryConfig((args.root or SAMPLE_ROOT).expanduser().resolve())
+                try:
+                    prepare_sample(cfg.library_root)
+                except ValueError as exc:
+                    print(
+                        json.dumps({"id": 0, "error": str(exc) or "体验库需要一个独立的空目录。"}),
+                        file=channel,
+                        flush=True,
+                    )
+                    return
+            else:
+                cfg = default_config(args.root)
+            if cfg.catalog_path.is_file():
+                # Never auto-upgrade a user's old catalog just by opening the new window.
+                uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
+                db = sqlite3.connect(uri, uri=True)
+                try:
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                finally:
+                    db.close()
+                if version != max(MIGRATIONS):
+                    required = max(MIGRATIONS)
+                    if 0 < version < required:
+                        effective_sample = bool(
+                            args.sample or _looks_like_sample_vault(cfg.library_root)
+                        )
+                        message = (
+                            f"此资料库为版本 {version}，客户端需要版本 {required}。"
+                            "不会自动改动原库；点击「备份并升级」将先生成已校验备份再升级。"
+                        )
+                        payload = {
+                            "id": 0,
+                            "error": message,
+                            "data": {
+                                "upgrade_required": True,
+                                "library_root": str(cfg.library_root),
+                                "from_version": version,
+                                "to_version": required,
+                                "sample": effective_sample,
+                                "persist_config": False,
+                            },
+                        }
+                    else:
+                        message = (
+                            f"此资料库为版本 {version}，客户端需要版本 {required}。"
+                            "请先备份并核对版本。"
+                        )
+                        payload = {"id": 0, "error": message}
+                    print(json.dumps(payload), file=channel, flush=True)
+                    return
+            service = ClipService(cfg, embedder=None if args.sample else lazy_embedder())
+            workspace = Workspace(service, sample=args.sample)
+            try:
+                workspace.start()
+                serve(workspace, sys.stdin, channel)
+            finally:
+                _EMBEDDING_JOBS.cancel()
+                workspace.close()
+    finally:
+        channel.close()
 
 
 if __name__ == "__main__":

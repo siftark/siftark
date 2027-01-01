@@ -390,6 +390,7 @@ impl Ui<'_, '_> {
                     })
                     .child(
                         row()
+                            .w_full()
                             .gap(px(10.))
                             .when(!r.date.is_empty(), |e| {
                                 e.child(type_size(12., p.muted).child(r.date.clone()))

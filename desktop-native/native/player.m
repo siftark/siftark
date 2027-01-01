@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
+#include <arpa/inet.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -19,6 +20,25 @@ static BOOL ClipIsValidYouTubeId(NSString *videoId) {
         }
     }
     return YES;
+}
+
+static BOOL ClipIsIpOrLocalHost(NSString *host) {
+    NSString *lower = host.lowercaseString;
+    if ([lower isEqualToString:@"localhost"] ||
+        [lower hasSuffix:@".localhost"] ||
+        [lower hasSuffix:@".local"]) {
+        return YES;
+    }
+    const char *cstr = [lower UTF8String];
+    if (!cstr) {
+        return YES;
+    }
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, cstr, &v4) == 1 || inet_pton(AF_INET6, cstr, &v6) == 1) {
+        return YES;
+    }
+    return NO;
 }
 
 static BOOL ClipIsValidEmbedHost(NSString *host) {
@@ -41,6 +61,9 @@ static BOOL ClipIsValidEmbedHost(NSString *host) {
         if (!ok) {
             return NO;
         }
+    }
+    if (ClipIsIpOrLocalHost(host)) {
+        return NO;
     }
     return YES;
 }
@@ -74,10 +97,7 @@ static BOOL ClipIsAllowedURL(NSURL *url, BOOL isMainFrame, NSArray<NSArray<NSStr
     }
     NSString *scheme = url.scheme.lowercaseString;
     if (!isMainFrame) {
-        return [scheme isEqualToString:@"https"] ||
-               [scheme isEqualToString:@"about"] ||
-               [scheme isEqualToString:@"blob"] ||
-               [scheme isEqualToString:@"data"];
+        return [scheme isEqualToString:@"https"] || [scheme isEqualToString:@"about"];
     }
     if (![scheme isEqualToString:@"https"]) {
         return NO;
@@ -224,7 +244,7 @@ void *clip_player_create(void) {
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAll;
     config.allowsAirPlayForMediaPlayback = YES;
 
     WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
@@ -317,6 +337,9 @@ void clip_player_destroy(void *handle) {
     ClipPlayerHolder *holder = CFBridgingRelease(handle);
     holder.view.holder = nil;
     holder.view.embeddedWebView = nil;
+    if (@available(macOS 12.0, *)) {
+        [holder.webView setAllMediaPlaybackSuspended:YES completionHandler:nil];
+    }
     [holder.webView stopLoading];
     holder.webView.navigationDelegate = nil;
     holder.webView.UIDelegate = nil;

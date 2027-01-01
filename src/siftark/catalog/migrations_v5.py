@@ -101,3 +101,44 @@ def apply_v5(conn: sqlite3.Connection) -> None:
     # --- resources：保存意图（契约 §2.3） ---
     s = "ALTER TABLE resources ADD COLUMN save_intent TEXT"
     conn.execute(s)
+    # --- 校验 IF NOT EXISTS 表结构未被既有异常表屏蔽（CORE-BUG-11） ---
+    required_columns: dict[str, frozenset[str]] = {
+        "derived_sets": frozenset(
+            {"derivation_id", "capture_id", "kind", "revision", "is_current", "basis", "created_at"}
+        ),
+        "capture_quality": frozenset(
+            {
+                "capture_id",
+                "fetch",
+                "extract",
+                "index_status",
+                "summary_status",
+                "sections_found",
+                "missing_detail",
+                "method",
+                "checked_at",
+                "confidence",
+            }
+        ),
+        "topics": frozenset({"topic_id", "title", "description", "created_at", "updated_at"}),
+        "topic_members": frozenset({"topic_id", "resource_id", "added_at", "reason", "sort_key"}),
+        "approval_requests": frozenset(
+            {
+                "request_id",
+                "resource_id",
+                "scopes",
+                "requested_by",
+                "status",
+                "created_at",
+                "decided_at",
+                "decided_by",
+                "note",
+            }
+        ),
+    }
+    for table, expected in required_columns.items():
+        actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        missing = expected - actual
+        if missing:
+            msg = f"v5 迁移表结构冲突：{table} 缺少必需列 {sorted(missing)}"
+            raise RuntimeError(msg)

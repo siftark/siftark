@@ -119,3 +119,26 @@ def test_policy_rejects_non_bool_enabled(tmp_path):
     p.write_text(__import__("json").dumps(doc, ensure_ascii=False) + "\n", "utf-8")
     with pytest.raises(PolicyLoadError):
         load_policy(p)
+
+
+@pytest.mark.parametrize(
+    "spoof_url",
+    [
+        "http://127.0.0.1@evil.example:8765",
+        "http://127.0.0.1.evil.example:8765",
+        "http://127.0.0.1.nip.io:8765",
+        "http://localhost@evil.example:8765",
+        "http://localhost.evil.example:8765",
+        "http://[::1]@evil.example:8765",
+        "http://[::1].evil.example:8765",
+        "http://127.0.0.1:8765@169.254.169.254",
+        "http://127.0.0.1:8765?x=1",
+        "https://127.0.0.1:8765",
+    ],
+)
+def test_policy_rejects_spoofed_loopback_base_urls(tmp_path, spoof_url):
+    doc = _doc_with({"enabled": True, "base_url": spoof_url})
+    p = tmp_path / "policy.json"
+    p.write_text(__import__("json").dumps(doc, ensure_ascii=False) + "\n", "utf-8")
+    with pytest.raises(PolicyLoadError):
+        load_policy(p)

@@ -65,7 +65,12 @@ def test_chrome_extension_id_and_scope_are_stable():
         "scripting",
     }
     [content] = manifest["content_scripts"]
-    assert content["matches"] == ["https://x.com/*"] and not content.get("all_frames")
+    assert content["matches"] == [
+        "https://x.com/*",
+        "https://twitter.com/*",
+        "https://mobile.x.com/*",
+        "https://pro.x.com/*",
+    ] and not content.get("all_frames")
     for path in [
         *content["js"],
         *manifest["icons"].values(),

@@ -248,13 +248,14 @@ test("readRichPage walks visible childNodes, preserves nested images, converts t
     });
     assert.ok(filtered.packet.unavailable.some(u => u.ordinal === 1 && u.reason === "filtered"));
 
-    // /~alice/ image URL is filtered cleanly without rejecting page body or note.
-    assert.equal(allowedUrl("https://cdn.example.org/~alice/chart.png"), false);
+    // Valid ~user public_html URLs are allowed; ~/ home-dir paths are filtered cleanly.
+    assert.equal(allowedUrl("https://cs.stanford.edu/~karpathy/blog.html"), true);
+    assert.equal(allowedUrl("https://cdn.example.org/~/secrets/chart.png"), false);
     const tilde = payload({
       mode: "page_rich",
       url: "https://example.org/tilde",
       blocks: [{type: "paragraph", text: "正文仍在"}, {type: "figure", ref: 1}],
-      media: [{ordinal: 1, role: "remote_image", url: "https://cdn.example.org/~alice/chart.png"}],
+      media: [{ordinal: 1, role: "remote_image", url: "https://cdn.example.org/~/secrets/chart.png"}],
       note: "重要备注",
     });
     assert.ok(tilde.packet);

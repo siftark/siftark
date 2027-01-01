@@ -28,7 +28,38 @@ MAX_SCRATCH_BYTES = 128_000
 
 
 def sandbox_profile(workdir: Path) -> str:
-    directory = json.dumps(str(workdir.resolve()))
+    resolved = workdir.resolve()
+    directory = json.dumps(str(resolved), ensure_ascii=False)
+    metadata_rules = ['    (literal "/")']
+    seen_meta: set[Path] = {Path("/")}
+    for ancestor in reversed(resolved.parents):
+        if ancestor not in seen_meta:
+            seen_meta.add(ancestor)
+            metadata_rules.append(f"    (literal {json.dumps(str(ancestor), ensure_ascii=False)})")
+    metadata_rules.extend(
+        [
+            f"    (subpath {directory})",
+            '    (subpath "/System/Library")',
+            '    (subpath "/System/iOSSupport")',
+            '    (subpath "/System/Cryptexes")',
+            '    (subpath "/System/Volumes/Preboot/Cryptexes")',
+            '    (subpath "/bin")',
+            '    (subpath "/sbin")',
+            '    (subpath "/usr/bin")',
+            '    (subpath "/usr/sbin")',
+            '    (subpath "/usr/lib")',
+            '    (subpath "/usr/share")',
+            '    (subpath "/Library/Developer/CommandLineTools")',
+            '    (subpath "/private/var/db/dyld")',
+            '    (literal "/private/var/select/sh")',
+            '    (literal "/dev")',
+            '    (literal "/dev/null")',
+            '    (literal "/dev/random")',
+            '    (literal "/dev/urandom")',
+            '    (subpath "/dev/fd")',
+        ]
+    )
+    metadata_block = "\n".join(metadata_rules)
     return f"""(version 1)
 (deny default)
 (allow process-exec process-fork)
@@ -36,7 +67,8 @@ def sandbox_profile(workdir: Path) -> str:
 (allow signal (target self))
 (allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.pagesize" "hw.memsize"
     "hw.cputype" "hw.cpusubtype" "hw.optional.arm64" "kern.osrelease" "kern.osversion"))
-(allow file-read-metadata)
+(allow file-read-metadata
+{metadata_block})
 (allow file-read*
     (literal "/")
     (subpath "/System/Library")
@@ -144,18 +176,21 @@ def run_command(
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
     except OSError:
         return _error("sandbox_unavailable", "命令隔离工具未能启动，请检查本机环境。")
     output = bytearray()
+    stderr_buf = bytearray()
     state = "completed"
     start = time.monotonic()
     assert process.stdout is not None
+    assert process.stderr is not None
     try:
         with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stdout, selectors.EVENT_READ, data="stdout")
+            selector.register(process.stderr, selectors.EVENT_READ, data="stderr")
             while selector.get_map():
                 if cancel_event is not None and cancel_event.is_set():
                     state = "cancelled"
@@ -169,7 +204,10 @@ def run_command(
                         selector.unregister(key.fileobj)
                         continue
                     remaining = MAX_OUTPUT_BYTES - len(output)
-                    output.extend(data[:remaining])
+                    chunk = data[:remaining]
+                    output.extend(chunk)
+                    if key.data == "stderr":
+                        stderr_buf.extend(chunk)
                     if len(data) > remaining:
                         state = "output_limit"
                         break
@@ -190,8 +228,12 @@ def run_command(
                     process.kill()
         process.wait(timeout=2)
         process.stdout.close()
+        process.stderr.close()
     text = output.decode("utf-8", errors="replace")
-    if "sandbox-exec:" in text or process.returncode in (71, -signal.SIGABRT):
+    stderr_text = stderr_buf.decode("utf-8", errors="replace")
+    if process.returncode == -signal.SIGABRT or (
+        process.returncode in (64, 65, 71) and stderr_text.lstrip().startswith("sandbox-exec:")
+    ):
         return _error("sandbox_unavailable", "此运行环境不允许启用命令隔离，已停止执行。")
     text = safe_text(text).replace(str(directory), "<临时工作目录>")
     return {

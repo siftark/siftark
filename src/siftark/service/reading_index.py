@@ -79,7 +79,10 @@ class ReadingIndex:
                 if self._db is not None:
                     self._db.close()
                 self._db = sqlite3.connect(
-                    self.path.resolve().as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                    self.path.resolve().as_uri() + "?mode=ro",
+                    uri=True,
+                    check_same_thread=False,
+                    timeout=30.0,
                 )
                 self._db.row_factory = sqlite3.Row
                 self._version = None

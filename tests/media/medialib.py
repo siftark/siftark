@@ -117,7 +117,7 @@ def seed_media_library(
             media_rel,
             "video/mp4" if media_kind == "video_cache" else "audio/mp4",
             len(media_bytes) if with_media else 0,
-            sha256_bytes(media_bytes) if with_media else "0" * 64,
+            sha256_bytes(media_bytes) if with_media else sha256_bytes(b""),
         ),
     )
     conn.commit()

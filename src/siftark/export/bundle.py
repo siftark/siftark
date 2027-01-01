@@ -50,6 +50,7 @@ from pathlib import Path
 
 from siftark.contracts.enums import NON_SOURCE_ORIGINS
 from siftark.export.attachments import BundleAttachment, CopyOutcome, copy_local_media
+from siftark.export.public_text import sanitize_url_for_display
 from siftark.export.redact import assert_no_leaks, redact_string
 from siftark.export.schema import BUNDLE_SCHEMA_VERSION
 from siftark.export.selection import ExportScope, ResolvedScope
@@ -625,7 +626,9 @@ def _build_item(
     if capture_id is not None:
         row = conn.execute(_SQL_CAPTURE_URL, (capture_id,)).fetchone()
         if row is not None:
-            submitted_url = red(str(row["submitted_url"]))
+            raw_url = str(row["submitted_url"])
+            sanitized_url = sanitize_url_for_display(raw_url)
+            submitted_url = red(sanitized_url if sanitized_url is not None else raw_url)
             captured_at = red(str(row["captured_at"]))
         blocks, total, truncated = _pull_blocks(conn, rid, capture_id)
         # Indexed copies of personal notes are already exported in item.notes.

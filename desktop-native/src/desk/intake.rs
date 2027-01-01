@@ -96,9 +96,10 @@ impl Desk {
         }
         if self.busy() || self.collecting() {
             self.notice = Some("正在保存，请稍后再拖入文件。".into());
-        } else if paths.paths().len() != 1 {
-            self.notice = Some("一次请拖入一个文件，方便为它填写来源。".into());
-        } else if !self.sample
+        } else if paths.paths().is_empty() {
+            return;
+        } else if paths.paths().len() == 1
+            && !self.sample
             && paths.paths()[0]
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("opml"))
@@ -107,8 +108,38 @@ impl Desk {
             self.import_list(paths.paths()[0].clone());
         } else if self.file.is_some() || (self.route != Route::Capture && self.unsaved_clip(cx)) {
             self.notice = Some("已有未保存的收藏，请先处理，或在新建收藏中更换文件。".into());
-        } else if self.accept_file(paths.paths()[0].clone()) && self.route != Route::Capture {
-            self.go(Route::Capture, window, cx);
+        } else {
+            let formats = &self.nav.imports;
+            let supported: Vec<PathBuf> = paths
+                .paths()
+                .iter()
+                .filter(|p| {
+                    matches_suffix(p, &formats.image)
+                        || matches_suffix(p, &formats.file)
+                        || matches_suffix(p, &formats.video)
+                })
+                .cloned()
+                .collect();
+            if supported.is_empty() {
+                self.notice =
+                    Some("暂不支持此格式。请选择 Markdown、HTML、图片或音视频文件。".into());
+            } else {
+                let mut iter = supported.into_iter();
+                if let Some(first) = iter.next() {
+                    self.drop_queue.extend(iter);
+                    let remaining = self.drop_queue.len();
+                    if self.accept_file(first) {
+                        if self.route != Route::Capture {
+                            self.go(Route::Capture, window, cx);
+                        }
+                        if remaining > 0 {
+                            self.notice = Some(format!(
+                                "已载入第 1 个文件，队列中另有 {remaining} 个待保存。"
+                            ));
+                        }
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -156,15 +187,8 @@ impl Desk {
             self.notice = Some("识别到多条链接，请切换到批量收藏。".into());
             return;
         }
-        if url.is_empty() && !self.file.as_deref().is_some_and(|path| self.is_image(path)) {
-            self.notice = Some(
-                if self.file.is_some() {
-                    "请补充来源链接，用来识别这份内容。"
-                } else {
-                    "先粘贴链接或选择文件。"
-                }
-                .into(),
-            );
+        if url.is_empty() && self.file.is_none() {
+            self.notice = Some("先粘贴链接或选择文件。".into());
             return;
         }
         self.notice = None;

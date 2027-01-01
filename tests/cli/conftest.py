@@ -18,7 +18,7 @@ from siftark.policy import NetworkGuard, Policy
 
 ARTICLE_URL = "https://blog.example.com/posts/local-first-library"
 FIXTURES_DIR = Path(__file__).parent.parent / "adapters" / "fixtures"
-_PUBLIC_ADDR = ["203.0.113.10"]
+_PUBLIC_ADDR = ["93.184.216.34"]
 
 
 @pytest.fixture(autouse=True)

@@ -212,3 +212,55 @@ class TestDeterminism:
         assert len(md_pairs) == len(json_citations)
         dumped = json.dumps(full_bundle.to_dict(), ensure_ascii=False)
         assert all(c.quote in dumped for c in json_citations)
+
+
+def test_submitted_url_query_stripped_and_dangerous_md_links_neutralized(conn, libroot):
+    from siftark.contracts import ContentBlock
+    from siftark.service.indexing import write_blocks
+
+    conn.execute("BEGIN")
+    conn.execute(
+        "INSERT INTO resources (resource_id, platform, native_id, content_type, title) "
+        "VALUES ('res_sec10', 'web', 'u-sec10', 'article', "
+        "'Title [click](javascript:alert(1)) [d](data:text/html,hi) [v](vbscript:msg)')"
+    )
+    conn.execute(
+        "INSERT INTO captures (capture_id, resource_id, submitted_url, captured_at, "
+        "access_state, adapter, coverage_mode, dir) VALUES ('cap_sec10', 'res_sec10', "
+        "'https://example.com/path?utm=1&code=secretcode#frag', '2026-10-01T00:00:00Z', "
+        "'public', 'web', 'full_text', 'd')"
+    )
+    conn.execute(
+        "INSERT INTO user_notes (note_id, resource_id, kind, body, author, status, created_at) "
+        "VALUES ('note_sec10', 'res_sec10', 'note', '[x](javascript:alert(2))', "
+        "'user', 'active', '2026-10-02T00:00:00Z')"
+    )
+    write_blocks(
+        conn,
+        "cap_sec10",
+        [ContentBlock(text="body", kind="paragraph", origin="source", ord=0)],
+    )
+    conn.commit()
+    bundle = build_bundle(
+        conn,
+        ExportScope(resource_ids=["res_sec10"]),
+        library_root=libroot,
+        include_blocks=True,
+        now=FIXED_NOW,
+    )
+    assert bundle.items[0].submitted_url == "https://example.com/path"
+    from dataclasses import replace
+
+    # Simulate legacy/corrupted block metadata containing control chars.
+    item = bundle.items[0]
+    assert item.origin_blocks is not None
+    dirty_block = replace(item.origin_blocks[0], kind="para\x07graph", origin="web\x00clip")
+    bundle = replace(bundle, items=(replace(item, origin_blocks=(dirty_block,)),))
+    md = render_markdown(bundle)
+    assert "secretcode" not in md
+    assert "utm=1" not in md
+    assert "](javascript:" not in md
+    assert "](data:" not in md
+    assert "](vbscript:" not in md
+    assert "\x07" not in md
+    assert "\x00" not in md

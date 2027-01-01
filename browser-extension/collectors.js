@@ -50,19 +50,15 @@ export function matchCollector(url) {
 
 export function canonicalizeWithCollectors(input) {
   if (typeof input !== "string" || !input) return input;
-  let current = input;
-  for (const col of activeCollectors) {
-    if (!col || typeof col.canonicalize !== "function") continue;
-    try {
-      const next = col.canonicalize(current);
-      if (typeof next === "string" && next) {
-        current = next;
-      }
-    } catch {
-      /* Ignore faulty collector canonicalizer and preserve current URL. */
-    }
+  const col = matchCollector(input);
+  if (!col || typeof col.canonicalize !== "function") return input;
+  try {
+    const next = col.canonicalize(input);
+    return typeof next === "string" && next ? next : input;
+  } catch {
+    /* Ignore faulty collector canonicalizer and preserve original URL. */
+    return input;
   }
-  return current;
 }
 
 export function extraShortLinkHosts() {

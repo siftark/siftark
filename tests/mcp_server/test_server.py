@@ -326,7 +326,10 @@ async def test_ask_library_zero_citation_answer_voided(session, seeder, monkeypa
 # ---------------------------------------------------------------------------
 
 
-async def test_request_processing_index_and_unapproved_asr(session, seeder):
+async def test_request_processing_index_and_unapproved_asr(session, service, seeder):
+    from siftark.jobs import new_ulid
+    from siftark.plugins import PlatformPlugin, Plugin, register_plugin, reset_plugins
+
     seeder(text="处理工具冒烟：正文独有词。", title="处理工具")
     listed = await call(session, "list_resources", {})
     rid = listed["items"][0]["resource_id"]
@@ -338,11 +341,20 @@ async def test_request_processing_index_and_unapproved_asr(session, seeder):
     assert index_entry["job_id"]
     assert "pending_worker" in index_entry["message"] or "执行器" in index_entry["message"]
 
-    asr = await call(session, "request_processing", {"resource_id": rid, "actions": ["asr"]})
-    (asr_entry,) = asr["results"]
-    assert asr_entry["status"] == "awaiting_human_confirmation"
-    assert asr_entry["request_id"]  # 登记待确认请求，零执行
-    assert "人类批准" in asr_entry["message"]
+    # Non-video resource must NOT create a bogus pending ASR request.
+    art_asr = await call(session, "request_processing", {"resource_id": rid, "actions": ["asr"]})
+    assert art_asr["results"][0]["status"] == "unsupported"
+    with service.catalog_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM action_requests").fetchone()[0] == 0
+
+    # Standalone OCR must be rejected rather than mapped to a pending vision approval.
+    ocr_err = await call_error(
+        session, "request_processing", {"resource_id": rid, "actions": ["ocr"]}
+    )
+    assert "ocr" in ocr_err and "vision" in ocr_err
+    with service.catalog_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
 
     bad = await call_error(
         session,
@@ -350,6 +362,69 @@ async def test_request_processing_index_and_unapproved_asr(session, seeder):
         {"resource_id": rid, "actions": ["nuclear"]},
     )
     assert "不支持的 action" in bad
+
+    # Supported local-ASR video creates ONLY action_requests (no duplicate approval_requests)
+    # and ignores unrelated action_kind rows in action_grants.
+    register_plugin(
+        Plugin(
+            name="test-local-asr",
+            platforms=(
+                PlatformPlugin(
+                    id="demo_asr",
+                    label="Demo ASR",
+                    source_kind="demo_asr",
+                    is_video=True,
+                    supports_local_asr=True,
+                ),
+            ),
+        )
+    )
+    try:
+        v_rid, v_cid = new_ulid(), new_ulid()
+        with service.catalog_connection() as conn:
+            conn.execute(
+                "INSERT INTO resources(resource_id, platform, native_id, content_type, title) "
+                "VALUES (?, 'demo_asr', 'vid-1', 'video', 'ASR 测试视频')",
+                (v_rid,),
+            )
+            conn.execute(
+                "INSERT INTO captures(capture_id, resource_id, submitted_url, captured_at, "
+                "access_state, adapter, adapter_revision, coverage_mode, coverage_complete, "
+                "missing, dir) VALUES (?, ?, 'https://demo.example/v/1', "
+                "'2026-12-31T00:00:00.000Z', 'public', 'demo_asr', '1', 'metadata_only', "
+                "0, '[\"subtitle\"]', ?)",
+                (v_cid, v_rid, f"objects/{v_rid}/captures/{v_cid}"),
+            )
+            conn.execute(
+                "INSERT INTO action_grants(grant_id, grant_type, action_kind, resource_id, "
+                "capture_id, destination_mode, endpoint_fingerprint, keep_audio, "
+                "allow_audio_fetch, policy_revision, decided_by, state, created_at) "
+                "VALUES (?, 'single_action', 'other.unrelated.action', ?, ?, 'local_only', "
+                "'fp', 0, 0, 'rev1', 'desktop_human', 'active', '2026-12-31T00:00:00Z')",
+                (new_ulid(), v_rid, v_cid),
+            )
+            conn.commit()
+        asr = await call(
+            session,
+            "request_processing",
+            {"resource_id": v_rid, "capture_id": v_cid, "actions": ["asr"]},
+        )
+        (asr_entry,) = asr["results"]
+        assert asr_entry["status"] == "awaiting_human_confirmation"
+        assert asr_entry["action_id"]
+        assert "request_id" not in asr_entry
+        assert asr_entry["next_action"] == "confirm_in_desktop"
+        assert "人类批准" in asr_entry["message"]
+        with service.catalog_connection() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM action_requests WHERE resource_id=?", (v_rid,)
+                ).fetchone()[0]
+                == 1
+            )
+    finally:
+        reset_plugins()
 
 
 async def test_get_processing_status_shape(session, seeder):

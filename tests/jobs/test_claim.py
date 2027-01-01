@@ -59,8 +59,8 @@ class TestClaim:
         assert takeover is not None and takeover.job_id == job_id
         assert takeover.owner == "worker-B"
         # 旧 owner 续约失败（已被夺走）
-        assert queue.renew_lease(job_id, "worker-A") is False
-        assert queue.renew_lease(job_id, "worker-B") is True
+        assert queue.renew_lease(job_id, "worker-A", now=t_late) is False
+        assert queue.renew_lease(job_id, "worker-B", now=t_late) is True
 
     def test_claim_fifo_order(self, queue, conn, resource):
         first_id = queue.new_job(resource, kind="summarize")

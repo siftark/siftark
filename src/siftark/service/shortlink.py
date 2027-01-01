@@ -30,7 +30,7 @@ import httpx
 
 from siftark.adapters.web.fetch import USER_AGENT, _redirect_guard_hook
 from siftark.identity.parsers import IdentityError, _strip_xsec_params
-from siftark.policy.network import FETCH_EXTERNAL, NetworkGuard
+from siftark.policy.network import FETCH_EXTERNAL, NetworkGuard, make_pinned_client
 
 __all__ = [
     "MAX_EXPAND_HOPS",
@@ -104,13 +104,23 @@ class HttpShortLinkExpander:
         :raises ShortLinkExpandError: 超时 / 传输失败 / 断链 / 超跳数上限
         """
         current = short_url
-        with httpx.Client(
-            transport=self.transport,
-            follow_redirects=False,
-            timeout=self.timeout_s,
-            headers={"User-Agent": USER_AGENT},
-            event_hooks={"request": [_redirect_guard_hook(self.guard)]},
-        ) as client:
+        if self.transport is not None:
+            client_ctx = httpx.Client(
+                transport=self.transport,
+                follow_redirects=False,
+                timeout=self.timeout_s,
+                trust_env=False,
+                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+                event_hooks={"request": [_redirect_guard_hook(self.guard)]},
+            )
+        else:
+            client_ctx = make_pinned_client(
+                self.guard,
+                timeout=self.timeout_s,
+                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+                follow_redirects=False,
+            )
+        with client_ctx as client:
             for _ in range(MAX_EXPAND_HOPS):
                 # 逐跳闸门（显式前置；事件钩子同检查为双保险）
                 self.guard.check_url(current, FETCH_EXTERNAL)

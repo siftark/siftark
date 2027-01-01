@@ -514,7 +514,15 @@ def test_dry_run_lists_existing_cache_media_only_readonly(tmp_path) -> None:
     seed.conn.execute(
         "INSERT INTO artifacts (artifact_id, capture_id, kind, path, mime, bytes, sha256) "
         "VALUES (?,?,?,?,?,?,?)",
-        (new_ulid(), seed.capture_id, "video_cache", gone_rel, "video/mp4", 10, "0" * 64),
+        (
+            new_ulid(),
+            seed.capture_id,
+            "video_cache",
+            gone_rel,
+            "video/mp4",
+            10,
+            sha256_bytes(b"0123456789"),
+        ),
     )
     seed.conn.commit()
     media_stat_before = seed.media_path.stat()
@@ -610,7 +618,15 @@ def test_settle_same_content_renamed_target_on_name_collision(tmp_path) -> None:
     seed.conn.execute(
         "INSERT INTO artifacts (artifact_id, capture_id, kind, path, mime, bytes, sha256) "
         "VALUES (?,?,?,?,?,?,?)",
-        (new_ulid(), seed.capture_id, "video_cache", seed.media_rel, "video/mp4", 12, "0" * 64),
+        (
+            new_ulid(),
+            seed.capture_id,
+            "video_cache",
+            seed.media_rel,
+            "video/mp4",
+            len(b"NEW-BITSTREAM"),
+            sha256_bytes(b"NEW-BITSTREAM"),
+        ),
     )
     seed.conn.commit()
 

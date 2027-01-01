@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import uuid
+import warnings
 from pathlib import Path
 
 from siftark.plugins import BrowserClientSpec, iter_browser_clients
@@ -27,15 +28,65 @@ CORE_BROWSERS: tuple[BrowserClientSpec, ...] = (
     BrowserClientSpec("chromium", "Chromium", "Chromium", "host"),
 )
 
+_CORE_BROWSER_IDS: frozenset[str] = frozenset(spec.id for spec in CORE_BROWSERS)
 CLIENT_NAMES: dict[str, str] = {spec.id: spec.display_name for spec in CORE_BROWSERS}
 
 PENDING = {"v": 1, "state": "pending", "mode": "bookmark_visible", "catchUp": True}
 
 
-def browser_clients() -> dict[str, BrowserClientSpec]:
-    """Return all registered Chromium browser specs (built-in OSS + installed plugins)."""
-    specs: dict[str, BrowserClientSpec] = {spec.id: spec for spec in CORE_BROWSERS}
+def _has_bad_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in value)
+
+
+def _is_safe_segment(value: object) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if value in (".", "..") or "/" in value or ":" in value or _has_bad_chars(value):
+        return False
+    return not Path(value).is_absolute()
+
+
+def _is_safe_relpath(value: object) -> bool:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if value.startswith("/") or ":" in value or _has_bad_chars(value):
+        return False
+    parts = value.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def is_valid_plugin_browser_spec(spec: BrowserClientSpec) -> bool:
+    """Validate plugin ``BrowserClientSpec`` cannot collide with core IDs or escape paths."""
+    if not _is_safe_segment(spec.id) or spec.id in _CORE_BROWSER_IDS:
+        return False
+    if not _is_safe_segment(spec.display_name):
+        return False
+    if not _is_safe_relpath(spec.app_support_relpath):
+        return False
+    return _is_safe_segment(spec.launcher_name)
+
+
+def safe_plugin_browser_clients() -> list[BrowserClientSpec]:
+    """Return validated plugin browser specs, skipping colliding or unsafe entries."""
+    out: list[BrowserClientSpec] = []
+    seen = set(_CORE_BROWSER_IDS)
     for plugin_spec in iter_browser_clients():
+        if not is_valid_plugin_browser_spec(plugin_spec) or plugin_spec.id in seen:
+            warnings.warn(
+                f"Ignoring invalid or colliding plugin browser spec: {plugin_spec.id!r}",
+                UserWarning,
+                stacklevel=2,
+            )
+            continue
+        seen.add(plugin_spec.id)
+        out.append(plugin_spec)
+    return out
+
+
+def browser_clients() -> dict[str, BrowserClientSpec]:
+    """Return all registered Chromium browser specs (built-in OSS + validated plugins)."""
+    specs: dict[str, BrowserClientSpec] = {spec.id: spec for spec in CORE_BROWSERS}
+    for plugin_spec in safe_plugin_browser_clients():
         specs[plugin_spec.id] = plugin_spec
     return specs
 
@@ -44,12 +95,19 @@ def client_display_name(client: Client) -> str:
     specs = browser_clients()
     if client not in specs:
         raise ValueError(f"Unsupported browser client: {client!r}")
-    return specs[client].display_name
+    name = specs[client].display_name
+    if not _is_safe_segment(name):
+        raise ValueError(f"Unsafe browser display name: {name!r}")
+    return name
 
 
 def receipt_path(client: Client = "chrome") -> Path:
-    support = Path.home() / "Library/Application Support/Siftark"
-    return support / client_display_name(client) / "x-bookmarks-setup.json"
+    support = (Path.home() / "Library/Application Support/Siftark").resolve(strict=False)
+    target = support / client_display_name(client) / "x-bookmarks-setup.json"
+    resolved = target.resolve(strict=False)
+    if not resolved.is_relative_to(support) or resolved.parent == support:
+        raise ValueError(f"Setup path escapes support directory: {client!r}")
+    return target
 
 
 def _read(path: Path) -> dict:

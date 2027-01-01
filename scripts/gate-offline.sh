@@ -18,8 +18,9 @@ git --git-dir="$repository" archive "$commit" scripts/gate-offline.Dockerfile py
 docker build --iidfile "$scratch/image" -f "$context/scripts/gate-offline.Dockerfile" "$context"
 
 # Pass the optional scale flag explicitly. The rest of the host environment stays out.
+# Accept SIFTARK_SCALE as primary while forwarding legacy CLIP_SCALE read by tests/scale/conftest.py.
 scale=0
-if [[ ${CLIP_SCALE:-0} == 1 ]]; then scale=1; fi
+if [[ ${SIFTARK_SCALE:-${CLIP_SCALE:-0}} == 1 ]]; then scale=1; fi
 
 # Only Git content objects and their shallow boundary cross into the test container.
 tar -cf - -C "$repository" objects shallow |

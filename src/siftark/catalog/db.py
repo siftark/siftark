@@ -13,6 +13,7 @@ schema.MIGRATIONS 注册新版本，不改旧表。旧代码遇到新库
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from pathlib import Path
 
@@ -35,6 +36,7 @@ _PRAGMA_VERSION_SQL: dict[int, str] = {
     6: "PRAGMA user_version = 6",
     7: "PRAGMA user_version = 7",
     8: "PRAGMA user_version = 8",
+    9: "PRAGMA user_version = 9",
 }
 
 
@@ -59,7 +61,12 @@ def connect(path: str | Path) -> sqlite3.Connection:
     """
     conn = sqlite3.connect(path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
+    path_str = str(path)
+    if path_str != ":memory:" and "mode=ro" not in path_str:
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("PRAGMA journal_mode=WAL")
     enabled = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     if enabled != 1:
         conn.close()
@@ -112,8 +119,15 @@ def migrate(conn: sqlite3.Connection, target: int | None = None) -> int:
         if step is None:
             msg = f"缺少 {version} 的迁移函数（MIGRATIONS 注册表断档）"
             raise MigrationError(msg)
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         try:
+            locked_current = current_version(conn)
+            if locked_current > latest:
+                msg = f"库 user_version={locked_current} 高于代码已知最新版本 {latest}，拒绝使用"
+                raise MigrationError(msg)
+            if locked_current >= version:
+                conn.rollback()
+                continue
             step(conn)
             conn.execute(_pragma_user_version_sql(version))
             conn.commit()

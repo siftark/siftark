@@ -83,6 +83,7 @@ class PlatformPlugin:
     image_referer_rules: tuple[tuple[str, str], ...] = ()
     external_url_prefixes: tuple[str, ...] = ()
     embed_rule: EmbedRule | None = None
+    embed_rules: tuple[EmbedRule, ...] = ()
     is_video: bool = False
     supports_local_asr: bool = False
     hide_when_embedded: bool = False
@@ -149,6 +150,7 @@ class Plugin:
     cli_register: Callable[..., None] | None = None
     packaged_cli_commands: frozenset[str] = frozenset()
     bridge_commands: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
+    pending_dirs: tuple[str, ...] = ()
 
 
 _lock = threading.RLock()
@@ -176,12 +178,49 @@ def _discover_entry_points() -> tuple[Plugin, ...]:
     return tuple(loaded)
 
 
+def _warn_plugin_conflicts(plugins: Sequence[Plugin]) -> None:
+    seen_platforms: dict[str, str] = {}
+    seen_browsers: dict[str, str] = {}
+    vault_owners: list[str] = []
+    for plugin in plugins:
+        for plat in plugin.platforms:
+            prev = seen_platforms.get(plat.id)
+            if prev is not None:
+                log.warning(
+                    "Duplicate Siftark platform plugin id %r from %r (previously registered by %r)",
+                    plat.id,
+                    plugin.name,
+                    prev,
+                )
+            else:
+                seen_platforms[plat.id] = plugin.name
+        for browser in plugin.browsers:
+            prev = seen_browsers.get(browser.id)
+            if prev is not None:
+                log.warning(
+                    "Duplicate Siftark browser client id %r from %r (previously registered by %r)",
+                    browser.id,
+                    plugin.name,
+                    prev,
+                )
+            else:
+                seen_browsers[browser.id] = plugin.name
+        if plugin.vault_provider is not None:
+            vault_owners.append(f"{plugin.name}:{plugin.vault_provider.id}")
+    if len(vault_owners) > 1:
+        log.warning(
+            "Multiple Siftark VaultProviders registered (%s); only the first will be active",
+            ", ".join(vault_owners),
+        )
+
+
 def load_plugins(*, force_reload: bool = False) -> tuple[Plugin, ...]:
     """Load installed ``siftark.plugins`` entry points (cached after first call)."""
     global _discovered
     with _lock:
         if _discovered is None or force_reload:
             _discovered = _discover_entry_points()
+            _warn_plugin_conflicts((*_discovered, *_manual))
         return (*_discovered, *_manual)
 
 
@@ -196,6 +235,7 @@ def register_plugin(plugin: Plugin) -> None:
         raise TypeError(f"Expected Plugin instance, got {type(plugin).__name__}")
     with _lock:
         _manual.append(plugin)
+        _warn_plugin_conflicts((*(_discovered or ()), *_manual))
 
 
 def reset_plugins() -> None:

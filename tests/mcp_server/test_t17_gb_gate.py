@@ -179,14 +179,59 @@ async def test_gb_reports_unknown_and_missing_honestly(gb_session, gb_rid):
     assert "50" in msg  # 预算越界脱敏报错
 
 
-async def test_gb_asr_awaiting_and_missing_executor(gb_session, gb_rid):
+async def test_gb_asr_awaiting_and_missing_executor(gb_session, gb_service, gb_rid):
     """ASR 待批准（MCP 通道 awaiting，零执行）+ 缺执行器（pending_worker）。"""
-    asr = await _call(
+    from siftark.jobs import new_ulid
+    from siftark.plugins import PlatformPlugin, Plugin, register_plugin, reset_plugins
+
+    # Non-video article returns unsupported with zero pending rows created.
+    art_asr = await _call(
         gb_session, "request_processing", {"resource_id": gb_rid, "actions": ["asr"]}
     )
-    (entry,) = asr["results"]
-    assert entry["status"] == "awaiting_human_confirmation"
-    assert entry["request_id"]
+    assert art_asr["results"][0]["status"] == "unsupported"
+
+    register_plugin(
+        Plugin(
+            name="gb-local-asr",
+            platforms=(
+                PlatformPlugin(
+                    id="gb_asr",
+                    label="GB ASR",
+                    source_kind="gb_asr",
+                    is_video=True,
+                    supports_local_asr=True,
+                ),
+            ),
+        )
+    )
+    try:
+        v_rid, v_cid = new_ulid(), new_ulid()
+        with gb_service.catalog_connection() as conn:
+            conn.execute(
+                "INSERT INTO resources(resource_id, platform, native_id, content_type, title) "
+                "VALUES (?, 'gb_asr', 'gb-vid-1', 'video', 'GB 测试视频')",
+                (v_rid,),
+            )
+            conn.execute(
+                "INSERT INTO captures(capture_id, resource_id, submitted_url, captured_at, "
+                "access_state, adapter, adapter_revision, coverage_mode, coverage_complete, "
+                "missing, dir) VALUES (?, ?, 'https://gb.example/v/1', "
+                "'2026-12-31T00:00:00.000Z', 'public', 'gb_asr', '1', 'metadata_only', "
+                "0, '[\"subtitle\"]', ?)",
+                (v_cid, v_rid, f"objects/{v_rid}/captures/{v_cid}"),
+            )
+            conn.commit()
+        asr = await _call(
+            gb_session,
+            "request_processing",
+            {"resource_id": v_rid, "capture_id": v_cid, "actions": ["asr"]},
+        )
+        (entry,) = asr["results"]
+        assert entry["status"] == "awaiting_human_confirmation"
+        assert entry["action_id"]
+        assert "request_id" not in entry
+    finally:
+        reset_plugins()
 
     proc = await _call(gb_session, "get_processing_status", {"resource_id": gb_rid})
     assert isinstance(proc["jobs"], list)

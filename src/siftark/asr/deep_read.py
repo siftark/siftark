@@ -101,8 +101,8 @@ KIND_AUDIO = "audio"
 #: 保留迁入后的媒体资产 kind（R02-T11：契约 §1.2，注释外新值沿用先例）
 KIND_VIDEO = "video"
 
-#: 需要提取音频的视频容器后缀；其余（m4a/mp3/wav/aac/flac）直接送转写
-VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".webm"})
+#: 需要提取音频的视频容器后缀；其余（m4a/mp3/wav/aac/flac/ogg/opus）直接送转写
+VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".webm", ".mkv"})
 
 #: 深读覆盖度（manifest schema §3.2 既有枚举值）
 COVERAGE_LOCAL_TRANSCRIPT = "local_transcript"
@@ -180,7 +180,9 @@ class DeepReadOutcome:
     kept_media: tuple[str, ...] = ()
 
 
-def _asr_cache_key(provider: AsrProvider, audio_sha256: str) -> str:
+def _asr_cache_key(
+    provider: AsrProvider, audio_sha256: str, *, language: str = ASR_LANGUAGE
+) -> str:
     """按 transcribe_long 同款成分算缓存键（产物文件名前缀用）。
 
     成分 = 音频 sha256 + 模型 ID + 语言 + 参数摘要 + 分段规则版本
@@ -189,7 +191,7 @@ def _asr_cache_key(provider: AsrProvider, audio_sha256: str) -> str:
     实际缓存键脱钩（后果只是命名不准，不影响正确性——键由 longform 自算）。
     """
     params = {
-        "language": ASR_LANGUAGE,
+        "language": language,
         "max_seg_s": _MAX_SEG_S,
         "overlap_s": _OVERLAP_S,
         "noise_db": _NOISE_DB,
@@ -198,7 +200,7 @@ def _asr_cache_key(provider: AsrProvider, audio_sha256: str) -> str:
     return cache_key(
         audio_sha256,
         _resolve_model_id(provider, None),
-        ASR_LANGUAGE,
+        language,
         _params_digest(params),
         SEGMENTATION_RULES_VERSION,
     )
@@ -452,6 +454,7 @@ def run_deep_read(
     temporary_audio: bool = False,
     max_duration_s: float | None = None,
     duration_check: Callable[[float], None] | None = None,
+    language: str | None = None,
 ) -> DeepReadOutcome:
     """对 awaiting_deep_read（或绑定 capture 的 queued asr）job 执行深读编排。
 
@@ -521,6 +524,7 @@ def run_deep_read(
             max_duration_s=max_duration_s,
             duration_check=duration_check,
             retention=retention,
+            language=language,
         )
 
 
@@ -552,6 +556,7 @@ def _run_authorized(
     max_duration_s: float | None = None,
     duration_check: Callable[[float], None] | None = None,
     retention: MediaChoice | None = None,
+    language: str | None = None,
 ) -> DeepReadOutcome:
     """授权链已闭合后的执行体（调用方保证 permission_scope 已包住）。"""
     if retention is None:
@@ -726,12 +731,22 @@ def _run_authorized(
                     raise
                 except Exception:
                     pass
-            key = _asr_cache_key(provider, audio_sha)
+            configured_lang = getattr(getattr(policy, "asr", None), "language", None)
+            effective_language = (
+                language
+                if language is not None
+                else (
+                    configured_lang
+                    if isinstance(configured_lang, str) and configured_lang.strip()
+                    else ASR_LANGUAGE
+                )
+            )
+            key = _asr_cache_key(provider, audio_sha, language=effective_language)
             long_outcome = transcribe_long(
                 provider,
                 asr_input,
                 cache_root=library_root,
-                language=ASR_LANGUAGE,
+                language=effective_language,
                 max_seg_s=_MAX_SEG_S,
                 overlap_s=_OVERLAP_S,
                 noise_db=_NOISE_DB,
@@ -810,7 +825,7 @@ def _run_authorized(
             audio_sha256=audio_sha,
             engine=engine,
             model_revision=merge.result.model_revision,
-            language=ASR_LANGUAGE,
+            language=effective_language,
         )
         validate_transcript_raw(transcript)  # 落库前自检（防御：坏对象绝不入库）
         expanded_segments = [

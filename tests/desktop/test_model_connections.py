@@ -35,6 +35,7 @@ KEY = "synthetic-test-only"
 def desk(tmp_path, monkeypatch):
     (tmp_path / "home").mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SIFTARK_SECRETS_DIR", str(tmp_path / "home" / ".secrets"))
     monkeypatch.setattr(network, "_default_resolver", lambda _: ["93.184.216.34"])
     sent = []
 

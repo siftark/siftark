@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,6 +12,7 @@ from siftark.service import ClipService, LibraryConfig, organize, topics
 from siftark.service.config import DEFAULT_LIBRARY_ROOT
 
 SAMPLE_MARKER = ".siftark-sample"
+_PREPARING_MARKER = ".siftark-sample-preparing"
 _LEGACY_SAMPLE_MARKER = ".super-clip-example"
 SAMPLE_ROOT = Path("~/Library/Application Support/Siftark/Sample Library")
 
@@ -191,18 +193,44 @@ def _reading_example(service: ClipService, rid: str, cid: str) -> None:
             raise RuntimeError("无法保存示例摘要。")
 
 
-def prepare_sample(path: Path) -> None:
-    """Only initialise an empty destination. Never add examples to an existing library."""
-    root = path.expanduser().resolve()
+def _clear_dir_contents(directory: Path) -> None:
+    for entry in list(directory.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            entry.unlink()
+        else:
+            shutil.rmtree(entry)
+
+
+def prepare_sample(path: Path, *, reset_partial: bool = False) -> None:
+    """Only initialise an empty or demonstrably partial sample destination.
+
+    Never overwrite or remove an existing real library containing ``catalog.sqlite``.
+    """
+    raw = path.expanduser()
+    if raw.is_symlink():
+        raise ValueError("体验库目录不能是符号链接。")
+    root = raw.resolve()
     real = DEFAULT_LIBRARY_ROOT.expanduser().resolve()
     if root == real or root.is_relative_to(real):
         raise ValueError("体验库需要独立目录。")
     marker = root / SAMPLE_MARKER
+    preparing = root / _PREPARING_MARKER
     legacy_marker = root / _LEGACY_SAMPLE_MARKER
     if (marker.is_file() or legacy_marker.is_file()) and (root / "catalog.sqlite").is_file():
         return
     if root.exists() and any(root.iterdir()):
-        raise ValueError("体验库目录已有其他内容。")
+        has_catalog = (root / "catalog.sqlite").exists()
+        is_default_sample = root == SAMPLE_ROOT.expanduser().resolve()
+        if (preparing.is_file() and (not has_catalog or is_default_sample)) or (
+            reset_partial and is_default_sample and not has_catalog
+        ):
+            _clear_dir_contents(root)
+        elif has_catalog:
+            raise ValueError("体验库目录已有其他内容。")
+        else:
+            raise ValueError("体验库目录已有未完成的内容，可在重试时重置该目录。")
+    root.mkdir(parents=True, exist_ok=True)
+    preparing.write_text("preparing\n", encoding="utf-8")
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
     from pydantic_ai.models.function import FunctionModel
 
@@ -277,5 +305,6 @@ def prepare_sample(path: Path) -> None:
                 if saved["state"] != "completed":
                     raise RuntimeError(f"准备本地示例失败 {saved['error_category']}")
         marker.write_text("offline-example-v1\n", encoding="utf-8")
+        preparing.unlink(missing_ok=True)
     finally:
         workspace.close()

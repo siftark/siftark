@@ -97,6 +97,32 @@ impl AiState {
     pub(super) fn leave_draft(&mut self, key: &str) {
         self.choices.remove(key);
     }
+    pub(super) fn clear_choices(&mut self) {
+        self.choices.clear();
+    }
+}
+
+pub fn is_loopback_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    let Some(after_scheme) = rest else {
+        return false;
+    };
+    let host_port = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host_port.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((h, _)) = bracketed.split_once(']') else {
+            return false;
+        };
+        h
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 pub fn effort_label(id: &str) -> &'static str {
@@ -172,7 +198,11 @@ impl Desk {
         if let Some((_, m)) = self.book().find(&pick.model)
             && !m.levels.contains(&pick.effort)
         {
-            pick.effort = m.levels[0].clone();
+            pick.effort = m
+                .levels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "off".to_owned());
         }
         pick
     }
@@ -180,13 +210,16 @@ impl Desk {
         if self.book().providers.is_empty() {
             return self.nav.ai_ready && self.nav.model.is_empty();
         }
-        self.book().cloud
-            && self
-                .book()
-                .find(&self.choice().model)
-                .is_some_and(|(p, m)| {
-                    (p.has_key || p.allow_local_http) && p.enabled && m.enabled && m.tools
-                })
+        self.book()
+            .find(&self.choice().model)
+            .is_some_and(|(p, m)| {
+                let local = p.allow_local_http && is_loopback_base_url(&p.url);
+                (self.book().cloud || local)
+                    && (p.has_key || local)
+                    && p.enabled
+                    && m.enabled
+                    && m.tools
+            })
     }
     pub fn different_recipient(&self) -> bool {
         let id = self.choice().model;
@@ -225,6 +258,7 @@ impl Desk {
         }
         use AiAction::*;
         if self.busy() && !matches!(action, Close) {
+            self.notice = Some("正在处理上一项操作，请稍后再试。".into());
             return;
         }
         let version = self.book().revision.clone();
@@ -239,17 +273,27 @@ impl Desk {
                 }
             }
             Tab(tab) => {
+                if self.ai.tab == AiTab::Transcription
+                    && tab != AiTab::Transcription
+                    && self.tx_dirty
+                {
+                    self.notice =
+                        Some("「视频与转写」有未保存修改，已暂留草稿；切回可继续保存。".into());
+                }
                 if !matches!(self.route, Route::Settings(_)) {
+                    self.pending_ai_tab = Some(tab);
                     self.go(Route::Settings(30), w, cx);
                 }
                 self.scroll.set_offset(Point::default());
                 self.ai.tab = tab;
                 self.ai.editor = None;
-                if tab == AiTab::Transcription && !self.sample {
+                if tab == AiTab::Transcription && !self.sample && !self.tx_dirty {
                     self.request("transcription_settings", json!({}), Pending::TxSettings);
                 } else if tab == AiTab::General {
                     self.request("mcp_config", json!({}), Pending::McpConfig);
                     self.request("embedding_status", json!({}), Pending::EmbeddingStatus);
+                } else if tab == AiTab::Rules && !self.sample {
+                    self.request("search_settings", json!({}), Pending::SearchSettings);
                 }
             }
             ProbeAsr => {
@@ -265,6 +309,7 @@ impl Desk {
                         "keep_audio" => cfg.keep_audio = !cfg.keep_audio,
                         _ => {}
                     }
+                    self.tx_dirty = true;
                 }
             }
             TxPlatform(pid) => {
@@ -274,11 +319,13 @@ impl Desk {
                     } else {
                         cfg.platforms.push(pid);
                     }
+                    self.tx_dirty = true;
                 }
             }
             TxMaxDuration(val) => {
                 if let Some(cfg) = &mut self.tx_settings {
                     cfg.max_duration_minutes = val;
+                    self.tx_dirty = true;
                 }
             }
             TxSave => {
@@ -324,7 +371,11 @@ impl Desk {
                 let mut choice = self.choice();
                 choice.model = id;
                 if !m.levels.contains(&choice.effort) {
-                    choice.effort = m.levels[0].clone();
+                    choice.effort = m
+                        .levels
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "off".to_owned());
                 }
                 self.ai.choices.insert(self.draft_key.clone(), choice);
             }
@@ -548,7 +599,10 @@ impl Desk {
                     return;
                 }
                 let mut spec = json!(item);
-                let mid = spec.as_object_mut().unwrap().remove("id");
+                let mid = spec
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("id"))
+                    .unwrap_or_else(|| json!(""));
                 self.change(
                     "save_model",
                     json!({"version":version,"pid":pid,"mid":mid,"spec":spec}),

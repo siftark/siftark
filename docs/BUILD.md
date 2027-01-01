@@ -9,7 +9,7 @@ This guide covers reproducible source builds for both the cross-platform Python 
 | Component | Requirement | Notes |
 | --- | --- | --- |
 | **OS (Desktop App)** | macOS on **Apple Silicon (`arm64`)** | Required for Metal + GPUI + `WKWebView` compilation |
-| **OS (CLI & MCP)** | macOS or Linux | Full Python engine, CLI, and 19-tool MCP server |
+| **OS (CLI & MCP)** | macOS or Linux | Full Python engine, CLI, and 19-tool MCP server (on Linux, embeddings use `$XDG_CACHE_HOME/siftark/...`; set `SIFTARK_LIBRARY_ROOT`, `SIFTARK_CONFIG_PATH`, and `SIFTARK_SECRETS_DIR` explicitly for config/secrets) |
 | **Python & `uv`** | Python `3.12+` managed by [`uv`](https://docs.astral.sh/uv/) | macOS app bundling requires `uv`'s relocatable CPython (`libpython3.12.dylib`) |
 | **Rust** | Stable toolchain (Edition 2024) | Locked via `desktop-native/Cargo.lock` |
 | **Node.js** | `22.7+` | Used for `make clipper-check` (`node --test`) |
@@ -85,13 +85,13 @@ Siftark's bundler (`packaging/macos/build_native.py`) produces a self-contained 
 
 > **Clean Worktree Guard**: By default, `build_native.py` refuses to package a dirty git working tree and refuses to overwrite an existing output folder. Pass `--allow-dirty` only for local dev previews, and use `--out <dir>` to select a fresh output path.
 
-### 4.1 Standard OSS Build (Default `--without-embeddings`, ~300 MB)
+### 4.1 Standard OSS Build (Default `--without-embeddings`, ~160 MiB DMG / ~285 MiB `.app`)
 
-Wave 1 ships lightweight by default (`--without-embeddings` is the default): keyword search (SQLite FTS5) works immediately, and users can download the `Qwen3-Embedding-0.6B` ONNX model on demand via Settings or `siftark embeddings download`.
+Wave 1 ships lightweight by default (`--without-embeddings` is the default): keyword search (SQLite FTS5) works immediately, and users can download the `Qwen3-Embedding-0.6B` ONNX model (`~1.2 GB`) on demand via Settings or `siftark embeddings download`, then run `siftark reindex` (or `siftark embeddings reindex`). Note that the base bundle currently includes `onnxruntime` (`~70 MiB`) because `fastembed` is a core dependency in `pyproject.toml`.
 
 ```bash
 # Builds dist/Siftark-0.1.0/{Siftark.app,Siftark Demo.app,Siftark Clipper,VERSION.json}
-# plus dist/Siftark-0.1.0-arm64.dmg and dist/siftark-browser-extension-0.1.0.zip
+# plus dist/Siftark-0.1.0-arm64.dmg, dist/siftark-browser-extension-0.1.0.zip, and SHA256SUMS.txt
 make package-wave1
 
 # Or invoke the bundler directly:
@@ -102,7 +102,7 @@ uv run --frozen python -B packaging/macos/build_native.py \
   --out dist/Siftark-0.1.0
 ```
 
-### 4.2 Self-Contained Offline-Search Build (`--with-embeddings`, ~1.5 GB)
+### 4.2 Self-Contained Offline-Search Build (`--with-embeddings`, ~1.2 GB weights / ~1.5 GB `.app`)
 
 To bundle local semantic search weights directly inside `Siftark.app/Contents/Resources/embeddings/` for fully offline machines:
 
@@ -141,6 +141,7 @@ You can assemble a single `.app` bundle combining the unmodified Siftark OSS cor
 | `--extra-package <wheel-or-dir>` | Installs an external Python wheel or package directory (exposing `siftark.plugins` entry points) into the bundled isolated Python runtime. Repeatable. |
 | `--extension-overlay <dir>` | Copies overlay JS files (such as `collectors.local.js`, custom collector scripts, and optional `host_config.js`) into the packaged browser extension folder. |
 | `--icons-overlay <dir>` | Copies additional single-segment `<key>.svg` platform icons into `Contents/Resources/plugins/icons/` for dynamic rendering by the unmodified Rust binary. |
+| `--overlay-repo <dir>` | Optional overlay Git repository recorded as `overlay_git_commit` and `overlay_git_dirty` in `VERSION.json` (enforces clean tree unless `--allow-dirty` is set). |
 | `--bundle-id <reverse-dns>` | Overrides `CFBundleIdentifier` (`app.siftark.desktop` by default; required when redistributing modified builds per [TRADEMARKS.md](../TRADEMARKS.md)). |
 | `--host-name <reverse-dns>` | Overrides the Native Messaging Host identifier (`app.siftark.clipper` by default) to avoid collisions with official Siftark. |
 | `--app-name <name>` | Overrides the macOS `.app` display/bundle name (`Siftark` by default; produces `<name>.app` and `<name> Demo.app`). |
@@ -174,11 +175,12 @@ codesign --force --sign - --timestamp=none dist/Siftark-0.1.0/Siftark.app
 codesign --verify --deep --strict dist/Siftark-0.1.0/Siftark.app
 ```
 
-Passing `--dmg` and `--extension-zip` (or running `make package-wave1`) automatically produces the compressed DMG and unpacked extension ZIP:
+Passing `--dmg` and `--extension-zip` (or running `make package-wave1`) automatically produces the compressed DMG, unpacked extension ZIP, and `SHA256SUMS.txt` next to those archives:
 
 ```bash
 dist/Siftark-0.1.0-arm64.dmg
 dist/siftark-browser-extension-0.1.0.zip
+dist/SHA256SUMS.txt
 ```
 
 > **End-User Gatekeeper Unlock (Ad-Hoc Signed Releases)**

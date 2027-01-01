@@ -266,6 +266,10 @@ def _parse_youtube(split: SplitResult) -> CanonicalIdentity:
         video_id = segments[0]
     elif "shorts" in segments and segments.index("shorts") + 1 < len(segments):
         video_id = segments[segments.index("shorts") + 1]
+    elif "embed" in segments and segments.index("embed") + 1 < len(segments):
+        video_id = segments[segments.index("embed") + 1]
+    elif "live" in segments and segments.index("live") + 1 < len(segments):
+        video_id = segments[segments.index("live") + 1]
 
     if video_id:
         extra: dict[str, str] = {}
@@ -297,7 +301,8 @@ def _canonical_netloc(split: SplitResult) -> str:
 
 _X_STATUS = re.compile(
     r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com"
-    r"/([a-zA-Z0-9_]{1,15})/status/([1-9][0-9]{0,19})/?(?:[?#].*)?"
+    r"/(?:(i/web)|([a-zA-Z0-9_]{1,15}))/status/([1-9][0-9]{0,19})"
+    r"(?:/(?:photo|video)/[1-9][0-9]*)?/?(?:[?#].*)?"
 )
 
 
@@ -306,7 +311,8 @@ def x_status_url(url: str) -> str | None:
     match = _X_STATUS.fullmatch(url)
     if not match:
         return None
-    return f"https://x.com/{match[1]}/status/{match[2]}"
+    handle = "i" if match[1] else match[2].lower()
+    return f"https://x.com/{handle}/status/{match[3]}"
 
 
 def x_status_label(url: str) -> str | None:

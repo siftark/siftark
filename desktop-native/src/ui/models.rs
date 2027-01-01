@@ -83,40 +83,53 @@ impl Ui<'_, '_> {
         } else {
             self.d.nav.features.library_root.clone()
         };
+        let bundled_cmd = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.ancestors()
+                    .nth(2)
+                    .map(|p| p.join("Resources/bin/siftark"))
+            })
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "siftark".to_owned());
+        let cmd_json = serde_json::to_string(&bundled_cmd).unwrap_or_else(|_| "\"siftark\"".into());
         let fallback_clients: Vec<McpClientConfig> = vec![
             McpClientConfig {
                 id: "claude_desktop".into(),
                 name: "Claude Desktop".into(),
                 format: "json".into(),
                 path_hint: "~/Library/Application Support/Claude/claude_desktop_config.json".into(),
-                snippet:
-                    r#"{"mcpServers":{"siftark":{"command":"siftark","args":["mcp","serve"]}}}"#
-                        .into(),
+                snippet: format!(
+                    "{{\"mcpServers\":{{\"siftark\":{{\"command\":{cmd_json},\"args\":[\"mcp\",\"serve\"]}}}}}}"
+                ),
             },
             McpClientConfig {
                 id: "claude_code".into(),
                 name: "Claude Code".into(),
                 format: "cli".into(),
                 path_hint: "终端命令".into(),
-                snippet: "claude mcp add --transport stdio siftark -- siftark mcp serve".into(),
+                snippet: format!(
+                    "claude mcp add --transport stdio siftark -- {bundled_cmd} mcp serve"
+                ),
             },
             McpClientConfig {
                 id: "cursor".into(),
                 name: "Cursor".into(),
                 format: "json".into(),
                 path_hint: "~/.cursor/mcp.json".into(),
-                snippet:
-                    r#"{"mcpServers":{"siftark":{"command":"siftark","args":["mcp","serve"]}}}"#
-                        .into(),
+                snippet: format!(
+                    "{{\"mcpServers\":{{\"siftark\":{{\"command\":{cmd_json},\"args\":[\"mcp\",\"serve\"]}}}}}}"
+                ),
             },
             McpClientConfig {
                 id: "codex".into(),
                 name: "Codex".into(),
                 format: "toml".into(),
                 path_hint: "~/.codex/config.toml".into(),
-                snippet:
-                    "[mcp_servers.siftark]\ncommand = \"siftark\"\nargs = [\"mcp\", \"serve\"]"
-                        .into(),
+                snippet: format!(
+                    "[mcp_servers.siftark]\ncommand = {cmd_json}\nargs = [\"mcp\", \"serve\"]"
+                ),
             },
         ];
         let clients: &[McpClientConfig] = self
@@ -206,38 +219,173 @@ impl Ui<'_, '_> {
                     )
                     .child(type_size(12.5, p.muted).child(
                         if let Some(st) = &self.d.embedding_status {
-                            if !st.message.is_empty() {
+                            if st.job.active && !st.job.message.is_empty() {
+                                st.job.message.clone()
+                            } else if !st.message.is_empty() {
                                 st.message.clone()
                             } else if st.installed {
                                 format!("{} · {:.0} MB · {}", st.model, st.size_mb, st.path)
                             } else {
-                                format!("未下载 {}，关键词检索仍可完整离线使用。", st.model)
+                                let sz = if st.approx_size_label.is_empty() {
+                                    "~1.2 GB"
+                                } else {
+                                    st.approx_size_label.as_str()
+                                };
+                                format!("未下载 {}（{sz}），关键词检索仍可完整离线使用。", st.model)
                             }
                         } else {
-                            "支持按需下载离线多语言语义模型，不强制内置进安装包。".to_owned()
+                            "支持按需下载离线多语言语义模型（约 1.2 GB），不强制内置进安装包。".to_owned()
                         },
                     ))
+                    .when_some(
+                        self.d.embedding_status.as_ref().filter(|st| st.job.active),
+                        |e, st| {
+                            let pct = (st.job.percent as f32 / 100.).clamp(0.04, 1.0);
+                            e.child(
+                                col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(p.line))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(pct))
+                                                    .rounded_full()
+                                                    .bg(rgb(p.accent)),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(px(8.))
+                                            .child(type_size(11.5, p.muted).flex_1().child(
+                                                format!(
+                                                    "{}{} {}%",
+                                                    if st.job.kind == "reindex" {
+                                                        "重建索引"
+                                                    } else {
+                                                        "下载模型"
+                                                    },
+                                                    if st.job.stage.is_empty() {
+                                                        String::new()
+                                                    } else {
+                                                        format!(" · {}", st.job.stage)
+                                                    },
+                                                    st.job.percent
+                                                ),
+                                            ))
+                                            .child(self.button(
+                                                "cancel-embeddings",
+                                                "取消",
+                                                Act::CancelEmbeddingDownload,
+                                                false,
+                                            )),
+                                    ),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.d.embedding_status.as_ref().and_then(|st| {
+                            if st.job.active {
+                                None
+                            } else if let Some(err) = st.job.error.as_deref() {
+                                Some(format!("上次任务失败：{err}"))
+                            } else if st.job.cancelled {
+                                Some("上次下载已取消，可随时重试。".to_owned())
+                            } else {
+                                None
+                            }
+                        }),
+                        |e, msg| e.child(type_size(12., p.muted).child(msg)),
+                    )
                     .when(
                         !self.d.sample
+                            && !self.d.downloading_embeddings
                             && self
                                 .d
                                 .embedding_status
                                 .as_ref()
                                 .is_some_and(|st| !st.installed),
                         |e| {
-                            e.child(row().child(self.button(
+                            e.child(
+                                Input::new(&self.d.hf_endpoint_input)
+                                    .aria_label("可选镜像地址"),
+                            )
+                            .child(row().gap(px(8.)).child(self.button(
                                 "download-embeddings",
-                                if self.d.downloading_embeddings {
-                                    "下载中…"
-                                } else {
-                                    "按需下载语义模型"
-                                },
+                                "按需下载语义模型（~1.2 GB）",
                                 Act::DownloadEmbeddings,
+                                false,
+                            )))
+                        },
+                    )
+                    .when(
+                        !self.d.sample
+                            && !self.d.downloading_embeddings
+                            && self
+                                .d
+                                .embedding_status
+                                .as_ref()
+                                .is_some_and(|st| st.installed),
+                        |e| {
+                            e.child(row().gap(px(8.)).child(self.button(
+                                "reindex-embeddings",
+                                "重建语义索引",
+                                Act::ReindexEmbeddings,
                                 false,
                             )))
                         },
                     ),
             )
+            .when(!self.d.sample, |e| {
+                e.child(
+                    col()
+                        .rounded(px(12.))
+                        .bg(rgb(p.soft))
+                        .p(px(16.))
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(glyph("archive", 16., p.accent))
+                                .child(title(15., p.text).child("本机备份与恢复")),
+                        )
+                        .child(type_size(12.5, p.muted).child(
+                            "一键生成一致性备份（含数据库、正文与附件校验），恢复只写入全新的空目录，不会覆盖当前资料库。不含 API 密钥。",
+                        ))
+                        .when_some(self.d.backup_status.as_ref(), |r, msg| {
+                            r.child(type_size(12.5, p.ink).child(msg.clone()))
+                        })
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .child(self.button(
+                                    "backup-create",
+                                    "立即备份…",
+                                    Act::BackupCreate,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    "backup-verify",
+                                    "校验备份…",
+                                    Act::BackupVerify,
+                                    false,
+                                ))
+                                .child(self.button(
+                                    "backup-restore",
+                                    "恢复到新目录…",
+                                    Act::BackupRestore,
+                                    false,
+                                )),
+                        ),
+                )
+            })
             .child(
                 col()
                     .rounded(px(12.))
@@ -338,6 +486,34 @@ impl Ui<'_, '_> {
                     } else {
                         cfg.endpoint.clone()
                     }))
+                    .when(!self.d.sample, |e| {
+                        e.child(
+                            col()
+                                .gap(px(6.))
+                                .pt(px(4.))
+                                .child(
+                                    Input::new(&self.d.tx_endpoint_input)
+                                        .aria_label("转写服务地址"),
+                                )
+                                .child(
+                                    Input::new(&self.d.tx_key_input)
+                                        .aria_label("转写服务 API Key")
+                                        .content_type(InputContentType::Password),
+                                )
+                                .child(row().justify_end().child(self.button(
+                                    "save-asr-endpoint",
+                                    "保存服务地址",
+                                    Act::SaveAsrEndpoint,
+                                    false,
+                                ))),
+                        )
+                    })
+                    .when(self.d.tx_dirty, |e| {
+                        e.child(
+                            type_size(12., p.amber)
+                                .child("有未保存的转写设置修改，请点击下方「保存转写设置」。"),
+                        )
+                    })
                     .when(cfg.endpoint_drifted, |e| {
                         e.child(
                             type_size(12., p.error)
@@ -465,7 +641,7 @@ impl Ui<'_, '_> {
                     (
                         "cloud",
                         "允许云端处理",
-                        "允许将问题与相关文本交给指定模型。同时控制已配置的后台整理与翻译。",
+                        "允许将问题与相关文本交给公网云端模型（本机回环 Ollama / LM Studio / oMLX 无需此开关）。",
                         b.cloud,
                     ),
                     (
@@ -490,6 +666,75 @@ impl Ui<'_, '_> {
                 .into_iter()
                 .map(|(id, name, hint, on)| self.ai_toggle(id, name, hint, on, AiAction::Rule(id))),
             )
+            .when(!self.d.sample, |e| {
+                e.child(
+                    col()
+                        .mt(px(12.))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(p.line))
+                        .gap(px(8.))
+                        .child(title(16., p.text).child("联网搜索服务（可选）"))
+                        .child(type_size(12.5, p.muted).child(
+                            "仅在开启「联网补充」且提问时使用。留空或关闭则使用默认环境配置。",
+                        ))
+                        .child(row().flex_wrap().gap(px(6.)).children(
+                            [
+                                ("", "不指定"),
+                                ("tavily", "Tavily"),
+                                ("brave", "Brave"),
+                                ("searxng", "SearXNG"),
+                            ]
+                            .into_iter()
+                            .map(|(id, label)| {
+                                self.button(
+                                    format!("search-prov-{id}"),
+                                    label,
+                                    Act::SetSearchProvider(id.into()),
+                                    self.d.search_provider == id,
+                                )
+                            }),
+                        ))
+                        .when(self.d.search_provider == "searxng", |r| {
+                            r.child(
+                                Input::new(&self.d.search_url_input)
+                                    .aria_label("SearXNG 地址"),
+                            )
+                        })
+                        .when(
+                            matches!(self.d.search_provider.as_str(), "tavily" | "brave"),
+                            |r| {
+                                let key_hint = self.d.search_settings.as_ref().map(|s| {
+                                    if s.has_key {
+                                        if !s.env_var.is_empty() {
+                                            format!("已检测到密钥（环境变量 {}）。", s.env_var)
+                                        } else if s.key_source == "secret_store" {
+                                            "已在本机安全存储中配置密钥（留空保留原值）。".into()
+                                        } else {
+                                            format!("已配置密钥（来源：{}）。", s.key_source)
+                                        }
+                                    } else {
+                                        "尚未配置 API Key。".into()
+                                    }
+                                });
+                                r.when_some(key_hint, |col_el, hint| {
+                                    col_el.child(type_size(12., p.muted).child(hint))
+                                })
+                                .child(
+                                    Input::new(&self.d.search_key_input)
+                                        .aria_label("搜索服务 API Key")
+                                        .content_type(InputContentType::Password),
+                                )
+                            },
+                        )
+                        .child(row().justify_end().child(self.button(
+                            "save-search-settings",
+                            "保存搜索设置",
+                            Act::SaveSearchSettings,
+                            false,
+                        ))),
+                )
+            })
             .child(
                 type_size(12.5, p.muted)
                     .pt(px(14.))
@@ -551,11 +796,18 @@ impl Ui<'_, '_> {
                     .providers
                     .iter()
                     .any(|s| s.id == *id && s.has_key);
-                form.child(title(18., p.text).child(if id.is_empty() {
-                    "添加供应商"
-                } else {
-                    "编辑供应商"
-                }))
+                form.child(
+                    row()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(title(18., p.text).child(if id.is_empty() {
+                            "添加供应商"
+                        } else {
+                            "编辑供应商"
+                        }))
+                        .child(fill())
+                        .child(self.form_buttons("保存供应商", AiAction::Save)),
+                )
                 .child(
                     row()
                         .flex_wrap()
@@ -621,7 +873,6 @@ impl Ui<'_, '_> {
                     *enabled,
                     AiAction::Toggle("enabled"),
                 ))
-                .child(self.form_buttons("保存供应商", AiAction::Save))
             }
             Editor::Model {
                 name,
@@ -632,7 +883,14 @@ impl Ui<'_, '_> {
                 ..
             } => {
                 let wire = &draft.wire;
-                form.child(title(18.,p.text).child(if draft.id.is_empty(){"添加模型"}else{"编辑模型"}))
+                form.child(
+                    row()
+                        .w_full()
+                        .gap(px(8.))
+                        .child(title(18.,p.text).child(if draft.id.is_empty(){"添加模型"}else{"编辑模型"}))
+                        .child(fill())
+                        .child(self.form_buttons("保存模型",AiAction::Save)),
+                )
                     .child(row().items_end().gap(px(14.))
                         .child(self.field("显示名称",name,false))
                         .child(self.field("模型 ID",model,false)))
@@ -650,12 +908,24 @@ impl Ui<'_, '_> {
                     }))
                     .when(wire!="compatible",|e|e
                         .child(title(13.,p.text).child("选择此模型支持的思考档位"))
-                        .child(row().gap(px(6.)).flex_wrap().children(wire_levels(wire).iter().enumerate().map(|(i,&level)|
-                            self.button(("allow-effort",i),effort_label(level),Act::Ai(AiAction::Allowed(level)),
-                                draft.levels.iter().any(|v|v==level))))))
+                        .child(row().gap(px(6.)).flex_wrap().children(wire_levels(wire).iter().enumerate().map(|(i,&level)|{
+                            let selected = draft.levels.iter().any(|v| v == level);
+                            press(("allow-effort", i), Act::Ai(AiAction::Allowed(level)), self.cx)
+                                .h(px(28.))
+                                .px(px(11.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(7.))
+                                .border_1()
+                                .border_color(rgb(if selected { p.accent } else { p.line }))
+                                .bg(rgb(if selected { p.wash } else { p.soft }))
+                                .text_size(px(12.5))
+                                .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                .text_color(rgb(if selected { p.accent } else { p.muted }))
+                                .child(effort_label(level))
+                        }))))
                     .child(self.ai_toggle("model-tools","支持工具调用","纸燕需要使用工具读取资料和提交带出处的答案。",draft.tools,AiAction::Toggle("tools")))
                     .child(self.ai_toggle("model-enabled","在对话中启用","",draft.enabled,AiAction::Toggle("enabled")))
-                    .child(self.form_buttons("保存模型",AiAction::Save))
             }
             Editor::Confirm { mid, background } => {
                 let Some((s, m)) = self.d.book().find(mid) else {
@@ -740,7 +1010,18 @@ impl Ui<'_, '_> {
                         "用于后台整理",
                         Act::Ai(AiAction::Background(m.id.clone())),
                         false,
-                    )),
+                    ))
+                    .when_some(self.d.supplier(), |r, s| {
+                        r.child(self.button(
+                            ("delete-model", i),
+                            "删除",
+                            Act::Command(
+                                "delete_model",
+                                json!({"version": b.revision, "pid": s.id, "mid": m.id}),
+                            ),
+                            false,
+                        ))
+                    }),
             )
     }
     pub(super) fn models_page(&self) -> Div {
@@ -835,6 +1116,15 @@ impl Ui<'_, '_> {
                                             "edit-provider",
                                             "编辑连接",
                                             Act::Ai(AiAction::EditProvider(s.id.clone())),
+                                            false,
+                                        ))
+                                        .child(self.button(
+                                            "delete-provider",
+                                            "删除供应商",
+                                            Act::Command(
+                                                "delete_provider",
+                                                json!({"version": b.revision, "pid": s.id}),
+                                            ),
                                             false,
                                         )),
                                 )

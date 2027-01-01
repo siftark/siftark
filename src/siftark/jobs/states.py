@@ -127,6 +127,11 @@ _TABLE: dict[JobState, frozenset[JobState]] = {
 #: 合法转移白名单（唯一权威）。恢复专用回退边见模块 docstring。
 ALLOWED_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = MappingProxyType(_TABLE)
 
+#: 仅限本地 index 任务的补偿回退（输入变化或正常停机时不消耗 retries）
+INDEX_COMPENSATING_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = MappingProxyType(
+    {JobState.PROCESSING: frozenset({JobState.QUEUED})}
+)
+
 #: 终态（不可转出）
 TERMINAL_STATES: frozenset[JobState] = _frozenset_str(
     JobState.COMPLETED, JobState.UNAVAILABLE, JobState.CANCELLED

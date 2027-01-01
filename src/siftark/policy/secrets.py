@@ -66,12 +66,33 @@ class KeychainBackend(Protocol):
     def delete(self, service: str, account: str) -> bool: ...
 
 
+def _quote_security_arg(value: str) -> str:
+    """Quote an argument for ``/usr/bin/security -i`` batch mode without shell expansion."""
+    if not value or any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise SecretRefError("invalid keychain argument")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 class MacOSKeychainBackend:
     """Optional macOS Keychain wrapper via ``/usr/bin/security`` (explicit use only)."""
 
     def _check_darwin(self) -> None:
         if sys.platform != "darwin":
             raise SecretRefError("macOS Keychain is only supported on darwin")
+
+    def exists(self, service: str, account: str) -> bool:
+        """Check whether a generic password entry exists without reading its value."""
+        if sys.platform != "darwin":
+            return False
+        proc = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0
 
     def get(self, service: str, account: str) -> str | None:
         self._check_darwin()
@@ -89,19 +110,18 @@ class MacOSKeychainBackend:
 
     def set(self, service: str, account: str, secret: str) -> None:
         self._check_darwin()
-        # Pass via stdin (-w omitted is interactive; use -U update with stdin via security -i)
+        if not secret or any(ch in secret for ch in ("\n", "\r", "\x00")):
+            raise SecretRefError("invalid keychain secret value")
+        # Pass the secret strictly via stdin using ``security -i`` + ``-X <hex>`` so
+        # neither plaintext nor encoded secret material ever appears in process argv.
+        secret_hex = secret.encode("utf-8").hex()
+        command = (
+            f"add-generic-password -U -s {_quote_security_arg(service)}"
+            f" -a {_quote_security_arg(account)} -X {secret_hex}\n"
+        )
         proc = subprocess.run(
-            [
-                "/usr/bin/security",
-                "add-generic-password",
-                "-U",
-                "-s",
-                service,
-                "-a",
-                account,
-                "-w",
-                secret,
-            ],
+            ["/usr/bin/security", "-i"],
+            input=command,
             capture_output=True,
             text=True,
             check=False,
@@ -231,13 +251,22 @@ def secret_is_available(
                 return bool(keychain.get(KEYCHAIN_SERVICE, account))
             except Exception:  # noqa: BLE001
                 return False
-        return True
+        try:
+            return MacOSKeychainBackend().exists(KEYCHAIN_SERVICE, account)
+        except Exception:  # noqa: BLE001
+            return False
+    root = Path(secrets_dir).expanduser() if secrets_dir is not None else default_secrets_dir()
     ref = Path(stripped).expanduser()
-    if not ref.is_absolute() or not ref.is_file():
+    if not ref.is_absolute():
         return False
-    if secrets_dir is not None:
-        return ref.resolve().is_relative_to(Path(secrets_dir).expanduser().resolve())
-    return True
+    try:
+        resolved_ref = ref.resolve()
+        resolved_root = root.resolve()
+    except OSError:
+        return False
+    if not resolved_ref.is_relative_to(resolved_root):
+        return False
+    return resolved_ref.is_file()
 
 
 def write_secret(

@@ -16,6 +16,7 @@ from siftark.desktop.bookmark_setup import (
     CORE_BROWSERS,
     Client,
     browser_clients,
+    safe_plugin_browser_clients,
 )
 from siftark.desktop.native_host import (
     HOST_NAME,
@@ -23,7 +24,7 @@ from siftark.desktop.native_host import (
     active_origin,
     is_valid_host_name,
 )
-from siftark.plugins import BrowserClientSpec, iter_browser_clients
+from siftark.plugins import BrowserClientSpec
 from siftark.service.backup import BackupWindowTimeout
 from siftark.service.config import LibraryConfig, default_config
 
@@ -47,7 +48,7 @@ def _client_spec(client: Client) -> BrowserClientSpec:
 def preferred_client() -> Client:
     """Pick the preferred installed Chromium browser (plugin preferred first, then OSS)."""
     support = _app_support_root()
-    for spec in iter_browser_clients():
+    for spec in safe_plugin_browser_clients():
         if spec.preferred and (support / spec.app_support_relpath).is_dir():
             return spec.id
     for spec in CORE_BROWSERS:
@@ -59,7 +60,7 @@ def preferred_client() -> Client:
 def available_browser_options() -> list[dict[str, str]]:
     """Return ordered browser options ``[{id, name}]`` for the desktop UI selector."""
     support = _app_support_root()
-    plugin_specs = list(iter_browser_clients())
+    plugin_specs = safe_plugin_browser_clients()
     ordered: list[BrowserClientSpec] = []
     seen: set[str] = set()
     for spec in plugin_specs:
@@ -105,13 +106,26 @@ class BrowserLink:
         source = self.host.parent / "extension"
         if self.extension.is_symlink() or not self.extension.is_dir():
             return False
+        expected_files: set[Path] = set()
         try:
             for file in source.rglob("*"):
-                other = self.extension / file.relative_to(source)
+                rel = file.relative_to(source)
+                other = self.extension / rel
                 if file.is_symlink() or other.is_symlink():
                     return False
-                if file.is_file() and (not other.is_file() or not cmp(file, other, shallow=False)):
+                if file.is_file():
+                    expected_files.add(rel)
+                    if not other.is_file() or not cmp(file, other, shallow=False):
+                        return False
+            for file in self.extension.rglob("*"):
+                if file.is_symlink():
                     return False
+                if file.is_file():
+                    rel = file.relative_to(self.extension)
+                    if rel.name == ".DS_Store":
+                        continue
+                    if rel not in expected_files:
+                        return False
         except OSError:
             return False
         return True
@@ -254,6 +268,27 @@ def register_local(
     return {"message": f"本机接收程序已登记。请在 {spec.display_name} 中加载 Siftark 扩展。"}
 
 
+def _manifest_looks_registered(manifest: Path, host_name: str, launcher_name: str) -> bool:
+    if manifest.is_symlink() or manifest.parent.is_symlink():
+        return False
+    try:
+        st = manifest.stat()
+        if not manifest.is_file() or st.st_size > 8192:
+            return False
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("name") != host_name or data.get("type") != "stdio":
+        return False
+    path = data.get("path")
+    if not isinstance(path, str) or not path or not path.endswith(f"/{launcher_name}"):
+        return False
+    origins = data.get("allowed_origins")
+    return isinstance(origins, list) and active_origin() in origins
+
+
 def browser_host_status(host_name: str | None = None) -> dict[str, str]:
     """Read-only summary of Native Messaging manifests across all registered browsers."""
     resolved_host = (
@@ -265,8 +300,12 @@ def browser_host_status(host_name: str | None = None) -> dict[str, str]:
         manifest = (
             support / spec.app_support_relpath / "NativeMessagingHosts" / f"{resolved_host}.json"
         )
-        if manifest.is_file():
-            statuses[spec.id] = "registered"
+        if manifest.is_symlink() or manifest.exists():
+            statuses[spec.id] = (
+                "registered"
+                if _manifest_looks_registered(manifest, resolved_host, spec.launcher_name)
+                else "conflict"
+            )
         elif (support / spec.app_support_relpath).is_dir():
             statuses[spec.id] = "detected"
         else:
@@ -281,17 +320,19 @@ if __name__ == "__main__":
             print(register_local(default_config(), client=argv[1])["message"])
         except RegistrationError as error:
             raise SystemExit(str(error)) from None
-    elif argv in (["--register-ego"], ["--register-chrome"]):
-        target: Client = "ego" if argv[0] == "--register-ego" else "chrome"
+    elif argv == ["--register-chrome"]:
         try:
-            print(register_local(default_config(), client=target)["message"])
+            print(register_local(default_config(), client="chrome")["message"])
         except RegistrationError as error:
             raise SystemExit(str(error)) from None
-    elif argv in (["--prepare-ego-x-bookmarks"], ["--prepare-x-bookmarks"]):
+    elif argv and argv[0] == "--prepare-x-bookmarks" and len(argv) in (1, 2):
         from siftark.desktop.bookmark_setup import prepare
 
-        target = "ego" if argv[0] == "--prepare-ego-x-bookmarks" else "chrome"
-        spec = _client_spec(target)
+        target: Client = argv[1] if len(argv) == 2 else "chrome"
+        try:
+            spec = _client_spec(target)
+        except RegistrationError as error:
+            raise SystemExit(str(error)) from None
         link = installed_link(default_config(), client=target)
         if not link or link.state() != "registered":
             raise SystemExit(f"请先登记正式版 Siftark 的 {spec.display_name} 接收程序。")
@@ -301,6 +342,5 @@ if __name__ == "__main__":
             raise SystemExit("未更改本机已有设置，请直接在扩展中检查开关。") from None
         print("等待首次加载扩展。加载后将开启自动收录和补收，只保存链接和页面可见文字。")
     else:
-        raise SystemExit(
-            "用法：--register <chrome|arc|brave|edge|vivaldi|chromium> 或 --prepare-x-bookmarks"
-        )
+        allowed = "|".join(browser_clients())
+        raise SystemExit(f"用法：--register <{allowed}> 或 --prepare-x-bookmarks [浏览器 ID]")

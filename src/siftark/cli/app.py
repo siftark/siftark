@@ -88,8 +88,8 @@ ASR_TRANSPORT: httpx.BaseTransport | None = None
 LLM_TRANSPORT: httpx.BaseTransport | None = None
 
 #: reindex 向量索引的 embedding provider（测试 monkeypatch 注入 Fake；
-#: 生产 None = 显式构造真实 FastembedProvider——首次运行联网下载约 2.4GB
-#: 模型，属真实运行，离线测试绝不触发）
+#: 生产 None = 显式构造真实 FastembedProvider——首次运行需显式下载约 1.2 GB
+#: 模型权重，属真实运行，离线测试绝不触发）
 EMBEDDER: EmbeddingProvider | None = None
 
 #: 生产 reindex 的权重钉定开关值：HF_HUB_OFFLINE=1 让 fastembed 只用本地
@@ -256,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
         "approve", help="深读授权（仅权限快照，不触发转写）", parents=[common], allow_abbrev=False
     )
     approve.add_argument("--resource", dest="resource_id", required=True, help="资源 ID")
+    approve.add_argument(
+        "--capture",
+        dest="capture_id",
+        default=None,
+        help="可选：仅授权指定的版本 capture_id（缺省授权当前活跃版本）",
+    )
     approve.add_argument(
         "--scopes",
         required=True,
@@ -470,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     backup_cmd.add_argument(
         "--dest",
         default=None,
-        help="备份目录（默认 ~/Documents/Siftark Backups/web-clips-backup-<ts>，绝不覆盖已有目录）",
+        help="备份目录（默认 ~/Documents/Siftark Backups/siftark-backup-<ts>，绝不覆盖已有目录）",
     )
 
     restore_check_cmd = sub.add_parser(
@@ -503,7 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     asr_probe = sub.add_parser(
         "asr-probe",
-        help="oMLX ASR 能力探测（P2-A1：模型 ID/时间戳字段/错误码实测；结果填 docs/omlx-probe.md）",
+        help="oMLX ASR 能力探测（模型 ID、时间戳字段、错误码实测）",
         parents=[common],
         allow_abbrev=False,
     )
@@ -516,8 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     reindex = sub.add_parser(
         "reindex",
-        help="全量构建向量索引（P3-4：本地 fastembed 模型；首次运行需联网下载约 2.4GB "
-        "模型文件，之后走本地缓存；索引建好后 search 的向量增强通道才可用）",
+        help="全量构建向量索引（本地 fastembed 模型；需先下载约 1.2 GB "
+        "模型权重，之后走本地缓存；索引建好后 search 的向量增强通道才可用）",
         parents=[common],
         allow_abbrev=False,
     )
@@ -669,6 +675,17 @@ def build_parser() -> argparse.ArgumentParser:
     emb_status.add_argument("--json", action="store_true")
     emb_dl = emb_sub.add_parser("download", parents=[common], allow_abbrev=False)
     emb_dl.add_argument("--json", action="store_true")
+    emb_reindex = emb_sub.add_parser(
+        "reindex",
+        help="重建本地向量索引（等价于 siftark reindex）",
+        parents=[common],
+        allow_abbrev=False,
+    )
+    emb_reindex.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="先清空旧向量再全量索引（清除已删文档的陈旧向量）",
+    )
 
     worker_cmd = sub.add_parser(
         "worker", help="运行阶段与可选 ASR 后台任务执行器", parents=[common], allow_abbrev=False
@@ -686,7 +703,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(cfg: LibraryConfig) -> int:
-    report = init_library(cfg)
+    try:
+        report = init_library(cfg)
+    except PermissionError as exc:
+        print(
+            f"错误：没有权限在 {cfg.library_root} 初始化资料库（{exc.strerror or exc}）。",
+            file=sys.stderr,
+        )
+        return 1
     if report.changed:
         created = "、".join(report.created_dirs) if report.created_dirs else "无"
         print(f"库根就绪: {report.library_root}")
@@ -842,7 +866,13 @@ def _cmd_status(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 def _cmd_approve(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     service = ClipService(cfg)
     scopes = [part.strip() for part in args.scopes.split(",") if part.strip()]
-    result = service.approve(args.resource_id, scopes, keep_media=args.keep_media, channel="cli")
+    result = service.approve(
+        args.resource_id,
+        scopes,
+        keep_media=args.keep_media,
+        channel="cli",
+        capture_id=getattr(args, "capture_id", None),
+    )
     print(f"job_id: {result.job_id}")
     print(f"权限快照: {result.permissions_snapshot}")
     print(f"keep_media: {result.keep_media}")
@@ -1091,7 +1121,9 @@ def _cmd_summarize(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         print(result.message)
         if result.next_action:
             print(f"下一步: {result.next_action}")
-        return 0 if result.action_status.value == "accepted" else 1
+        outcome = result.summary_outcome
+        ok = result.action_status.value == "accepted" and (outcome is None or outcome.ok)
+        return 0 if ok else 1
     # 摘要 provider 由 policy 决定（P09：llm 块配了 deepseek → 云端，orchestrator
     # 按类型包 cloud_processing 快照；缺块 → 本地 oMLX）。LLM_TRANSPORT=测试注入口
     from siftark.summarize import default_llm_provider
@@ -1393,6 +1425,13 @@ def _cmd_backup(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R02-T19：一致性备份（写入暂停窗 + SQLite backup API + manifest 哈希）。"""
     from siftark.service import backup as backup_svc
 
+    if not cfg.library_root.is_dir() or not cfg.catalog_path.is_file():
+        print(
+            f"错误：资料库不存在或缺少 catalog.sqlite: {cfg.library_root}"
+            "（backup 不会自动创建空库）",
+            file=sys.stderr,
+        )
+        return 1
     if args.dest:
         dest = Path(args.dest).expanduser()
     else:
@@ -1506,12 +1545,14 @@ def _cmd_restore_backup(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     return 0 if check.ok else 1
 
 
-def _cmd_reindex(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+def _cmd_reindex(
+    args: argparse.Namespace, cfg: LibraryConfig, *, forbid_create: bool = False
+) -> int:
     """全量构建向量索引（P3-4）：vecindex.index_all + catalog_meta marker。
 
     provider 注入遵循 TRANSPORT 模式：``EMBEDDER`` 模块变量（测试注入
-    Fake）；生产 None → 显式构造真实 FastembedProvider（首次运行联网
-    下载约 2.4GB 模型——帮助文本已注明，属真实运行）。marker 落
+    Fake）；生产 None → 显式构造真实 FastembedProvider（需先下载约 1.2 GB 模型
+    权重——帮助文本已注明，属真实运行）。marker 落
     catalog_meta（key='vec_index'，值 JSON：model/dim/indexed_at/rows/
     weights——weights 为 provider.weights_digest() 的权重钉定指纹，
     None 记 "unpinned"）。
@@ -1522,7 +1563,39 @@ def _cmd_reindex(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     重跑迁移。扩展仍不可用 → VecIndexError（extension_load_failed），
     沿 main 的统一脱敏处理如实失败。
     """
-    init_library(cfg)  # 幂等：确保库根与 catalog 存在（与 ClipService 构造同保证）
+    import sqlite3
+    from contextlib import closing
+
+    from siftark.catalog import MIGRATIONS, current_version
+
+    latest = max(MIGRATIONS)
+    if cfg.catalog_path.is_file():
+        ro_uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(ro_uri, uri=True, timeout=3)) as ro_conn:
+                ver = current_version(ro_conn)
+        except sqlite3.DatabaseError:
+            print(
+                f"错误（corrupt_catalog）：无法读取资料库索引 {cfg.catalog_path}（可能已损坏）。",
+                file=sys.stderr,
+            )
+            return 1
+        if ver != latest:
+            print(
+                f"错误（schema_upgrade_required）：资料库架构版本为 v{ver}，"
+                f"当前命令需要 v{latest}。reindex 不会隐式迁移资料库；"
+                "请先在 Siftark 桌面端确认备份并升级，或运行 siftark init 完成显式升级。",
+                file=sys.stderr,
+            )
+            return 1
+    elif forbid_create:
+        print(
+            f"错误（catalog_missing）：资料库不存在或缺少 catalog.sqlite: {cfg.library_root}",
+            file=sys.stderr,
+        )
+        return 1
+    else:
+        init_library(cfg)
     conn = (
         catalog_connect(cfg.catalog_path)
         if cfg.catalog_path.exists()
@@ -1620,9 +1693,18 @@ def _cmd_embeddings(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor_human(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    import sqlite3
+
     from siftark.cli.machine import _ro_doctor
 
-    data = _ro_doctor(cfg, probe_asr=bool(getattr(args, "probe_asr", False)))
+    try:
+        data = _ro_doctor(cfg, probe_asr=bool(getattr(args, "probe_asr", False)))
+    except sqlite3.DatabaseError:
+        print(
+            f"错误：无法读取资料库索引 {cfg.catalog_path}（可能已损坏）。",
+            file=sys.stderr,
+        )
+        return 1
     env = data["environment"]
     emb = env["embeddings"]
     print(f"Library Root: {data['library_root']}")
@@ -1647,7 +1729,7 @@ def _cmd_doctor_human(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         print(f"Plugins:      {names}")
     else:
         print("Plugins:      none (OSS core)")
-    return 0
+    return 0 if (data["catalog_exists"] and data["schema_ok"] and data["policy_ok"]) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -1685,7 +1767,7 @@ def _cmd_asr_probe(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     for note in caps.notes:
         print(f"  - {note}")
     print(f"ASR_PROBE_JSON {json.dumps(dataclasses.asdict(caps), ensure_ascii=False)}")
-    print("（真实探测结果请填入 docs/omlx-probe.md；以上不含 key 与响应体）")
+    print("（以上结果不含 key 与响应体）")
     return 0
 
 
@@ -1708,18 +1790,64 @@ _HANDLED_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def _has_flag_before_double_dash(argv: Sequence[str], *flags: str) -> bool:
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg in flags:
+            return True
+    return False
+
+
+def _extract_leading_root(raw_argv: list[str]) -> tuple[str | None, list[str], bool]:
+    leading_root: str | None = None
+    saw_root = False
+    idx = 0
+    while idx < len(raw_argv):
+        tok = raw_argv[idx]
+        if tok == "--":
+            break
+        if tok == "--root" and idx + 1 < len(raw_argv):
+            leading_root = raw_argv[idx + 1]
+            saw_root = True
+            idx += 2
+            continue
+        if tok.startswith("--root="):
+            leading_root = tok[len("--root=") :]
+            saw_root = True
+            idx += 1
+            continue
+        break
+    return leading_root, raw_argv[idx:], saw_root
+
+
 def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = False) -> int:
     """siftark 入口（pyproject ``siftark = siftark.cli:main``）。"""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Route machine-mode requests cleanly without breaking legacy human CLI parsers.
+    leading_root, sub_argv, saw_leading_root = _extract_leading_root(raw_argv)
+    # Route machine-mode requests cleanly even when --root precedes the subcommand.
     if (
-        raw_argv
-        and raw_argv[0] in {"capture", "summary", "translate", "index"}
-        and ("--request" in raw_argv or "--json" in raw_argv)
+        sub_argv
+        and sub_argv[0] in {"capture", "summary", "translate", "index"}
+        and _has_flag_before_double_dash(sub_argv[1:], "--request", "--json")
     ):
-        return _dispatch_request_cli(raw_argv, forbid_root_override=forbid_root_override)
-    if raw_argv and raw_argv[0] == "search" and "--json" in raw_argv:
-        return _dispatch_search_json(raw_argv, forbid_root_override=forbid_root_override)
+        return _dispatch_request_cli(
+            sub_argv,
+            forbid_root_override=forbid_root_override,
+            leading_root=leading_root,
+            saw_leading_root=saw_leading_root,
+        )
+    if (
+        sub_argv
+        and sub_argv[0] == "search"
+        and _has_flag_before_double_dash(sub_argv[1:], "--json")
+    ):
+        return _dispatch_search_json(
+            sub_argv,
+            forbid_root_override=forbid_root_override,
+            leading_root=leading_root,
+            saw_leading_root=saw_leading_root,
+        )
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     if forbid_root_override and getattr(args, "root", None) is not None:
@@ -1774,6 +1902,8 @@ def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = Fals
             mcp_main(cfg)
             return 0
         if args.command == "embeddings":
+            if args.embeddings_cmd == "reindex":
+                return _cmd_reindex(args, cfg, forbid_create=forbid_root_override)
             return _cmd_embeddings(args)
         if args.command == "worker":
             return _cmd_worker(args, cfg)
@@ -1836,7 +1966,7 @@ def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = Fals
         if args.command == "asr-probe":
             return _cmd_asr_probe(args, cfg)
         if args.command == "reindex":
-            return _cmd_reindex(args, cfg)
+            return _cmd_reindex(args, cfg, forbid_create=forbid_root_override)
         if args.command == "native":
             from siftark.desktop.native import launch
 
@@ -1848,7 +1978,13 @@ def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = Fals
     raise AssertionError("unreachable")  # parser.error 会 SystemExit
 
 
-def _dispatch_request_cli(raw_argv: list[str], *, forbid_root_override: bool = False) -> int:
+def _dispatch_request_cli(
+    raw_argv: list[str],
+    *,
+    forbid_root_override: bool = False,
+    leading_root: str | None = None,
+    saw_leading_root: bool = False,
+) -> int:
     from siftark.cli.machine import emit, run_machine_command
 
     head = raw_argv[0]
@@ -1867,7 +2003,7 @@ def _dispatch_request_cli(raw_argv: list[str], *, forbid_root_override: bool = F
         if head == "summary":
             p.add_argument("--fresh", action="store_true")
     ns = p.parse_args(raw_argv[1:])
-    if forbid_root_override and ns.root is not None:
+    if forbid_root_override and (saw_leading_root or ns.root is not None):
         return emit(
             op="cli.packaged",
             ok=False,
@@ -1878,11 +2014,18 @@ def _dispatch_request_cli(raw_argv: list[str], *, forbid_root_override: bool = F
             },
         )
     ns.cmd = f"{head}-req"
-    cfg = default_config(ns.root)
+    effective_root = ns.root if ns.root is not None else leading_root
+    cfg = default_config(effective_root)
     return run_machine_command(ns, cfg)
 
 
-def _dispatch_search_json(raw_argv: list[str], *, forbid_root_override: bool = False) -> int:
+def _dispatch_search_json(
+    raw_argv: list[str],
+    *,
+    forbid_root_override: bool = False,
+    leading_root: str | None = None,
+    saw_leading_root: bool = False,
+) -> int:
     from siftark.cli.machine import emit, run_machine_command
 
     p = argparse.ArgumentParser(prog="siftark search", allow_abbrev=False)
@@ -1892,7 +2035,7 @@ def _dispatch_search_json(raw_argv: list[str], *, forbid_root_override: bool = F
     p.add_argument("--json", action="store_true")
     p.add_argument("--stdin-json", action="store_true")
     ns = p.parse_args(raw_argv[1:])
-    if forbid_root_override and ns.root is not None:
+    if forbid_root_override and (saw_leading_root or ns.root is not None):
         return emit(
             op="cli.packaged",
             ok=False,
@@ -1903,7 +2046,8 @@ def _dispatch_search_json(raw_argv: list[str], *, forbid_root_override: bool = F
             },
         )
     ns.cmd = "search-json"
-    cfg = default_config(ns.root)
+    effective_root = ns.root if ns.root is not None else leading_root
+    cfg = default_config(effective_root)
     return run_machine_command(ns, cfg)
 
 
@@ -1919,7 +2063,7 @@ def _cmd_worker(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         return 2
     run_asr = bool(args.include_asr) or ("asr" in raw_kinds)
     stage_kinds = tuple(k for k in raw_kinds if k != "asr")
-    service = ClipService(cfg, embedder=None)
+    service = ClipService(cfg, embedder=_load_embedder())
     events = (
         StageWorker(service, kinds=stage_kinds).run_once(limit=max(1, int(args.limit)))
         if stage_kinds

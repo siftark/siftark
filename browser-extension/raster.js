@@ -10,14 +10,52 @@ globalThis.JianRaster = (() => {
     "script", "foreignobject", "iframe", "object", "embed",
     "animate", "animatetransform", "animatemotion", "set", "audio", "video",
   ]);
-  const EXTERNAL_URL_RE = /url\(\s*['"]?\s*(?!#)[^)]+\)/i;
+  const MAX_SVG_ELEMENTS = 5000;
+  const MAX_SVG_BYTES = 512 * 1024;
+  const EXTERNAL_URL_RE = /url\(\s*['"]?\s*(?!#)[^)]*\)/gi;
+  const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+  const CSS_IMPORT_RE = /@import\b[^;]*(?:;|$)/gi;
+  const CSS_EXPRESSION_RE = /expression\s*\([^)]*\)/gi;
+  const CSS_BEHAVIOR_RE = /behavior\s*:[^;]*(?:;|$)/gi;
 
-  function parseEdge(raw) {
-    if (typeof raw !== "string" && typeof raw !== "number") return null;
-    const m = /^\s*(\d+(?:\.\d+)?)/.exec(String(raw));
+  function sanitizeCssText(raw) {
+    if (typeof raw !== "string" || !raw) return "";
+    return raw
+      .replace(CSS_COMMENT_RE, "")
+      .replace(CSS_IMPORT_RE, "")
+      .replace(CSS_EXPRESSION_RE, "none")
+      .replace(CSS_BEHAVIOR_RE, "")
+      .replace(EXTERNAL_URL_RE, "none");
+  }
+
+  function resolveRootFontPx(node) {
+    if (node && typeof getComputedStyle === "function") {
+      try {
+        const fs = getComputedStyle(node)?.fontSize;
+        const m = /^\s*(\d+(?:\.\d+)?)\s*px\s*$/i.exec(String(fs || ""));
+        if (m) {
+          const v = Number(m[1]);
+          if (Number.isFinite(v) && v > 0) return v;
+        }
+      } catch { /* ignore style lookup failure */ }
+    }
+    return 16;
+  }
+
+  function parseEdge(raw, rootFontPx = 16) {
+    if (typeof raw === "number") {
+      return Number.isFinite(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw !== "string") return null;
+    const m = /^\s*(\d+(?:\.\d+)?)\s*(px|pt|em|rem|%)?\s*$/i.exec(raw);
     if (!m) return null;
     const v = Number(m[1]);
-    return Number.isFinite(v) && v > 0 ? v : null;
+    if (!Number.isFinite(v) || v <= 0) return null;
+    const unit = (m[2] || "").toLowerCase();
+    if (unit === "%") return null;
+    if (unit === "em" || unit === "rem") return v * rootFontPx;
+    if (unit === "pt") return v * (96 / 72);
+    return v;
   }
 
   function chartSize(node) {
@@ -28,8 +66,9 @@ globalThis.JianRaster = (() => {
         return {width: Math.round(rect.width), height: Math.round(rect.height)};
       }
     }
-    const w = parseEdge(node.getAttribute?.("width") ?? node.width);
-    const h = parseEdge(node.getAttribute?.("height") ?? node.height);
+    const fontPx = resolveRootFontPx(node);
+    const w = parseEdge(node.getAttribute?.("width") ?? node.width, fontPx);
+    const h = parseEdge(node.getAttribute?.("height") ?? node.height, fontPx);
     if (w && h && w >= MIN_CHART_EDGE && h >= MIN_CHART_EDGE) {
       return {width: Math.round(w), height: Math.round(h)};
     }
@@ -37,12 +76,29 @@ globalThis.JianRaster = (() => {
       const vb = node.getAttribute?.("viewBox") || node.getAttribute?.("viewbox");
       if (vb) {
         const parts = vb.trim().split(/[\s,]+/).map(Number);
-        if (parts.length === 4 && parts[2] >= MIN_CHART_EDGE && parts[3] >= MIN_CHART_EDGE) {
+        if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) &&
+            parts[2] >= MIN_CHART_EDGE && parts[3] >= MIN_CHART_EDGE) {
           return {width: Math.round(parts[2]), height: Math.round(parts[3])};
         }
       }
     }
     return null;
+  }
+
+  function exceedsSvgLimits(root) {
+    if (typeof root.outerHTML === "string" && root.outerHTML.length > MAX_SVG_BYTES) {
+      return true;
+    }
+    let count = 0;
+    const stack = [root];
+    while (stack.length) {
+      const el = stack.pop();
+      count++;
+      if (count > MAX_SVG_ELEMENTS) return true;
+      const children = el.children || [];
+      for (let i = 0; i < children.length; i++) stack.push(children[i]);
+    }
+    return false;
   }
 
   function boundedSize(width, height, maxEdge = MAX_CHART_EDGE) {
@@ -79,6 +135,9 @@ globalThis.JianRaster = (() => {
     const stack = [root];
     while (stack.length) {
       const el = stack.pop();
+      if ((el.tagName || "").toLowerCase() === "style") {
+        el.textContent = sanitizeCssText(el.textContent || "");
+      }
       const children = Array.from(el.children || []);
       for (const child of children) {
         const tag = (child.tagName || "").toLowerCase();
@@ -96,9 +155,10 @@ globalThis.JianRaster = (() => {
         } else if ((name === "href" || name === "xlink:href" || name === "src") &&
             val.trim() && !val.trim().startsWith("#")) {
           el.removeAttribute(attr.name);
-        } else if (name === "style" && EXTERNAL_URL_RE.test(val)) {
-          el.setAttribute(attr.name, val.replace(EXTERNAL_URL_RE, "none"));
-        } else if (EXTERNAL_URL_RE.test(val)) {
+        } else if (name === "style") {
+          const cleaned = sanitizeCssText(val);
+          if (cleaned !== val) el.setAttribute(attr.name, cleaned);
+        } else if (/url\(\s*['"]?\s*(?!#)[^)]*\)/i.test(val)) {
           el.removeAttribute(attr.name);
         }
       }
@@ -148,9 +208,11 @@ globalThis.JianRaster = (() => {
     return {ok: false, reason: "render_failed"};
   }
 
-  async function rasterizeChart(node, maxEdge = MAX_CHART_EDGE) {
+  async function rasterizeChart(node, maxEdge = MAX_CHART_EDGE, opts = {}) {
     const size = chartSize(node);
     if (!size) return {ok: false, reason: "too_small"};
+    const timeoutMs = Number.isFinite(opts?.timeoutMs) ? Math.min(3000, Math.round(opts.timeoutMs)) : 3000;
+    if (timeoutMs <= 0) return {ok: false, reason: "timeout"};
     const tag = (node.tagName || "").toLowerCase();
     if (tag === "canvas") {
       return renderToPng(
@@ -161,10 +223,16 @@ globalThis.JianRaster = (() => {
       );
     }
     if (tag === "svg") {
+      if (exceedsSvgLimits(node)) {
+        return {ok: false, reason: "svg_too_large"};
+      }
       const clone = node.cloneNode(true);
       sanitizeSvgElement(clone, size.width, size.height);
       const markup = new XMLSerializer().serializeToString(clone);
-      if (!markup || markup.length > 512 * 1024) {
+      const markupBytes = typeof TextEncoder !== "undefined"
+        ? new TextEncoder().encode(markup).length
+        : markup.length;
+      if (!markup || markupBytes > MAX_SVG_BYTES) {
         return {ok: false, reason: "svg_too_large"};
       }
       const blob = new Blob([markup], {type: "image/svg+xml;charset=utf-8"});
@@ -173,7 +241,7 @@ globalThis.JianRaster = (() => {
         const img = new Image();
         img.decoding = "sync";
         await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => reject(new Error("timeout")), 3000);
+          const timer = setTimeout(() => reject(new Error("timeout")), Math.max(50, timeoutMs));
           img.onload = () => { clearTimeout(timer); resolve(); };
           img.onerror = () => { clearTimeout(timer); reject(new Error("svg_error")); };
           img.src = url;
@@ -184,8 +252,8 @@ globalThis.JianRaster = (() => {
           size.height,
           maxEdge
         );
-      } catch {
-        return {ok: false, reason: "svg_render_failed"};
+      } catch (err) {
+        return {ok: false, reason: err?.message === "timeout" ? "timeout" : "svg_render_failed"};
       } finally {
         URL.revokeObjectURL(url);
       }
@@ -222,9 +290,12 @@ globalThis.JianRaster = (() => {
     MAX_CHART_EDGE,
     MAX_CHART_PIXELS,
     MAX_RAW_PNG_TOTAL,
+    MAX_SVG_ELEMENTS,
+    MAX_SVG_BYTES,
     MIN_CHART_EDGE,
     chartSize,
     boundedSize,
+    sanitizeCssText,
     sanitizeSvgElement,
     sanitizeSvgMarkup,
     estimatedRawBytes,

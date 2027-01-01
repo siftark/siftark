@@ -1,14 +1,14 @@
 //! One private child per window. Pipe I/O and JSON parsing never run in the render loop.
 use std::{
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
@@ -16,6 +16,8 @@ const DEFAULT_TOOL_DIRS: &[&str] = &["/opt/homebrew/bin", "/opt/homebrew/sbin", 
 const SYSTEM_FALLBACK_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 const DEFAULT_LIBRARY_RELPATH: &str = "Documents/Siftark Library";
 const USER_CONFIG_RELPATH: &str = "Library/Application Support/Siftark/config.json";
+const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_LINES: usize = 64;
 
 use anyhow::{Context, Result};
 use async_channel::Receiver;
@@ -31,7 +33,19 @@ pub struct Reply {
 
 pub struct Bridge {
     writer: mpsc::Sender<Value>,
+    child: Arc<Mutex<Option<Child>>>,
     sequence: u64,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Bridge {
@@ -42,8 +56,10 @@ impl Bridge {
     pub fn connect_with(sample: bool, root_override: Option<PathBuf>) -> (Self, Receiver<Reply>) {
         let (writer, requests) = mpsc::channel();
         let (output, replies) = async_channel::bounded(16);
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let child_for_thread = child_slot.clone();
         thread::spawn(move || {
-            if let Err(err) = pump(sample, root_override, requests, &output) {
+            if let Err(err) = pump(sample, root_override, requests, &output, child_for_thread) {
                 eprintln!("Local service: {err}");
             }
             // Closing the last sender wakes the reader. A lost connection never replays a write.
@@ -51,6 +67,7 @@ impl Bridge {
         (
             Self {
                 writer,
+                child: child_slot,
                 sequence: 0,
             },
             replies,
@@ -65,6 +82,7 @@ impl Bridge {
         (
             Self {
                 writer,
+                child: Arc::new(Mutex::new(None)),
                 sequence: 0,
             },
             replies,
@@ -86,8 +104,8 @@ pub fn sample_mode() -> bool {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_owned()))
     {
-        Some(n) if n == "SiftarkDemo" || n == "ClipNativeDemo" => true,
-        Some(n) if n == "Siftark" || n == "ClipNative" => false,
+        Some(n) if n == "SiftarkDemo" => true,
+        Some(n) if n == "Siftark" => false,
         _ => env::var_os("SIFTARK_SAMPLE").is_some() || env::var_os("CLIP_NATIVE_SAMPLE").is_some(),
     }
 }
@@ -290,26 +308,182 @@ fn service_command(demo: bool, root_override: Option<PathBuf>) -> Result<Command
     Ok(cmd)
 }
 
+pub struct UpgradeResult {
+    pub message: String,
+    pub sample: bool,
+}
+
+pub fn upgrade_vault(
+    root: &Path,
+    persist_config: bool,
+    sample: bool,
+) -> Result<UpgradeResult, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let bundled = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "MacOS");
+    let resources = exe
+        .ancestors()
+        .nth(2)
+        .ok_or_else(|| "找不到运行环境".to_owned())?
+        .join("Resources");
+    let python = if bundled {
+        resources.join("runtime/bin/python3")
+    } else {
+        PathBuf::from(
+            env::var_os("SIFTARK_PYTHON")
+                .or_else(|| env::var_os("CLIP_NATIVE_PYTHON"))
+                .ok_or_else(|| "请从纸燕启动器运行".to_owned())?,
+        )
+    };
+    let mut cmd = Command::new(python);
+    cmd.args([
+        "-I",
+        "-B",
+        "-u",
+        "-m",
+        "siftark.desktop.bridge",
+        "--upgrade-vault",
+    ])
+    .arg(root);
+    if persist_config && !sample {
+        cmd.arg("--persist-config");
+    }
+    if sample {
+        cmd.arg("--sample-vault");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let runtime_bin = bundled.then(|| resources.join("runtime/bin"));
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let extra_dirs: Vec<&Path> = DEFAULT_TOOL_DIRS.iter().map(Path::new).collect();
+    let fallback_dirs: Vec<&Path> = SYSTEM_FALLBACK_DIRS.iter().map(Path::new).collect();
+    if let Some(path) = build_service_path(
+        env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        runtime_bin.as_deref(),
+        &extra_dirs,
+        &fallback_dirs,
+    ) {
+        cmd.env("PATH", path);
+    }
+    let out = cmd.output().map_err(|e| format!("启动升级程序失败：{e}"))?;
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if out.status.success() && parsed["ok"].as_bool() == Some(true) {
+        Ok(UpgradeResult {
+            message: parsed["message"]
+                .as_str()
+                .unwrap_or("已备份并完成升级。")
+                .to_owned(),
+            sample: sample || parsed["sample"].as_bool().unwrap_or(false),
+        })
+    } else {
+        let msg = parsed["error"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let tail = err.trim();
+                if tail.is_empty() {
+                    "升级未能完成，原资料库未被改动。".to_owned()
+                } else {
+                    format!("升级失败：{tail}")
+                }
+            });
+        Err(msg)
+    }
+}
+
 fn pump(
     demo: bool,
     root_override: Option<PathBuf>,
     requests: mpsc::Receiver<Value>,
     output: &async_channel::Sender<Reply>,
+    child_slot: Arc<Mutex<Option<Child>>>,
 ) -> Result<()> {
     let mut cmd = service_command(demo, root_override)?;
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut input = child.stdin.take().context("无法建立写入通道")?;
-    let reader = BufReader::new(child.stdout.take().context("无法建立读取通道")?);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input = Arc::new(Mutex::new(child.stdin.take().context("无法建立写入通道")?));
+    let stdout = child.stdout.take().context("无法建立读取通道")?;
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let Ok(n) = reader.by_ref().take(8192).read_until(b'\n', &mut buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf).trim_end().to_owned();
+                if !line.is_empty() {
+                    if let Ok(mut lines) = tail.lock() {
+                        if lines.len() >= MAX_STDERR_LINES {
+                            lines.pop_front();
+                        }
+                        lines.push_back(line.clone());
+                    }
+                    eprintln!("service stderr: {line}");
+                }
+            }
+        });
+    }
+    if let Ok(mut slot) = child_slot.lock() {
+        *slot = Some(child);
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        output.close();
+        return Ok(());
+    }
+    let writer_input = input.clone();
     thread::spawn(move || {
         for request in requests {
-            if writeln!(input, "{request}").is_err() {
+            let Ok(mut guard) = writer_input.lock() else {
+                break;
+            };
+            if writeln!(guard, "{request}").is_err() {
                 break;
             }
         }
     });
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
-        let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
+    let mut reader = BufReader::new(stdout);
+    let mut buf = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        let read_res = reader
+            .by_ref()
+            .take((MAX_REPLY_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf);
+        let Ok(n) = read_res else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_REPLY_BYTES {
+            eprintln!("Reply from local service exceeded size limit");
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            eprintln!("Non-UTF8 reply from local service");
+            break;
+        };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(reply) = serde_json::from_str::<Reply>(trimmed) else {
             eprintln!("Invalid reply from local service");
             break;
         };
@@ -317,8 +491,15 @@ fn pump(
             break;
         }
     }
+    // Always drop stdin and kill before waiting so bad stdout/hangs never deadlock or orphan.
+    drop(input);
     output.close();
-    child.wait()?;
+    if let Ok(mut slot) = child_slot.lock()
+        && let Some(mut child) = slot.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     Ok(())
 }
 

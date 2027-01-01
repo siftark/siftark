@@ -38,7 +38,7 @@ FINAL_URL = "https://example.com/arrived"
 LOOP_URL = "https://example.com/r/loop"
 INTERNAL_URL = "http://127.0.0.1:8080/admin"
 
-_PUBLIC_ADDR = ["203.0.113.10"]  # TEST-NET-3 假 DNS（与 tests/service conftest 同款）
+_PUBLIC_ADDR = ["93.184.216.34"]  # 假 DNS（与 tests/service conftest 同款）
 
 
 @pytest.fixture(autouse=True)

@@ -129,6 +129,14 @@ def _strict_int(value: Any, *, field: str, default: int) -> int:
     return value
 
 
+def _strict_str(value: Any, *, field: str, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"参数 {field} 必须是字符串。")
+    return value
+
+
 @contextmanager
 def _ro_conn(cfg: LibraryConfig):
     if not cfg.catalog_path.is_file():
@@ -442,10 +450,15 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             return _error("jobs", "unknown_subcommand", "未知的 jobs 子命令。")
 
         if cmd == "search-json":
+            query_val = _strict_str(
+                extra.get("query", None),
+                field="query",
+                default=args.query,
+            )
             with _ro_conn(cfg) as conn:
                 data = search_library(
                     conn,
-                    str(extra.get("query") or args.query),
+                    query_val or "",
                     limit=_strict_int(
                         extra.get("limit", None),
                         field="limit",
@@ -512,6 +525,12 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
         return _error(cmd, "unknown_command", "未知命令。")
     except FileNotFoundError:
         return _error(cmd, "catalog_missing", "尚未找到资料库索引文件。")
+    except sqlite3.DatabaseError:
+        return _error(
+            cmd,
+            "corrupt_catalog",
+            "资料库索引文件已损坏或无法读取，请先检查或从备份恢复。",
+        )
     except LookupError as exc:
         return _error(cmd, "not_found", str(exc))
     except ValueError as exc:

@@ -30,11 +30,30 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from datetime import datetime
+from urllib.parse import unquote
 
 import jsonschema
 
 from siftark.objects.layout import SAFE_FILENAME_RE, SAFE_ID_RE
 from siftark.policy.engine import PermissionSnapshot
+
+MAX_UNQUOTE_PASSES = 5
+
+
+def bounded_unquote_layers(value: str, *, max_passes: int = MAX_UNQUOTE_PASSES) -> list[str]:
+    """Iteratively percent-decode ``value`` up to ``max_passes`` until a fixed point."""
+    if not isinstance(value, str) or "%" not in value or max_passes <= 0:
+        return []
+    layers: list[str] = []
+    current = value
+    for _ in range(max_passes):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        layers.append(decoded)
+        current = decoded
+    return layers
+
 
 #: 键名黑名单（递归匹配，lower 后做子串命中；宁严勿松）
 MANIFEST_FORBIDDEN_KEY_TERMS: tuple[str, ...] = (
@@ -59,7 +78,7 @@ MANIFEST_FORBIDDEN_KEY_TERMS: tuple[str, ...] = (
     "key",
 )
 
-#: 序列化文本的敏感值形态（大小写不敏感；命中即拒，报模式名不报原文）
+#: 序列化文本的敏感值形态（大小写不敏感，高危前缀严格大小写；命中即拒，报模式名不报原文）
 MANIFEST_FORBIDDEN_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
@@ -69,15 +88,29 @@ MANIFEST_FORBIDDEN_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"__biz\s*=",
         r"chksm\s*=",
         r"xsec_token\s*=",
-        r"\btoken\s*=",
-        r"access[_-]?token\s*=",
-        r"api[_-]?key\s*=",
-        r"access[_-]?key\s*=",
-        r"secret\s*=",
-        r"password\s*=",
-        r"authorization\s*:",
+        r"(?<![A-Za-z0-9_])token(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"access[_-]?token(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"refresh[_-]?token(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"api[_-]?key(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"apikey(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"access[_-]?key(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"private[_-]?key(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"secret(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"password(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"passwd(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"(?<![A-Za-z0-9_])signature(?:\s*=|(?:[\"']|\\\"|\\')\s*[:=])",
+        r"(?<![A-Za-z0-9_])sig\s*=\s*[^\s,;<>&\"']{8,}",
+        r"authorization(?:[\"']|\\\"|\\')?\s*:",
         r"bearer\s+[A-Za-z0-9._+/~-]{8,}",
-        r"https?://[^/\s?#\"<>\\{}]+@",
+        r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#\"<>\\{}]+@",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+        r"(?<![A-Za-z0-9_])(?-i:(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_])(?-i:AIza[0-9A-Za-z_-]{20,})",
+        r"(?<![A-Za-z0-9_])(?-i:xox[baprs]-[0-9A-Za-z-]{10,})",
+        r"(?<![A-Za-z0-9_])(?-i:github_pat_[0-9A-Za-z_]{20,})",
+        r"(?<![A-Za-z0-9_])(?-i:hf_[A-Za-z0-9]{20,})",
+        r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_-]{20,})",
+        r"(?<![A-Za-z0-9_])(?-i:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,})",
     )
 )
 
@@ -366,8 +399,6 @@ def check_forbidden_patterns(obj: object) -> None:
     命中 raise ManifestInvalid（消息只含键路径/模式名，不含命中的原文——
     原文可能就是凭证本身）。
     """
-    from urllib.parse import unquote
-
     for kpath, key in _iter_keys(obj):
         lowered = key.lower()
         for term in MANIFEST_FORBIDDEN_KEY_TERMS:
@@ -388,12 +419,11 @@ def check_forbidden_patterns(obj: object) -> None:
                 "(matched text suppressed)"
             )
     for value in _iter_string_values(obj):
-        if "%" not in value:
+        layers = bounded_unquote_layers(value)
+        if not layers:
             continue
-        d1 = unquote(value)
-        d2 = unquote(d1)
         for pattern in MANIFEST_FORBIDDEN_PATTERNS:
-            if pattern.search(d1) or pattern.search(d2):
+            if any(pattern.search(layer) for layer in layers):
                 raise ManifestInvalid(
                     f"manifest forbidden encoded value pattern matched: {pattern.pattern!r} "
                     "(matched text suppressed)"

@@ -174,6 +174,8 @@ def seed_imported_video(
             f"objects/{resource_id}/captures/{capture_id}",
         ),
     )
+    import hashlib
+
     conn.execute(
         "INSERT INTO artifacts (artifact_id, capture_id, kind, path, mime, bytes, sha256) "
         "VALUES (?,?,?,?,?,?,?)",
@@ -182,9 +184,9 @@ def seed_imported_video(
             capture_id,
             "video_cache" if media_suffix != ".m4a" else "audio",
             media_rel,
-            "video/mp4",
+            "audio/mp4" if media_suffix == ".m4a" else "video/mp4",
             media_path.stat().st_size if with_media else 0,
-            "0" * 64,
+            hashlib.sha256(media_path.read_bytes()).hexdigest() if with_media else "0" * 64,
         ),
     )
     conn.commit()

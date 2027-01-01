@@ -154,10 +154,35 @@ impl Ui<'_, '_> {
                 ))
             })
             .when(card.state == "pending_confirmation", |e| {
+                let keep_audio = self.d.action_keep_audio.contains(&card.action_id);
                 e.child(
                     row()
                         .gap(px(8.))
                         .flex_wrap()
+                        .items_center()
+                        .child(
+                            press(
+                                SharedString::from(format!("{id_base}-keep-audio")),
+                                Act::ToggleActionKeepAudio(card.action_id.clone()),
+                                self.cx,
+                            )
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(if keep_audio { p.accent } else { p.line }))
+                            .bg(rgb(if keep_audio { p.wash } else { p.paper }))
+                            .child(type_size(11.5, if keep_audio { p.accent } else { p.muted }).child(
+                                if keep_audio {
+                                    "✓ 保留下载音频"
+                                } else {
+                                    "转写后删除临时音频"
+                                },
+                            )),
+                        )
                         .when(card.local_ready, |r| {
                             r.child(self.button(
                                 SharedString::from(format!("{id_base}-confirm")),
@@ -168,7 +193,7 @@ impl Ui<'_, '_> {
                                         "action_id": card.action_id,
                                         "rid": card.resource_id,
                                         "capture": card.capture_id,
-                                        "keep_audio": false
+                                        "keep_audio": keep_audio
                                     }),
                                 ),
                                 true,
@@ -266,11 +291,111 @@ impl Ui<'_, '_> {
     }
     fn answer(&self, index: usize, message: &Message) -> Div {
         let p = self.p;
-        let lines = message
-            .text
-            .lines()
-            .enumerate()
-            .filter(|(_, s)| !s.trim().is_empty());
+        let mut rendered_blocks: Vec<AnyElement> = Vec::new();
+        let mut in_fence = false;
+        let mut fence_buf: Vec<&str> = Vec::new();
+        for (line_idx, raw_line) in message.text.lines().enumerate() {
+            let trimmed = raw_line.trim_start();
+            if trimmed.starts_with("```") {
+                if in_fence {
+                    let code_text = fence_buf.join("\n");
+                    fence_buf.clear();
+                    in_fence = false;
+                    rendered_blocks.push(
+                        div()
+                            .w_full()
+                            .p(px(11.))
+                            .rounded(px(9.))
+                            .bg(rgb(p.soft))
+                            .border_1()
+                            .border_color(rgb(p.line))
+                            .font_family("Menlo")
+                            .text_size(px(12.5))
+                            .line_height(px(20.))
+                            .text_color(rgb(p.ink))
+                            .child(code_text)
+                            .into_any_element(),
+                    );
+                } else {
+                    in_fence = true;
+                }
+                continue;
+            }
+            if in_fence {
+                fence_buf.push(raw_line);
+                continue;
+            }
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let is_heading = raw_line.starts_with("## ")
+                || raw_line.starts_with("### ")
+                || raw_line.starts_with("# ");
+            let is_table = trimmed.starts_with('|') && trimmed.ends_with('|');
+            let base_text = if is_heading {
+                raw_line.trim_start_matches('#').trim().to_owned()
+            } else if let Some(item) = raw_line.strip_prefix("- ") {
+                format!("•  {item}")
+            } else {
+                raw_line.to_owned()
+            };
+            let (md_text, mut styles) = if is_table {
+                (base_text, Vec::new())
+            } else {
+                parse_inline_md(&base_text, p)
+            };
+            let links = cited_targets(&md_text, &message.sources);
+            for (range, _) in &links {
+                styles.push((
+                    range.clone(),
+                    HighlightStyle {
+                        color: Some(rgb(p.accent).into()),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                ));
+            }
+            let rich = StyledText::new(md_text).with_highlights(styles);
+            let view = self.cx.entity().downgrade();
+            let inline = InteractiveText::new(
+                SharedString::from(format!("reply-{index}-{line_idx}")),
+                rich,
+            )
+            .on_click(
+                links.iter().map(|(r, _)| r.clone()).collect(),
+                move |n, w, cx| {
+                    let _ = view.update(cx, |s, cx| s.act(Act::Locate(links[n].1.clone()), w, cx));
+                },
+            );
+            rendered_blocks.push(
+                type_size(if is_table { 13. } else { 15. }, p.text)
+                    .line_height(px(if is_table { 22. } else { 26. }))
+                    .w_full()
+                    .when(is_table, |e| e.font_family("Menlo"))
+                    .when(is_heading, |e| {
+                        e.font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(18.))
+                            .mt(px(6.))
+                    })
+                    .child(inline)
+                    .into_any_element(),
+            );
+        }
+        if !fence_buf.is_empty() {
+            rendered_blocks.push(
+                div()
+                    .w_full()
+                    .p(px(11.))
+                    .rounded(px(9.))
+                    .bg(rgb(p.soft))
+                    .font_family("Menlo")
+                    .text_size(px(12.5))
+                    .line_height(px(20.))
+                    .text_color(rgb(p.ink))
+                    .child(fence_buf.join("\n"))
+                    .into_any_element(),
+            );
+        }
         col()
             .gap(px(11.))
             .w_full()
@@ -291,51 +416,7 @@ impl Ui<'_, '_> {
                         Act::Copy(message.text.clone()),
                     )),
             )
-            .children(lines.map(|(line, s)| {
-                let is_heading =
-                    s.starts_with("## ") || s.starts_with("### ") || s.starts_with("# ");
-                let text = if is_heading {
-                    s.trim_start_matches('#').trim()
-                } else {
-                    s
-                };
-                let text = if let Some(item) = text.strip_prefix("- ") {
-                    format!("•  {item}")
-                } else {
-                    text.to_owned()
-                };
-                let links = cited_targets(&text, &message.sources);
-                let rich = StyledText::new(text).with_highlights(links.iter().map(|(range, _)| {
-                    (
-                        range.clone(),
-                        HighlightStyle {
-                            color: Some(rgb(p.accent).into()),
-                            font_weight: Some(FontWeight::MEDIUM),
-                            ..Default::default()
-                        },
-                    )
-                }));
-                let view = self.cx.entity().downgrade();
-                let inline =
-                    InteractiveText::new(SharedString::from(format!("reply-{index}-{line}")), rich)
-                        .on_click(
-                            links.iter().map(|(r, _)| r.clone()).collect(),
-                            move |n, w, cx| {
-                                let _ = view.update(cx, |s, cx| {
-                                    s.act(Act::Locate(links[n].1.clone()), w, cx)
-                                });
-                            },
-                        );
-                type_size(15., p.text)
-                    .line_height(px(26.))
-                    .w_full()
-                    .when(is_heading, |e| {
-                        e.font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(18.))
-                            .mt(px(6.))
-                    })
-                    .child(inline)
-            }))
+            .children(rendered_blocks)
             .when(!message.actions.is_empty(), |e| {
                 e.child(
                     col().mt(px(4.)).gap(px(8.)).children(
@@ -419,8 +500,9 @@ impl Ui<'_, '_> {
                                     )
                                     .child(
                                         type_size(12.5, p.muted)
-                                            .truncate()
-                                            .child(source.excerpt.replace('\n', " ")),
+                                            .line_clamp(2)
+                                            .text_ellipsis()
+                                            .child(truncate_cjk(&source.excerpt, 64)),
                                     ),
                             );
                         if let Some(t) = &source.target {

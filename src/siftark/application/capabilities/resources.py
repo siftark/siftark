@@ -424,8 +424,10 @@ def search_library(
     q = query.strip()
     if not q:
         raise ValueError("检索词不能为空。")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+        raise ValueError("limit 必须是 1 到 50 之间的整数。")
     scope = scope_from_legacy(filters) if filters else SearchScope()
-    result = search_scoped(conn, q, scope, limit=min(max(limit, 1), 50))
+    result = search_scoped(conn, q, scope, limit=limit)
     return {
         "query": sanitize_text_urls(q),
         "mode": result.mode,
@@ -475,13 +477,15 @@ def documents_read(
         resource_id = row["resource_id"]
     if not resource_id:
         raise ValueError("需要指定 resource_id 或 capture_id。")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ValueError("limit 必须是 1 到 100 之间的整数。")
     page = api_read_documents(
         conn,
         resource_id,
         capture_id,
         library_root=library_root,
         cursor=cursor,
-        limit=min(max(limit, 1), 100),
+        limit=limit,
         section=section,
         around_doc_id=around_doc_id,
         before=before,

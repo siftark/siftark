@@ -215,3 +215,19 @@ def test_shared_permalink_reopens_the_same_article_across_readers(tmp_path):
         desk.close()
 
     assert len(calls) == 1
+
+
+def test_x_post_charset_span_and_published_date(run):
+    """ADAPT-BUG-18: accept ;charset=utf-8, benign <span> inside <p>, and parse footer date."""
+    payload = embedded('<span>Hello</span> world <a href="https://x.com/a">@a</a>')
+    outcome, _ = run(
+        httpx.Response(
+            200,
+            content=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+    )
+    assert outcome.state is JobState.COMPLETED
+    source_text = (outcome.capture_dir / "source-text.md").read_text(encoding="utf-8")
+    assert 'published_at: "2026-12-05"' in source_text
+    assert "Hello world @a" in source_text

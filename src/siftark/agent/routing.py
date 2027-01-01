@@ -7,10 +7,11 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from siftark.policy import Policy
-from siftark.policy.chat import ChatCatalog, Model, Provider, Selection, is_loopback_http_url
+from siftark.policy.chat import ChatCatalog, Model, Provider, Selection
 from siftark.policy.engine import LlmConfig
 from siftark.policy.llm_options import options_for
 from siftark.policy.secrets import secret_is_available
+from siftark.summarize.llm import is_loopback_llm_url
 
 
 class ChoiceError(Exception):
@@ -65,7 +66,7 @@ def revision(policy: Policy) -> str:
 
 
 def _is_local_provider(p: Provider) -> bool:
-    return p.allow_local_http and is_loopback_http_url(p.url)
+    return p.allow_local_http and is_loopback_llm_url(p.url)
 
 
 def connected(p: Provider) -> bool:

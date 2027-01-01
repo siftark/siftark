@@ -25,6 +25,7 @@ JS 渲染空壳都可能以 200 返回，把它们当正文抓取并总结 = 把
 from __future__ import annotations
 
 import copy
+import re
 from dataclasses import dataclass
 
 import lxml.etree
@@ -52,8 +53,16 @@ __all__ = [
 CAPTCHA_TEXT_LIMIT = 600
 CAPTCHA_KEYWORDS: tuple[str, ...] = (
     "验证码",
-    "verify",
     "captcha",
+    "recaptcha",
+    "hcaptcha",
+    "turnstile",
+    "verify you are human",
+    "verify your identity",
+    "verify you're not a robot",
+    "human verification",
+    "verification required",
+    "i'm not a robot",
     "滑动验证",
     "环境异常",
     "访问异常",
@@ -62,14 +71,20 @@ CAPTCHA_KEYWORDS: tuple[str, ...] = (
 
 #: 登录墙判定：页面可见文本上限
 LOGIN_TEXT_LIMIT = 800
-#: 登录墙表单特征提示（匹配表单 action/id/class/name，小写子串）
+#: 登录墙表单特征提示（匹配表单 action/id/class/name 的独立词边界，避免 author 误命中 auth）
 LOGIN_FORM_HINTS: tuple[str, ...] = ("login", "passport", "signin", "sign-in", "log-in", "auth")
+_LOGIN_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:" + "|".join(re.escape(h) for h in LOGIN_FORM_HINTS) + r")(?:$|[^a-z0-9])"
+)
 
 #: 预览页判定：页面可见文本上限
 PREVIEW_TEXT_LIMIT = 800
 PREVIEW_KEYWORDS: tuple[str, ...] = (
     "试读",
-    "预览",
+    "仅限预览",
+    "预览模式",
+    "订阅预览",
+    "会员预览",
     "开通会员",
     "立即订阅",
     "付费订阅",
@@ -99,6 +114,9 @@ _STRUCTURAL_TAGS = frozenset(
 )
 _STRUCTURAL_MEDIA_TAGS = frozenset({"img", "video", "iframe"})
 
+#: 空壳判定中视为站点壳（非正文）的语义容器
+_CHROME_TAGS = frozenset({"header", "nav", "footer", "aside"})
+
 #: 文本抽取前剔除的标签（脚本/样式内容不是「可见文本」）
 _NONVISIBLE_TAGS = ("script", "style", "noscript", "template", "head")
 
@@ -123,8 +141,10 @@ def _clean_tree(html: str):
     """解析并返回剔除 script/style 等非可见标签后的树（深拷贝，不改入参）。"""
     root = lxml.html.fromstring(html)
     tree = copy.deepcopy(root)
-    for bad in tree.iter(_NONVISIBLE_TAGS):
-        bad.drop_tree()
+    # 先快照再删子树，防止迭代期间 drop_tree() 跳掉后续节点（如 <noscript><style>）。
+    for bad in list(tree.iter(_NONVISIBLE_TAGS)):
+        if bad.getparent() is not None:
+            bad.drop_tree()
     return tree
 
 
@@ -134,12 +154,23 @@ def _visible_text(tree) -> str:
     return " ".join(text.split())
 
 
+def _in_chrome(el) -> bool:
+    parent = el.getparent()
+    while parent is not None:
+        if isinstance(parent.tag, str) and parent.tag.lower() in _CHROME_TAGS:
+            return True
+        parent = parent.getparent()
+    return False
+
+
 def _has_structural_content(tree) -> bool:
-    """是否存在有内容的结构元素（空壳判定的反例检查）。"""
+    """是否存在位于站点导航壳（header/nav/footer/aside）之外的结构内容。"""
     for el in tree.iter():
         if not isinstance(el.tag, str):
             continue
         tag = el.tag.lower()
+        if tag in _CHROME_TAGS or _in_chrome(el):
+            continue
         if tag in _STRUCTURAL_TAGS and (el.text_content() or "").strip():
             return True
         if tag in _STRUCTURAL_MEDIA_TAGS and (el.get("src") or "").strip():
@@ -155,7 +186,7 @@ def _has_login_form_feature(tree) -> bool:
     for form in tree.iter("form"):
         for attr in ("action", "id", "class", "name"):
             value = (form.get(attr) or "").lower()
-            if any(hint in value for hint in LOGIN_FORM_HINTS):
+            if value and _LOGIN_HINT_RE.search(value):
                 return True
     return False
 

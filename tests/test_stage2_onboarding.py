@@ -805,8 +805,8 @@ def test_embeddings_status_download_and_graceful_fts_fallback(
             / revision
         )
         (snap / "onnx").mkdir(parents=True, exist_ok=True)
-        (snap / "onnx" / "model.onnx").write_bytes(b"fake-onnx" * 128)
-        (snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+        (snap / "onnx" / "model.onnx").write_bytes(b"\x08\x01" + b"\x00" * 128)
+        (snap / "tokenizer.json").write_text('{"version": "1.0"}', encoding="utf-8")
         return str(snap)
 
     st1 = download_embeddings(downloader=_fake_downloader)
@@ -879,7 +879,7 @@ def test_cli_doctor_mcp_config_embeddings_and_bridge_onboarding_ops(
         r_root = bridge.respond(
             ws, bridge.Request(id=2, op="set_library_root", args={"path": str(new_root)})
         )
-        assert r_root["data"]["restart_required"] is True
+        assert r_root["data"]["restart_required"] is False
         assert load_user_config().library_root == new_root.resolve()
 
         # set_library_root rejects relative paths & symlink targets!

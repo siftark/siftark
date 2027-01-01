@@ -27,15 +27,15 @@ Most open-source web clippers and bookmark vaults (such as self-hosted Docker st
 
 | Dimension | Typical Self-Hosted Docker Clippers | Siftark (`v0.1.0`) |
 | --- | --- | --- |
-| **Runtime & Footprint** | Docker Compose + database + reverse proxy + browser tab | Native macOS Metal desktop app (`~300 MB` DMG) + single SQLite catalog + plain files on disk |
-| **Archive Integrity** | Mutable rows overwritten on re-fetch | Immutable, append-only versioned captures (`objects/` + SHA-256 manifests + SQLite Schema v8) |
+| **Runtime & Footprint** | Docker Compose + database + reverse proxy + browser tab | Native macOS Metal desktop app (`~160 MiB` DMG / `~285 MiB` unpacked `.app`, incl. `~70 MiB` `onnxruntime`) + single SQLite catalog + plain files on disk |
+| **Archive Integrity** | Mutable rows overwritten on re-fetch | Immutable, append-only versioned captures (`objects/` + SHA-256 manifests + SQLite Schema v9) |
 | **AI & Hallucination Control** | Free-form summaries & auto-tags | Grounded Q&A & summaries validated by Pydantic AI `OutputGuardrail`, side-by-side conflict preservation, and verified EN→ZH technical translation |
 | **Agent / MCP Safety** | Read-all exports or unguarded tool execution | 19 bounded MCP tools (≤200-char snippets, paginated reading) + **human-in-the-loop approval cards** — agents can request ASR/VLM jobs, never self-approve |
 | **Security Posture** | General HTTP fetchers | Pinned-IP anti-SSRF media pipeline, two-stage credential/URL redaction, macOS Seatbelt command sandbox, zero-cookie MV3 DOM clipper |
 
 > **Honest Wave 1 Trade-offs**
 > - **Desktop UI**: Currently **macOS (Apple Silicon)** only, with a **Simplified Chinese** desktop interface. Full English desktop UI localization, Apple Developer ID notarization, Homebrew Cask, and Chrome Web Store publishing are scheduled for **Wave 2**.
-> - **CLI & MCP**: The `siftark` Python engine, CLI, and 19-tool MCP server are fully cross-platform (**macOS & Linux**).
+> - **CLI & MCP**: The `siftark` Python engine, CLI, and 19-tool MCP server run on **macOS & Linux**. On Linux, embeddings use `$XDG_CACHE_HOME/siftark/...` (or `~/.cache/siftark/...`); set `SIFTARK_LIBRARY_ROOT`, `SIFTARK_CONFIG_PATH`, and `SIFTARK_SECRETS_DIR` explicitly until full XDG config/secrets defaults land.
 > - **Sync & Mobile**: Local-first by design — no cloud account, telemetry, or mobile companion app in `v0.1.0`.
 
 ---
@@ -71,7 +71,7 @@ Most open-source web clippers and bookmark vaults (such as self-hosted Docker st
 
 ### 1. Install the macOS Desktop App (Apple Silicon)
 
-Download the latest `Siftark-0.1.0-arm64.dmg` (`~300 MB`) from [GitHub Releases](https://github.com/siftark/siftark/releases) and drag **Siftark.app** into `/Applications`.
+Download the latest `Siftark-0.1.0-arm64.dmg` (`~160 MiB` compressed; `~285 MiB` unpacked `.app`) from [GitHub Releases](https://github.com/siftark/siftark/releases) and drag **Siftark.app** into `/Applications`. Verify integrity against the accompanying `SHA256SUMS.txt`.
 
 > **macOS Gatekeeper Note (Wave 1 Ad-Hoc Signing)**
 > Wave 1 builds are free, ad-hoc signed locally rather than notarized with a paid Apple Developer ID certificate. macOS will quarantine newly downloaded ad-hoc apps until you clear the quarantine attribute once:
@@ -94,7 +94,7 @@ Open **Settings → AI & Usage** inside Siftark:
 
 - **Local (zero cloud cost)**: Select **Ollama** (`http://127.0.0.1:11434/v1`), **LM Studio** (`http://127.0.0.1:1234/v1`), or **oMLX** and pick your local model ID.
 - **Cloud BYOK**: Add your own **OpenAI**, **DeepSeek**, **Anthropic**, or OpenAI-compatible API key, configure per-model context/thinking options, and optionally set per-million-token prices to track estimated local spend.
-- **Optional Semantic Search**: When you want vector search in addition to FTS5, trigger the on-demand download of `Qwen3-Embedding-0.6B` in Settings or run `siftark embeddings download` (check cache state with `siftark embeddings status`, then run `siftark reindex`).
+- **Optional Semantic Search**: When you want vector search in addition to FTS5, trigger the on-demand download of `Qwen3-Embedding-0.6B` (`~1.2 GB` ONNX weights, pinned & SHA-256-verified) in Settings or run `siftark embeddings download` (check cache state with `siftark embeddings status`, then run `siftark reindex` or `siftark embeddings reindex`).
 
 ### 4. Pair the Browser Extension (3 Steps)
 
@@ -166,7 +166,7 @@ flowchart LR
     CLI["siftark CLI"] --> Core
     Host --> Core
     Bridge --> Core["Siftark Core (src/siftark/)\nZero-cycle Python Engine"]
-    Core --> Vault["Immutable Archive\nobjects/ (SHA-256) + catalog.sqlite (v8)"]
+    Core --> Vault["Immutable Archive\nobjects/ (SHA-256) + catalog.sqlite (v9)"]
     Core --> AI["Pydantic AI + OutputGuardrail\nLocal (Ollama/LM Studio/oMLX) or BYOK"]
     Core --> Search["Hybrid Search\nFTS5 + Qwen3-Embedding-0.6B"]
 ```

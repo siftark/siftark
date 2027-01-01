@@ -72,6 +72,7 @@ score 口径（诚实标注，不冒充语义相似度）：
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -272,23 +273,30 @@ def _escape_like(text: str) -> str:
 
 
 def _snippet_locate(text: str, candidates: Sequence[str]) -> int:
-    """命中定位：candidates 里第一个在 text 中出现的词（找不到取段首 0）。
+    """命中定位：candidates 里第一个在 text 中出现的词（大小写不敏感，找不到取段首 0）。
 
     FTS 通道先试整串原词（instr 语义），再按 token 长度降序试（trigram
     分词差异兜底）；LIKE 通道 candidates 只含整串原词。
     """
+    low_text = text.lower()
     for needle in candidates:
-        pos = text.find(needle)
+        pos = low_text.find(needle.lower())
         if pos >= 0:
             return pos
     return 0
 
 
-def _sanitize_text(text: str) -> str:
-    # Lazy import avoids package __init__ cycle: export.__init__ -> service -> search.keyword.
-    from siftark.export.public_text import sanitize_urls_in_text
+_SANITIZE_FN = None
 
-    return sanitize_urls_in_text(text)
+
+def _sanitize_text(text: str) -> str:
+    global _SANITIZE_FN
+    if _SANITIZE_FN is None:
+        # Lazy import avoids package __init__ cycle: export.__init__ -> service -> search.keyword.
+        from siftark.export.public_text import sanitize_urls_in_text
+
+        _SANITIZE_FN = sanitize_urls_in_text
+    return _SANITIZE_FN(text)
 
 
 def _clean_opt_title(value: str | None) -> str | None:
@@ -311,8 +319,18 @@ def _snippet(text: str, candidates: Sequence[str]) -> str:
 
 
 def _has_significant(query: str) -> bool:
-    """查询是否含有效字符（字母/数字/汉字；纯标点与空白不算）。"""
-    return any(ch.isalnum() for ch in query)
+    """查询是否含有效字符（字母/数字/汉字/Emoji 符号；纯标点与空白不算）。"""
+    return any(ch.isalnum() or unicodedata.category(ch) == "So" for ch in query)
+
+
+def _short_tokens(query: str) -> list[str]:
+    """提取被 FTS trigram 跳过的 <3 字符有效 token（如 '微信'、'AI'、'v2'）。"""
+    shorts: list[str] = []
+    for raw in query.split():
+        token = _trim_token(raw)
+        if token and len(token) < 3 and _has_significant(token) and token not in shorts:
+            shorts.append(token)
+    return shorts
 
 
 def _ci_contains(haystack: str, needle: str) -> bool:
@@ -356,6 +374,24 @@ def _validate_filters(filters: Mapping[str, str] | None) -> dict[str, str]:
 #: 一次构建当前 capture 集合，避免每个候选段落重复全表扫描。
 #: TRIM 仍只剥空格，日期与 capture_id 的并列顺序保持原判据。
 _CURRENT_VERSION_SQL = _SELECTED_CAPTURE_SQL
+_CURRENT_VERSION_LEGACY_SQL = (
+    " AND d.capture_id IN (SELECT capture_id FROM ("
+    " SELECT c2.capture_id, ROW_NUMBER() OVER (PARTITION BY c2.resource_id"
+    " ORDER BY c2.captured_at DESC, c2.capture_id DESC) AS selected_rank"
+    " FROM captures c2 WHERE c2.coverage_mode IS NOT 'image_content'"
+    " AND c2.capture_id IN ("
+    " SELECT d2.capture_id FROM documents d2 WHERE TRIM(d2.text) <> '')"
+    ") WHERE selected_rank = 1)"
+)
+
+
+def _derived_sets_ready(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'derived_sets'"
+        ).fetchone()
+        is not None
+    )
 
 
 def _origin_select_sql(conn: sqlite3.Connection) -> str:
@@ -406,7 +442,7 @@ ORDER BY r.resource_id, d.ord IS NULL, d.ord, d.doc_id
 _METADATA_SQL = f"""
 SELECT r.resource_id, {SOURCE_TITLE_SQL} AS title, r.author, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
-        ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS coverage_mode
+        ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM resources r
 WHERE (r.title LIKE ? {_SQL_ESCAPE} OR r.author LIKE ? {_SQL_ESCAPE})
   {{extra_where}}
@@ -417,16 +453,16 @@ _TAG_SQL = f"""
 SELECT n.resource_id, n.body,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
-        ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS coverage_mode
+        ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM user_notes n
 JOIN resources r ON r.resource_id = n.resource_id
-WHERE n.kind = 'tag' AND n.body LIKE ? {_SQL_ESCAPE}
+WHERE n.kind = 'tag' {{tag_status_where}} AND n.body LIKE ? {_SQL_ESCAPE}
   {{extra_where}}
 ORDER BY n.resource_id, n.note_id
 """
 
 #: 日期通道：只看资源**最新 capture**（与 coverage_mode 子查询同一「最新」
-#: 判据：captured_at DESC, capture_id）的两列日期——旧 capture 的日期不参与
+#: 判据：captured_at DESC, capture_id DESC）的两列日期——旧 capture 的日期不参与
 _DATE_SQL = f"""
 SELECT r.resource_id, {SOURCE_TITLE_SQL} AS title, r.platform, r.content_type,
        c.coverage_mode, c.published_at, c.captured_at
@@ -434,7 +470,7 @@ FROM resources r
 JOIN captures c ON c.capture_id = (
   SELECT c2.capture_id FROM captures c2
   WHERE c2.resource_id = r.resource_id
-  ORDER BY c2.captured_at DESC, c2.capture_id
+  ORDER BY c2.captured_at DESC, c2.capture_id DESC
   LIMIT 1
 )
 WHERE (c.published_at LIKE ? {_SQL_ESCAPE} OR c.captured_at LIKE ? {_SQL_ESCAPE})
@@ -483,7 +519,7 @@ _NOTE_SQL = f"""
 SELECT n.note_id, n.resource_id, n.body,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
-        ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS coverage_mode
+        ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM user_notes n
 JOIN resources r ON r.resource_id = n.resource_id
 WHERE n.kind = 'note' AND n.author = 'user' AND n.status = 'active'
@@ -499,7 +535,7 @@ _TITLE_OVERRIDE_SQL = f"""
 SELECT us.resource_id, us.title_override,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
-        ORDER BY c.captured_at DESC, c.capture_id LIMIT 1) AS coverage_mode
+        ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM resource_user_state us
 JOIN resources r ON r.resource_id = us.resource_id
 WHERE us.title_override LIKE ? {_SQL_ESCAPE}
@@ -514,6 +550,7 @@ def _body_rows(
     engine: str,
     match_expr: str,
     like_pattern: str,
+    short_tokens: Sequence[str] = (),
     extra_where: str,
     extra_params: list[str],
 ) -> list[sqlite3.Row]:
@@ -522,9 +559,13 @@ def _body_rows(
     extra_where += TEXT_CAPTURE_SQL
     if engine == "fts":
         assert match_expr, "FTS 分支对 <3 字符查询 unreachable（通道选择已挡住）"
+        short_params: list[str] = []
+        for tok in short_tokens:
+            extra_where += f" AND d.text LIKE ? {_SQL_ESCAPE}"
+            short_params.append(f"%{_escape_like(tok)}%")
         return conn.execute(
             _FTS_BODY_SQL.format(extra_where=extra_where, origin_select=origin_select),
-            (match_expr, *extra_params),
+            (match_expr, *extra_params, *short_params),
         ).fetchall()
     return conn.execute(
         _LIKE_BODY_SQL.format(extra_where=extra_where, origin_select=origin_select),
@@ -681,7 +722,12 @@ def search_keyword(
         extra_where, extra_params = _filter_sql(clean_filters)
         # 当前版本范围只作用于正文通道（引用 d/r 别名；元数据通道无 d 别名
         # 且本就资源级，不受影响）
-        docs_where = extra_where + ("" if include_history else _CURRENT_VERSION_SQL)
+        current_sql = (
+            _CURRENT_VERSION_SQL
+            if _derived_sets_ready(conn)
+            else _CURRENT_VERSION_LEGACY_SQL
+        )
+        docs_where = extra_where + ("" if include_history else current_sql)
         res_where = extra_where
         scope_params = extra_params
 
@@ -699,8 +745,11 @@ def search_keyword(
     channel = _pick_channel(stripped)
     match_expr = _fts_match_expr(stripped) if channel == "fts" else None
     engine = "fts" if match_expr is not None else "like"
+    short_tokens = _short_tokens(stripped) if engine == "fts" else []
 
-    candidates = [stripped] + sorted(_match_tokens(stripped), key=len, reverse=True)
+    candidates = [stripped] + sorted(
+        [*_match_tokens(stripped), *short_tokens], key=len, reverse=True
+    )
     like_pattern = f"%{_escape_like(stripped)}%"
 
     rows = _body_rows(
@@ -708,6 +757,7 @@ def search_keyword(
         engine=engine,
         match_expr=match_expr or "",
         like_pattern=like_pattern,
+        short_tokens=short_tokens,
         extra_where=docs_where,
         extra_params=scope_params,
     )
@@ -793,8 +843,11 @@ def search_keyword(
             if hit is not None:
                 meta_by_resource[rid] = hit
     if wants_note:
+        tag_status_where = (
+            "AND n.author = 'user' AND n.status = 'active'" if note_schema_ready else ""
+        )
         for row in conn.execute(
-            _TAG_SQL.format(extra_where=res_where),
+            _TAG_SQL.format(extra_where=res_where, tag_status_where=tag_status_where),
             (like_pattern, *scope_params),
         ).fetchall():
             rid = row["resource_id"]

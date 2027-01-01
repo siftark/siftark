@@ -47,15 +47,12 @@ class TestUniqueTriple:
         n = db.execute("SELECT COUNT(*) AS n FROM resources").fetchone()["n"]
         assert n == 2
 
-    def test_null_part_id_rows_coexist(self, db):
-        # SQLite 的 UNIQUE 对 NULL 不判重：两行同 (platform, native_id)、part_id=NULL
-        # 允许共存——这是预期行为（§3.3 语义照搬 SQLite NULL 语义）。
-        # 资源级幂等去重由上层「先查后插」负责，P1-T5 实现，不在本卡加
-        # COALESCE 表达式索引之类的计划外约束。
+    def test_null_part_id_rows_rejected_by_v9_partial_unique_index(self, db):
+        # Schema v9 adds idx_resources_unique_null_part ON resources(platform, native_id)
+        # WHERE part_id IS NULL so duplicate NULL part_id resources are rejected.
         seed_resource(db, "r1", part_id=None)
-        seed_resource(db, "r2", part_id=None)
-        n = db.execute("SELECT COUNT(*) AS n FROM resources").fetchone()["n"]
-        assert n == 2
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            seed_resource(db, "r2", part_id=None)
 
 
 class TestDefaults:
