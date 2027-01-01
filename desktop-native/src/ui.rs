@@ -287,6 +287,7 @@ struct Ui<'a, 'b> {
     compact: bool,
     split_mode: bool,
     side_w: f32,
+    stream_w: f32,
 }
 impl Ui<'_, '_> {
     pub(super) fn vault_label(&self) -> &str {
@@ -813,6 +814,7 @@ impl Render for Desk {
             compact: viewport_w < px(if side { 986. } else { 764. }),
             split_mode,
             side_w,
+            stream_w,
         };
         let can_ask = matches!(
             self.ask_scope(),

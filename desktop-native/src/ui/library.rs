@@ -372,6 +372,8 @@ impl Ui<'_, '_> {
                 )
             })
             .when_some(item.thumbnail.as_ref(), |e, thumb_path| {
+                let is_video = item.kind == "video";
+                let thumb_h = card_thumbnail_height(is_video, split_mode, self.stream_w);
                 let fit = if item.thumbnail_contain {
                     ObjectFit::Contain
                 } else {
@@ -382,7 +384,8 @@ impl Ui<'_, '_> {
                         .relative()
                         .justify_center()
                         .w_full()
-                        .h(px(124.))
+                        .when(is_video && !split_mode, |el| el.max_w(px(360.)))
+                        .h(px(thumb_h))
                         .rounded(px(8.))
                         .overflow_hidden()
                         .bg(rgb(p.media_bg))
@@ -392,7 +395,7 @@ impl Ui<'_, '_> {
                             img(std::path::PathBuf::from(thumb_path))
                                 .when(!item.thumbnail_contain, |el| el.w_full())
                                 .when(item.thumbnail_contain, |el| el.max_w_full())
-                                .h(px(124.))
+                                .h(px(thumb_h))
                                 .rounded(px(8.))
                                 .object_fit(fit)
                                 .with_fallback(|| div().into_any_element()),
@@ -1160,11 +1163,22 @@ pub(crate) fn activity_retry_command(item: &Activity) -> Option<(&'static str, s
     }
 }
 
+pub(crate) fn card_thumbnail_height(is_video: bool, split_mode: bool, stream_w: f32) -> f32 {
+    if !is_video {
+        return 124.;
+    }
+    if split_mode {
+        ((stream_w - 54.).max(180.) * 9. / 16.).round()
+    } else {
+        202.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Activity, ActivityCounts, ActivityFilter, activity_action_spec, activity_filter_counts,
-        activity_retry_command, json,
+        activity_retry_command, card_thumbnail_height, json,
     };
 
     #[test]
@@ -1265,5 +1279,14 @@ mod tests {
             cap_stage_args,
             json!({"rid": "r1", "stage": "capture", "capture": "c1"})
         );
+    }
+
+    #[test]
+    fn card_thumbnail_height_uses_native_16_by_9_for_videos() {
+        assert_eq!(card_thumbnail_height(false, true, 384.), 124.);
+        assert_eq!(card_thumbnail_height(false, false, 384.), 124.);
+        assert_eq!(card_thumbnail_height(true, true, 384.), 186.);
+        assert_eq!(card_thumbnail_height(true, true, 328.), 154.);
+        assert_eq!(card_thumbnail_height(true, false, 384.), 202.);
     }
 }

@@ -763,10 +763,18 @@ impl Ui<'_, '_> {
         } else {
             div()
                 .w_full()
-                .h(px(if poster_path.is_some() { 210. } else { 120. }))
+                .h(px(if poster_path.is_some() {
+                    if self.compact { 210. } else { 276. }
+                } else {
+                    120.
+                }))
                 .rounded(px(9.))
                 .overflow_hidden()
-                .bg(rgb(if poster_path.is_some() { p.paper } else { bg }))
+                .bg(rgb(if poster_path.is_some() {
+                    p.media_bg
+                } else {
+                    bg
+                }))
                 .when(poster_path.is_some(), |e| {
                     e.border_1().border_color(rgb(p.line))
                 })
