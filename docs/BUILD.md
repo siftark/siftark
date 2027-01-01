@@ -90,8 +90,8 @@ Siftark's bundler (`packaging/macos/build_native.py`) produces a self-contained 
 Wave 1 ships lightweight by default (`--without-embeddings` is the default): keyword search (SQLite FTS5) works immediately, and users can download the `Qwen3-Embedding-0.6B` ONNX model (`~1.2 GB`) on demand via Settings or `siftark embeddings download`, then run `siftark reindex` (or `siftark embeddings reindex`). Note that the base bundle currently includes `onnxruntime` (`~70 MiB`) because `fastembed` is a core dependency in `pyproject.toml`.
 
 ```bash
-# Builds dist/Siftark-0.1.0/{Siftark.app,Siftark Demo.app,Siftark Clipper,VERSION.json}
-# plus dist/Siftark-0.1.0-arm64.dmg, dist/siftark-browser-extension-0.1.0.zip, and SHA256SUMS.txt
+# Builds dist/Siftark-0.1.1/{Siftark.app,Siftark Demo.app,Siftark Clipper,VERSION.json}
+# plus dist/Siftark-0.1.1-arm64.dmg, dist/siftark-browser-extension-0.1.1.zip, and SHA256SUMS.txt
 make package-wave1
 
 # Or invoke the bundler directly:
@@ -99,7 +99,7 @@ uv run --frozen python -B packaging/macos/build_native.py \
   --without-embeddings \
   --dmg \
   --extension-zip \
-  --out dist/Siftark-0.1.0
+  --out dist/Siftark-0.1.1
 ```
 
 ### 4.2 Self-Contained Offline-Search Build (`--with-embeddings`, ~1.2 GB weights / ~1.5 GB `.app`)
@@ -110,7 +110,7 @@ To bundle local semantic search weights directly inside `Siftark.app/Contents/Re
 # Downloads & SHA-256-verifies the 6 pinned ONNX files from Hugging Face (no HF token used)
 uv run --frozen python -B packaging/macos/build_native.py \
   --with-embeddings \
-  --out dist/Siftark-0.1.0-full
+  --out dist/Siftark-0.1.1-full
 ```
 
 If you already have a verified local snapshot cache, reuse it offline with `--embedding-cache`:
@@ -118,7 +118,7 @@ If you already have a verified local snapshot cache, reuse it offline with `--em
 ```bash
 uv run --frozen python -B packaging/macos/build_native.py \
   --embedding-cache "$FASTEMBED_CACHE_PATH" \
-  --out dist/Siftark-0.1.0-full
+  --out dist/Siftark-0.1.1-full
 ```
 
 #### Pinned Embedding Model Provenance
@@ -171,15 +171,15 @@ See **[docs/PLUGINS.md](./PLUGINS.md)** for the exact Python, Rust `Nav`, and ex
 `build_native.py` signs the bundle locally with an ad-hoc signature and verifies bundle integrity:
 
 ```bash
-codesign --force --sign - --timestamp=none dist/Siftark-0.1.0/Siftark.app
-codesign --verify --deep --strict dist/Siftark-0.1.0/Siftark.app
+codesign --force --sign - --timestamp=none dist/Siftark-0.1.1/Siftark.app
+codesign --verify --deep --strict dist/Siftark-0.1.1/Siftark.app
 ```
 
 Passing `--dmg` and `--extension-zip` (or running `make package-wave1`) automatically produces the compressed DMG, unpacked extension ZIP, and `SHA256SUMS.txt` next to those archives:
 
 ```bash
-dist/Siftark-0.1.0-arm64.dmg
-dist/siftark-browser-extension-0.1.0.zip
+dist/Siftark-0.1.1-arm64.dmg
+dist/siftark-browser-extension-0.1.1.zip
 dist/SHA256SUMS.txt
 ```
 
@@ -195,10 +195,10 @@ dist/SHA256SUMS.txt
 Verify the packaged runtime and CLI without opening any GUI window:
 
 ```bash
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark --help
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark doctor --json
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark mcp config
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark embeddings status
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark version --json
-dist/Siftark-0.1.0/Siftark.app/Contents/Resources/bin/siftark capabilities --json
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark --help
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark doctor --json
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark mcp config
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark embeddings status
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark version --json
+dist/Siftark-0.1.1/Siftark.app/Contents/Resources/bin/siftark capabilities --json
 ```

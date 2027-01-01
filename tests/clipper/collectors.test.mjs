@@ -86,7 +86,7 @@ test("OSS defaults ship empty collectors, Siftark host name, and clean manifest 
   const manifestPath = path.resolve(here, "../../browser-extension/manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   assert.equal(manifest.name, "Siftark · 纸燕");
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, "0.1.1");
   assert.ok(typeof manifest.key === "string" && manifest.key.length > 200);
   const der = Buffer.from(manifest.key, "base64");
   const digest = crypto.createHash("sha256").update(der).digest("hex").slice(0, 32);

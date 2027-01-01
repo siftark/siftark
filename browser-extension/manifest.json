@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Siftark · 纸燕",
   "short_name": "纸燕",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "将网页图文与图表、选中段落、链接，以及 X 帖子的正文、引用帖、配图、视频封面与已展开回复安全保存到本地纸燕 (Siftark) 资料库。",
   "minimum_chrome_version": "120",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtekKk3MuTlV24ymK4/Xq0gu03Kh6vGG6eThVpT4LcSh1xM+2k+gxrkx69K/kj+bpRT1hIEFikWVinTvsiKEm1na6eG47I30NKZeBdzsEvj3o+gMD/zY7BHL3V8JPKrWciMWpbVJj7Qs85o1ZGp9dnzelqIqnnxjAQyVgWXIxJrN5R8xIxAptGv9Wpz/xmQvoGoLjWg2XhhdOBpSV19U00tZPS4D2ZbEUgxQb3Ww0xQkTf3qejE3ndI8BZRWTdvIKr33h6Bvn5VVgKBw2bFyI0mbkaemCciE5pEuoB63o7oaP1POYJsRCzbcCtSeLhEcDb4XZAgt4jVuMmSHquve8OQIDAQAB",

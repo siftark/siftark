@@ -10,7 +10,7 @@
   <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" /></a>
   <img alt="Desktop: macOS Apple Silicon" src="https://img.shields.io/badge/桌面端-macOS_Apple_Silicon-1A1816.svg" />
   <img alt="CLI & MCP: macOS / Linux" src="https://img.shields.io/badge/CLI_%26_MCP-macOS_%7C_Linux-27795C.svg" />
-  <img alt="Release: v0.1.0" src="https://img.shields.io/badge/Release-v0.1.0-C93B2B.svg" />
+  <img alt="Release: v0.1.1" src="https://img.shields.io/badge/Release-v0.1.1-C93B2B.svg" />
 </p>
 
 # 纸燕 · Siftark
@@ -33,7 +33,7 @@
 > **Wave 1 阶段坦诚说明**
 > - 桌面端目前支持 **macOS（Apple Silicon）**，界面语言为简体中文；Python 引擎、命令行（`siftark`）与 19 项 MCP 服务同时支持 **macOS 与 Linux**（Linux 下向量模型缓存走 `$XDG_CACHE_HOME/siftark/...` 或 `~/.cache/siftark/...`；建议显式设置 `SIFTARK_LIBRARY_ROOT`、`SIFTARK_CONFIG_PATH` 与 `SIFTARK_SECRETS_DIR`）。
 > - Wave 1 发布包采用免费自签名（需首次执行一行解除隔离命令），浏览器扩展以解压包形式加载；Apple 开发者公证、Homebrew Cask、Chrome Web Store 上架及完整英文桌面界面已排入 **Wave 2 路线图**。
-> - 坚持纯本地架构，`v0.1.0` 不提供云端账号同步或移动端 App。
+> - 坚持纯本地架构，`v0.1.1` 不提供云端账号同步或移动端 App。
 
 ---
 
@@ -64,7 +64,7 @@
 
 ### 第一步：安装 macOS 桌面端（Apple Silicon）
 
-前往 [GitHub Releases](https://github.com/siftark/siftark/releases) 下载 `Siftark-0.1.0-arm64.dmg`（压缩包约 `160 MiB`，解压后 `.app` 约 `285 MiB`；可用同目录 `SHA256SUMS.txt` 校验），将 **Siftark.app** 拖入 `/Applications` 文件夹。
+前往 [GitHub Releases](https://github.com/siftark/siftark/releases) 下载 `Siftark-0.1.1-arm64.dmg`（压缩包约 `162 MiB`，解压后 `.app` 约 `285 MiB`；可用同目录 `SHA256SUMS.txt` 校验），将 **Siftark.app** 拖入 `/Applications` 文件夹。
 
 > **关于 macOS 首次打开提示（Gatekeeper 解除隔离）**
 > Wave 1 版本使用免费自签名，暂未购买 Apple 开发者公证，首次打开时系统会提示「无法验证开发者」或「已损坏」。请打开终端执行以下一行命令解除下载隔离属性后再启动：
@@ -91,7 +91,7 @@
 
 ### 第四步：3 步加载并配对浏览器扩展
 
-从 Release 页面下载 `siftark-browser-extension-0.1.0.zip` 并解压到一个固定目录（例如 `~/Library/Application Support/Siftark/extension`）。该扩展内置固定公钥，加载后扩展 ID 固定为 `lelolfnjjhaojeebbomcagliehhmninm`：
+从 Release 页面下载 `siftark-browser-extension-0.1.1.zip` 并解压到一个固定目录（例如 `~/Library/Application Support/Siftark/extension`）。该扩展内置固定公钥，加载后扩展 ID 固定为 `lelolfnjjhaojeebbomcagliehhmninm`：
 
 1. 在纸燕桌面端按 **`⌘5`（浏览器剪藏）**，选择你常用的浏览器（Chrome / Arc / Brave / Edge / Vivaldi / Chromium），点击 **登记本机接收程序**（写入 `app.siftark.clipper` 配置）。
 2. 打开浏览器扩展管理页（如 `chrome://extensions`、`arc://extensions`、`brave://extensions` 或 `edge://extensions`），打开右上角 **开发者模式**，点击 **加载已解压的扩展程序** 并选中刚才解压的文件夹（确认扩展 ID 为 `lelolfnjjhaojeebbomcagliehhmninm`）。

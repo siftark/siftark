@@ -5597,6 +5597,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "siftark-desktop"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "gpui",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "gpui_platform_apple",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5844,22 +5860,6 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
-
-[[package]]
-name = "siftark-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "gpui",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "gpui_platform_apple",
- "raw-window-handle",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "svg_fmt"

@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## v0.1.1 (Build 2) — 2027-01-01
+
+Full audit remediation release hardening security, storage integrity, adapters, AI/translation, CLI/MCP, browser extension, and native desktop UX.
+
+### Fixed & Improved
+
+- **Security, SSRF & Redaction**: Unified pinned-IP `NetworkGuard` / `SafeMediaSession` protections across image, favicon, feed, and video metadata fetches; fixed quadratic ReDoS patterns in redaction, manifest, and Markdown helpers; tightened macOS Seatbelt sandbox checks, secret-path handling, and two-stage URL/credential redaction across exports and MCP responses.
+- **Storage, WAL & Backup Integrity**: Hardened SQLite Schema v9 + WAL lifecycle with fail-closed startup on schema mismatch (while keeping read-only inspection safe), consistent snapshot backups (`snapshot_library` + `restore_check`) before upgrades, backward-compatible `v0.1.0` backup validation, and post-commit journal hygiene.
+- **Ingestion & Adapters**: Strengthened generic article extraction, GitHub README sanitization/link rewriting, RSS/OPML bounded polling & deduplication, X rich-post isolation, and YouTube subtitle/cover handling.
+- **AI, Translation & Hybrid Search**: Exempted loopback local LLM endpoints (Ollama / LM Studio / oMLX) from public-host blocks, tightened citation verification and technical EN→ZH code/URL/numeric guards, and improved `Qwen3-Embedding-0.6B` cache validation.
+- **CLI, MCP & Packaging**: Tightened `siftark` CLI and 19-tool MCP server redaction, config validation, and fail-closed schema checks; hardened `build_native.py` provenance manifests, overlay support, and `SHA256SUMS.txt` output; expanded CI checks.
+- **MV3 Browser Extension**: Improved rich-page extraction, `<canvas>`/`<svg>` chart rasterization, X post/reply capture, dynamic collector unsafe-key redaction, and durable offline outbox draining/retry logic.
+- **Native macOS Desktop (`desktop-native/`)**: Polished compact-viewport layouts, multi-file drag-and-drop intake queues, backup/upgrade UX, embedding status & pricing flows, Markdown rendering, and offscreen regression coverage (`34/34`).
+
+---
+
 ## v0.1.0 (Build 1) — 2026-12-31
 
 Initial public open-source release of **Siftark (纸燕)** under the **Apache License 2.0** with Trademark Reservation ([TRADEMARKS.md](./TRADEMARKS.md)).

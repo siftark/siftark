@@ -242,7 +242,7 @@ def installed_link(
     shipped = BrowserLink(host, beside, manifest, client, launcher, host_name)
     if shipped.same_extension():
         return shipped
-    version = info.get("CFBundleShortVersionString") or "0.1.0"
+    version = info.get("CFBundleShortVersionString") or "0.1.1"
     app_dir = "Siftark" if host_name == HOST_NAME else host_name
     unpacked = support / app_dir / spec.display_name / version / "Siftark Clipper"
     return BrowserLink(host, unpacked, manifest, client, launcher, host_name)

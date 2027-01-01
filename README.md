@@ -10,7 +10,7 @@
   <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" /></a>
   <img alt="Desktop: macOS Apple Silicon" src="https://img.shields.io/badge/Desktop-macOS_Apple_Silicon-1A1816.svg" />
   <img alt="CLI & MCP: macOS / Linux" src="https://img.shields.io/badge/CLI_%26_MCP-macOS_%7C_Linux-27795C.svg" />
-  <img alt="Release: v0.1.0" src="https://img.shields.io/badge/Release-v0.1.0-C93B2B.svg" />
+  <img alt="Release: v0.1.1" src="https://img.shields.io/badge/Release-v0.1.1-C93B2B.svg" />
 </p>
 
 # Siftark (纸燕)
@@ -25,7 +25,7 @@ Save web articles, GitHub repositories, RSS/OPML feeds, X posts, YouTube transcr
 
 Most open-source web clippers and bookmark vaults (such as self-hosted Docker stacks) trade local immediacy for server administration, or bolt generic LLM tagging onto scraped HTML. Siftark makes a different set of engineering trade-offs:
 
-| Dimension | Typical Self-Hosted Docker Clippers | Siftark (`v0.1.0`) |
+| Dimension | Typical Self-Hosted Docker Clippers | Siftark (`v0.1.1`) |
 | --- | --- | --- |
 | **Runtime & Footprint** | Docker Compose + database + reverse proxy + browser tab | Native macOS Metal desktop app (`~160 MiB` DMG / `~285 MiB` unpacked `.app`, incl. `~70 MiB` `onnxruntime`) + single SQLite catalog + plain files on disk |
 | **Archive Integrity** | Mutable rows overwritten on re-fetch | Immutable, append-only versioned captures (`objects/` + SHA-256 manifests + SQLite Schema v9) |
@@ -36,7 +36,7 @@ Most open-source web clippers and bookmark vaults (such as self-hosted Docker st
 > **Honest Wave 1 Trade-offs**
 > - **Desktop UI**: Currently **macOS (Apple Silicon)** only, with a **Simplified Chinese** desktop interface. Full English desktop UI localization, Apple Developer ID notarization, Homebrew Cask, and Chrome Web Store publishing are scheduled for **Wave 2**.
 > - **CLI & MCP**: The `siftark` Python engine, CLI, and 19-tool MCP server run on **macOS & Linux**. On Linux, embeddings use `$XDG_CACHE_HOME/siftark/...` (or `~/.cache/siftark/...`); set `SIFTARK_LIBRARY_ROOT`, `SIFTARK_CONFIG_PATH`, and `SIFTARK_SECRETS_DIR` explicitly until full XDG config/secrets defaults land.
-> - **Sync & Mobile**: Local-first by design — no cloud account, telemetry, or mobile companion app in `v0.1.0`.
+> - **Sync & Mobile**: Local-first by design — no cloud account, telemetry, or mobile companion app in `v0.1.1`.
 
 ---
 
@@ -71,7 +71,7 @@ Most open-source web clippers and bookmark vaults (such as self-hosted Docker st
 
 ### 1. Install the macOS Desktop App (Apple Silicon)
 
-Download the latest `Siftark-0.1.0-arm64.dmg` (`~160 MiB` compressed; `~285 MiB` unpacked `.app`) from [GitHub Releases](https://github.com/siftark/siftark/releases) and drag **Siftark.app** into `/Applications`. Verify integrity against the accompanying `SHA256SUMS.txt`.
+Download the latest `Siftark-0.1.1-arm64.dmg` (`~162 MiB` compressed; `~285 MiB` unpacked `.app`) from [GitHub Releases](https://github.com/siftark/siftark/releases) and drag **Siftark.app** into `/Applications`. Verify integrity against the accompanying `SHA256SUMS.txt`.
 
 > **macOS Gatekeeper Note (Wave 1 Ad-Hoc Signing)**
 > Wave 1 builds are free, ad-hoc signed locally rather than notarized with a paid Apple Developer ID certificate. macOS will quarantine newly downloaded ad-hoc apps until you clear the quarantine attribute once:
@@ -98,7 +98,7 @@ Open **Settings → AI & Usage** inside Siftark:
 
 ### 4. Pair the Browser Extension (3 Steps)
 
-Download `siftark-browser-extension-0.1.0.zip` from the Release page and unzip it into a permanent folder (for example, `~/Library/Application Support/Siftark/extension`). The extension embeds a pinned public key for deterministic Extension ID `lelolfnjjhaojeebbomcagliehhmninm`.
+Download `siftark-browser-extension-0.1.1.zip` from the Release page and unzip it into a permanent folder (for example, `~/Library/Application Support/Siftark/extension`). The extension embeds a pinned public key for deterministic Extension ID `lelolfnjjhaojeebbomcagliehhmninm`.
 
 1. Open Siftark, press **`⌘5` (Browser Clips)**, choose your browser (**Chrome**, **Arc**, **Brave**, **Edge**, **Vivaldi**, or **Chromium**), and click **Register Native Host** (`app.siftark.clipper`).
 2. Open your browser's extensions page (`chrome://extensions`, `arc://extensions`, `brave://extensions`, or `edge://extensions`), enable **Developer mode**, and click **Load unpacked** pointing to the unzipped folder (confirm ID `lelolfnjjhaojeebbomcagliehhmninm`).

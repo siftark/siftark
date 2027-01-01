@@ -1,13 +1,13 @@
 [package]
 name = "siftark-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Native macOS GPUI desktop client for Siftark (纸燕)"
 publish = false
 
 [package.metadata.bundle]
-build = 1
+build = 2
 
 [dependencies]
 gpui = "=0.3.0"

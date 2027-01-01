@@ -60,5 +60,5 @@ native-bundle: ## Build lean macOS Siftark.app bundle without offline embeddings
 native-bundle-with-search: ## Download pinned Qwen3 weights and bundle offline embeddings
 	uv run --frozen python -B packaging/macos/build_native.py --with-embeddings
 
-package-wave1: ## Build Wave 1 Siftark.app, Siftark-0.1.0-arm64.dmg, and siftark-browser-extension-0.1.0.zip
+package-wave1: ## Build Wave 1 Siftark.app, Siftark-0.1.1-arm64.dmg, and siftark-browser-extension-0.1.1.zip
 	uv run --frozen python -B packaging/macos/build_native.py --without-embeddings --dmg --extension-zip
