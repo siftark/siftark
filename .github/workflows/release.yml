@@ -1,0 +1,156 @@
+name: Release macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to build and publish (e.g. v0.1.1)"
+        type: string
+        required: true
+      publish:
+        description: "Publish release immediately (false keeps draft)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build & Publish macOS Release (${{ inputs.tag }})
+    runs-on: macos-15
+    steps:
+      - name: Validate runner architecture and tag format
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          test "$(uname -m)" = "arm64"
+          printf '%s' "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up managed relocatable Python 3.12
+        run: |
+          uv python install 3.12 --python-preference only-managed
+          uv sync --frozen --python 3.12 --python-preference only-managed
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-native
+
+      - name: Build and verify release artifacts
+        run: |
+          uv run --frozen --python 3.12 --python-preference only-managed \
+            python -B packaging/macos/build_native.py --without-embeddings --dmg --extension-zip
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          codesign --verify --deep --strict dist/Siftark-*/Siftark.app
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate release notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          python3 - "$TAG" "$RUNNER_TEMP/release-notes.md" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          tag = sys.argv[1]
+          notes_path = pathlib.Path(sys.argv[2])
+          version = tag.removeprefix("v")
+          manifest_path = pathlib.Path(f"dist/Siftark-{version}/VERSION.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          build = manifest["build"]
+          dmg = manifest["dmg"]
+          ext = manifest["extension_zip"]
+
+          dmg_mib = f"{dmg['bytes'] / (1024 * 1024):.2f} MiB"
+          ext_kib = f"{ext['bytes'] / 1024:.1f} KiB"
+          sums_bytes = pathlib.Path("dist/SHA256SUMS.txt").stat().st_size
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          heading_re = re.compile(rf"^## v{re.escape(version)}\b.*?(?=^---\s*$|^## v|\Z)", re.MULTILINE | re.DOTALL)
+          match = heading_re.search(changelog)
+          changelog_section = match.group(0).strip() if match else f"Release {tag} (Build {build})."
+
+          body = f"""# Siftark {tag} · 纸燕 Build {build}
+
+          {changelog_section}
+
+          ---
+
+          ## Install / 安装与升级
+
+          ### 1. macOS Desktop App (`{dmg['file']}`)
+          1. Download `{dmg['file']}` and drag **Siftark.app** into `/Applications`.
+          2. Wave 1 is ad-hoc signed. Remove the macOS quarantine flag once before first launch:
+             ```bash
+             xattr -dr com.apple.quarantine /Applications/Siftark.app
+             ```
+          3. Launch **Siftark.app** (existing vaults on Schema v8 prompt for backup-first upgrade before migrating).
+
+          ### 2. Browser Clipper Extension (`{ext['file']}`)
+          1. Unzip `{ext['file']}` into a permanent folder (deterministic ID `lelolfnjjhaojeebbomcagliehhmninm`).
+          2. Reload or load unpacked in `chrome://extensions` (or Arc / Brave / Edge / Vivaldi extensions) with **Developer mode** enabled.
+
+          ---
+
+          ## Checksums (SHA-256)
+
+          | Asset | Size | SHA-256 |
+          | :--- | :--- | :--- |
+          | `{dmg['file']}` | {dmg_mib} | `{dmg['sha256']}` |
+          | `{ext['file']}` | {ext_kib} | `{ext['sha256']}` |
+          | `SHA256SUMS.txt` | {sums_bytes} B | verifies both archives above |
+
+          Licensed under **Apache-2.0** (see [`TRADEMARKS.md`](https://github.com/siftark/siftark/blob/main/TRADEMARKS.md)).
+          """
+          notes_path.write_text("\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n", encoding="utf-8")
+          print(f"Generated release notes for {tag} (Build {build})")
+          PY
+
+          BUILD="$(python3 -c "import json; print(json.load(open('dist/Siftark-${TAG#v}/VERSION.json'))['build'])")"
+          TITLE="Siftark ${TAG} (纸燕 · Build ${BUILD})"
+          DMG_FILE="$(ls dist/Siftark-*-arm64.dmg)"
+          EXT_FILE="$(ls dist/siftark-browser-extension-*.zip)"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/release-notes.md"
+            if [ "$PUBLISH" = "true" ]; then
+              gh release edit "$TAG" --draft=false
+            fi
+          else
+            EXTRA_ARGS=()
+            if [ "$PUBLISH" != "true" ]; then
+              EXTRA_ARGS+=(--draft)
+            fi
+            gh release create "$TAG" \
+              --title "$TITLE" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${EXTRA_ARGS[@]}" \
+              "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt
+          fi
+          gh release view "$TAG" --json tagName,name,isDraft,isLatest,url,assets
