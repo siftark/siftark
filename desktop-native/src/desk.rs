@@ -34,6 +34,7 @@ pub use reading::{FirstPassage, ReadingSet};
 #[derive(Clone)]
 enum Pending {
     Nav,
+    CheckUpdates,
     Theme(ColorScheme),
     Load,
     SplitArticle {
@@ -179,6 +180,9 @@ pub struct Desk {
     pub search_platform: Option<String>,
     pub search_read_status: Option<&'static str>,
     pub search_tag: Option<String>,
+    pub activity_filter: ActivityFilter,
+    pub video_desc_expanded_for: Option<String>,
+    update_cursor: String,
     pub removed_resources: Vec<(String, String)>,
     pub last_focus: Option<Value>,
     pub steps: bool,
@@ -278,16 +282,10 @@ impl Desk {
         });
         let subscriptions = vec![
             cx.observe_window_activation(window, |s, w, _| {
-                // Browser extensions write even while the application is closed or behind it.
-                // Refresh lists on return, leaving open articles and drafts intact.
+                // Browser extensions and background jobs write while the window is behind another app.
+                // Refresh lists, Activity, and Article in place, leaving scroll and drafts intact.
                 if w.is_window_active() && !s.sample && !s.busy() && s.connected {
-                    s.refresh_nav();
-                    if matches!(
-                        s.page,
-                        Page::Browser(_) | Page::Shelf(_) | Page::Notebook(_)
-                    ) {
-                        s.load();
-                    }
+                    s.silent_refresh_current();
                 }
             }),
             cx.observe_window_appearance(window, |s, w, cx| {
@@ -452,6 +450,9 @@ impl Desk {
             search_platform: None,
             search_read_status: None,
             search_tag: None,
+            activity_filter: ActivityFilter::Active,
+            video_desc_expanded_for: None,
+            update_cursor: String::new(),
             removed_resources: vec![],
             last_focus: None,
             steps: false,
@@ -576,6 +577,9 @@ impl Desk {
         self.search_platform = None;
         self.search_read_status = None;
         self.search_tag = None;
+        self.activity_filter = ActivityFilter::Active;
+        self.video_desc_expanded_for = None;
+        self.update_cursor.clear();
         self.past.clear();
         self.future.clear();
         self.clear_split();
@@ -613,18 +617,130 @@ impl Desk {
         self.schedule_nav_poll(cx);
     }
 
+    pub(super) fn has_active_work(&self) -> bool {
+        if self.nav.active_tasks_count > 0 {
+            return true;
+        }
+        let article_active = |a: &Article| {
+            matches!(a.status.as_str(), "working" | "waiting")
+                || (self.nav.ai_ready && matches!(a.translation, Some(Translation::Queued)))
+                || a.stage_progress.as_ref().is_some_and(|sp| {
+                    matches!(
+                        sp.status.as_str(),
+                        "working" | "waiting" | "running" | "queued"
+                    )
+                })
+                || a.transcription
+                    .as_ref()
+                    .and_then(|t| t.action.as_ref())
+                    .is_some_and(|act| {
+                        matches!(act.state.as_str(), "confirmed" | "queued" | "running")
+                    })
+                || a.chat.as_ref().is_some_and(Self::chat_needs_poll)
+        };
+        match &self.page {
+            Page::Activity(l) => {
+                l.items.iter().any(|item| {
+                    matches!(
+                        item.status.as_str(),
+                        "working" | "waiting" | "running" | "queued"
+                    )
+                }) || l
+                    .actions
+                    .iter()
+                    .any(|act| matches!(act.state.as_str(), "confirmed" | "queued" | "running"))
+            }
+            Page::Article(a) => article_active(a),
+            Page::Shelf(l) => {
+                l.items.iter().any(|e| {
+                    matches!(
+                        e.status.as_str(),
+                        "working" | "waiting" | "running" | "queued"
+                    )
+                }) || matches!(&self.split_article, SplitDetail::Ready(a) if article_active(a))
+            }
+            Page::Chat(c) => Self::chat_needs_poll(c),
+            _ => false,
+        }
+    }
+
+    pub(super) fn silent_refresh_current(&mut self) {
+        if self.sample || !self.connected || self.busy() {
+            return;
+        }
+        self.refresh_nav();
+        let load_in_flight = self
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::Load | Pending::PollCompanion));
+        if !load_in_flight
+            && matches!(
+                self.page,
+                Page::Browser(_)
+                    | Page::Shelf(_)
+                    | Page::Notebook(_)
+                    | Page::Activity(_)
+                    | Page::Article(_)
+            )
+        {
+            self.load();
+        }
+        let split_in_flight = self
+            .pending
+            .values()
+            .any(|p| matches!(p, Pending::SplitArticle { .. }));
+        if !split_in_flight && matches!(self.page, Page::Shelf(_)) && self.split_selected.is_some()
+        {
+            self.reload_split_article();
+        }
+    }
+
+    pub(super) fn article_focus_payload(article: &Article) -> Option<Value> {
+        article.capture.as_ref().map(|cid| {
+            json!({
+                "resource_id": article.id,
+                "capture_id": cid,
+                "source": "reader",
+            })
+        })
+    }
+
+    pub(super) fn record_article_focus(&mut self, article: &Article) {
+        if let Some(payload) = Self::article_focus_payload(article) {
+            self.last_focus = Some(payload);
+        }
+    }
+
+    pub fn is_video_desc_expanded(&self, id: &str, capture: Option<&str>) -> bool {
+        let key = format!("{id}/{}", capture.unwrap_or(""));
+        self.video_desc_expanded_for.as_deref() == Some(key.as_str())
+    }
+
     pub(super) fn schedule_nav_poll(&mut self, cx: &mut Context<Self>) {
         if self.sample {
             self.nav_poll = None;
             return;
         }
+        let wait = if self.has_active_work() {
+            Duration::from_millis(900)
+        } else {
+            Duration::from_millis(2000)
+        };
         self.nav_poll = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(12))
-                .await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |s, cx| {
                 if !s.sample && s.connected && !s.busy() {
-                    s.refresh_nav();
+                    let already_checking = s
+                        .pending
+                        .values()
+                        .any(|p| matches!(p, Pending::CheckUpdates));
+                    if !already_checking {
+                        s.request(
+                            "check_updates",
+                            json!({"cursor": s.update_cursor}),
+                            Pending::CheckUpdates,
+                        );
+                    }
                 }
                 s.schedule_nav_poll(cx);
             });
@@ -888,6 +1004,11 @@ impl Desk {
                         }
                     }
                 }
+                Route::Activity(_) => {
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.insert("filter".into(), json!(self.activity_filter.as_str()));
+                    }
+                }
                 Route::Settings(_) => {
                     if let Some(obj) = args.as_object_mut() {
                         obj.insert("currency".into(), json!(self.usage_currency));
@@ -928,6 +1049,7 @@ impl Desk {
         let orig_note_capture = self.note_capture.clone();
         let orig_note_at = self.note_at.clone();
         let orig_note_drafts = std::mem::take(&mut self.note_drafts);
+        let orig_last_focus = self.last_focus.take();
         let orig_poll = self.poll.take();
         let orig_pending = std::mem::take(&mut self.pending);
         self.ask_list_scope = false;
@@ -1009,6 +1131,14 @@ impl Desk {
             cx,
         );
         assert_eq!(self.draft_key, "article/r6-b04-video-b/r6-b04-cap-b-v1");
+        assert_eq!(
+            self.last_focus,
+            Some(json!({
+                "resource_id": "r6-b04-video-b",
+                "capture_id": "r6-b04-cap-b-v1",
+                "source": "reader",
+            }))
+        );
         assert_eq!(self.composer.read(cx).value().as_ref(), "");
         assert_eq!(
             self.drafts.get(&orig_scope).map(String::as_str),
@@ -1180,6 +1310,7 @@ impl Desk {
         self.note_capture = orig_note_capture;
         self.note_at = orig_note_at;
         self.note_drafts = orig_note_drafts;
+        self.last_focus = orig_last_focus;
         self.poll = orig_poll;
         self.composer
             .update(cx, |i, cx| i.set_value(orig_composer, w, cx));

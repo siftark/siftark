@@ -90,6 +90,46 @@ export function readTab(mode) {
   return {...base, text};
 }
 
+// Lightweight video page metadata reader for v4 video_ingest clips.
+// Never walks page body, comments, canvas, or SVG nodes.
+// Keep this function self-contained for chrome.scripting.executeScript.
+export function readVideoMeta() {
+  const url = location.href;
+  const rawTitle = (
+    document.title ||
+    document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
+    document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
+    ""
+  ).trim().slice(0, 300);
+  const coverSelectors = [
+    'meta[property="og:image:secure_url"]',
+    'meta[property="og:image"]',
+    'meta[name="twitter:image"]',
+    'meta[name="twitter:image:src"]',
+  ];
+  let cover_preview_url = "";
+  for (const sel of coverSelectors) {
+    const raw = (document.querySelector(sel)?.getAttribute("content") || "").trim();
+    if (!raw || raw.length > 2048 || /[\s\x00-\x1f\x7f<>"]/.test(raw)) continue;
+    try {
+      const parsed = new URL(raw, url);
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+      const port = parsed.port || "";
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
+          (port && port !== "443") || host.startsWith("[") ||
+          !host.includes(".") || /\.(local|internal|localhost|home\.arpa)$/.test(host) ||
+          /^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\./.test(host)) {
+        continue;
+      }
+      cover_preview_url = parsed.href;
+      break;
+    } catch {
+      continue;
+    }
+  }
+  return {url, title: rawTitle, ...(cover_preview_url ? {cover_preview_url} : {})};
+}
+
 // Executed only after raster.js is injected into the active top-level tab.
 // Keep self-contained for chrome.scripting.executeScript.
 export async function readRichPage(metaSelectors = null) {
@@ -400,6 +440,66 @@ export async function readRichPage(metaSelectors = null) {
     return "";
   }
 
+  function parseNumericPx(raw) {
+    if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (typeof raw !== "string") return 0;
+    const m = /^\s*(\d+(?:\.\d+)?)(?:px)?\s*$/i.exec(raw);
+    if (!m) return 0;
+    const v = Number(m[1]);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  }
+
+  function isBadDim(w, h) {
+    if (!(w > 0 && h > 0)) return false;
+    const minEdge = Math.min(w, h);
+    const ratio = Math.max(w / h, h / w);
+    if (minEdge < 48 || w * h < 10000 || ratio > 4.0) return true;
+    return false;
+  }
+
+  const strictNoiseHintRe = /(?:^|[-_\s/])(?:emoji|emojis|emoticon|emote|smil(?:ey|ies)|sticker|stickers|favicon|sprite)(?:$|[-_\s/.?])/i;
+  const softNoiseHintRe = /(?:^|[-_\s])(?:avatar|badge|user[-_]?pic|profile[-_]?pic|icon[-_]?img|reaction)(?:$|[-_\s])/i;
+  const noisePathRe = /\/(?:emoji|emojis|emoticon|emoticons|stickers?|badges?|avatars?|favicon)(?:\/|$)/i;
+
+  function isNoiseImage(img, src) {
+    const role = (img.getAttribute?.("role") || "").toLowerCase();
+    if (role === "presentation" || role === "none") return true;
+
+    const rect = typeof img.getBoundingClientRect === "function" ? img.getBoundingClientRect() : null;
+    const rw = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 0;
+    const rh = rect && Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 0;
+    const nw = Number.isFinite(img.naturalWidth) && img.naturalWidth > 0 ? img.naturalWidth : 0;
+    const nh = Number.isFinite(img.naturalHeight) && img.naturalHeight > 0 ? img.naturalHeight : 0;
+    const aw = parseNumericPx(img.getAttribute?.("width"));
+    const ah = parseNumericPx(img.getAttribute?.("height"));
+
+    // Filter tiny emojis/icons/avatars/badges and extreme-aspect sticker strips (e.g. 576x96).
+    if (rw > 0 && rh > 0 && isBadDim(rw, rh)) return true;
+    if (nw > 0 && nh > 0 && isBadDim(nw, nh)) return true;
+    if (!(rw > 0 && rh > 0) && !(nw > 0 && nh > 0) && aw > 0 && ah > 0 && isBadDim(aw, ah)) return true;
+
+    const metaTokens = [
+      img.getAttribute?.("class") || "",
+      img.getAttribute?.("id") || "",
+      img.getAttribute?.("data-testid") || "",
+      img.getAttribute?.("data-role") || "",
+    ].join(" ");
+    let pathname = "";
+    try { pathname = new URL(src, url).pathname.toLowerCase(); } catch { pathname = ""; }
+
+    if (strictNoiseHintRe.test(metaTokens) || /\/(?:emoji|emojis|emoticon|emoticons|stickers?|favicon)(?:\/|$)/i.test(pathname)) {
+      return true;
+    }
+
+    const effW = rw > 0 ? rw : (nw > 0 ? nw : aw);
+    const effH = rh > 0 ? rh : (nh > 0 ? nh : ah);
+    const largeDiagram = effW >= 240 && effH >= 240 && Math.max(effW / effH, effH / effW) <= 3.0;
+    if (!largeDiagram && (softNoiseHintRe.test(metaTokens) || noisePathRe.test(pathname))) {
+      return true;
+    }
+    return false;
+  }
+
   function isBlockEl(node) {
     if (!node || node.nodeType !== 1) return false;
     const tag = (node.tagName || "").toLowerCase();
@@ -486,12 +586,12 @@ export async function readRichPage(metaSelectors = null) {
     if (!isVisibleEl(node)) return;
 
     if (tag === "img") {
+      const src = pickImgUrl(node);
+      if (!src || isNoiseImage(node, src)) return;
       if (remoteCount >= 48 || nextRef > 64) {
         truncated = true;
         return;
       }
-      const src = pickImgUrl(node);
-      if (!src) return;
       const alt = (node.getAttribute("alt") || "").trim().slice(0, 200);
       const ref = nextRef++;
       remoteCount++;

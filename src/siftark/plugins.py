@@ -91,6 +91,7 @@ class PlatformPlugin:
     capability: Any = None
     parse_url: Callable[..., Any] | None = None
     canonicalize_clip_url: Callable[[str], str | None] | None = None
+    clean_title: Callable[[str], str] | None = None
     capture: Callable[..., Any] | None = None
     repair_saved_html: Callable[..., Any] | None = None
     ensure_asr_media: Callable[..., Any] | None = None

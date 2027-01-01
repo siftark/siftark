@@ -35,12 +35,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 from pathlib import Path
 
-from siftark.adapters.ytdlp_output import find_download
+from siftark.adapters.ytdlp_output import find_download, find_ytdlp
 
 __all__ = [
     "PROBE_TIMEOUT_S",
@@ -136,7 +135,7 @@ class YtDlpRunner:
         probe_timeout_s: int = PROBE_TIMEOUT_S,
         subtitle_timeout_s: int = SUBTITLE_TIMEOUT_S,
     ) -> None:
-        resolved = ytdlp_bin if ytdlp_bin is not None else shutil.which("yt-dlp")
+        resolved = ytdlp_bin if ytdlp_bin is not None else find_ytdlp()
         if not resolved:
             raise YtDlpCallError("ytdlp_missing")
         self.ytdlp_bin = resolved

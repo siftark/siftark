@@ -147,7 +147,7 @@ impl Ui<'_, '_> {
             .when(card.state == "pending_confirmation", |e| {
                 e.child(type_size(12.5, p.ink).line_height(px(19.)).child(
                     if card.summary_text.is_empty() {
-                        "将获取视频音频并在本机使用已配置的转写服务处理。不做画面分析，不自动发给云端摘要模型，默认不长期保留音频。".to_owned()
+                        "将获取视频音频并在本机使用已配置的转写服务处理。不做画面分析，默认不长期保留音频。".to_owned()
                     } else {
                         card.summary_text.clone()
                     },

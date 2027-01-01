@@ -162,24 +162,39 @@ def _handle(
     client: Client,
     *,
     allow_setup: bool = True,
-) -> str:
+) -> dict[str, Any]:
+    def _v1(status: str) -> dict[str, Any]:
+        return {"v": 1, "status": status}
+
+    def _v4_err(status: str, mode: object) -> dict[str, Any]:
+        from siftark.service.browser_records import saved_as_for_mode, v4_receipt
+
+        return v4_receipt(
+            status,
+            saved_as=saved_as_for_mode(mode if isinstance(mode, str) else None),
+        )
+
     try:
         request = json.loads(payload.decode("utf-8"))
         if request == {"v": 1, "op": "capabilities"}:
-            return "v2"
+            return _v1("v2")
         if request == {"v": 1, "op": "capabilities", "target": "v3"}:
-            return "v3"
+            return _v1("v3")
         if request == {"v": 1, "op": "capabilities", "target": "v3_social"}:
-            return "v3_social"
+            return _v1("v3_social")
+        if request == {"v": 1, "op": "capabilities", "target": "v4_video"}:
+            return _v1("v4_video")
+        if request == {"v": 1, "op": "capabilities", "target": "v4_receipt"}:
+            return _v1("v4_receipt")
         ping = request == {"v": 1, "op": "ping"}
         setup = isinstance(request, dict) and request.get("op") in (
             "claim_bookmarks", "confirm_bookmarks"
         )
         if setup and not allow_setup:
-            return "blocked"
+            return _v1("blocked")
         version = request.get("v") if isinstance(request, dict) else None
     except (ValueError, RecursionError):
-        return "blocked"
+        return _v1("blocked")
     if not ping and not setup:
         # Defer heavy clip/page Pydantic ingestion modules until op == "save".
         from siftark.identity import IdentityError
@@ -187,7 +202,55 @@ def _handle(
         from siftark.service.backup import BackupWindowTimeout
         from siftark.service.browser_clips import Clip, save_clip, save_rich_x_clip
         from siftark.service.browser_pages import save_rich_page_clip
-        from siftark.service.browser_records import RichPageClip, RichXClip
+        from siftark.service.browser_records import (
+            RichPageClip,
+            RichXClip,
+            saved_as_for_mode,
+            v4_receipt,
+            validate_v4_save_request,
+        )
+
+        raw_mode = request.get("mode") if isinstance(request, dict) else None
+        is_v4 = version == 4 and isinstance(request, dict) and request.get("op") == "save"
+        if is_v4:
+            try:
+                clip, inner_version = validate_v4_save_request(request)
+            except (ValueError, RecursionError):
+                return _v4_err("blocked", raw_mode)
+            if not cfg.catalog_path.is_file() or not cfg.policy_path.is_file():
+                return _v4_err("not_ready", clip.mode)
+            receipt_stats: dict[str, Any] = {}
+            try:
+                if inner_version == 4:
+                    from siftark.service.video_intake import save_video_ingest
+
+                    status, info = save_video_ingest(cfg, clip)
+                    return v4_receipt(
+                        status,
+                        saved_as=str(info.get("saved_as", "video_ingest")),
+                        queued_capture=bool(info.get("queued_capture", False)),
+                        images_saved=int(info.get("images_saved", 0)),
+                        images_failed=int(info.get("images_failed", 0)),
+                    )
+                if inner_version == 3:
+                    status = save_rich_page_clip(cfg, clip, receipt_out=receipt_stats)
+                elif inner_version == 2:
+                    status = save_rich_x_clip(cfg, clip, receipt_out=receipt_stats)
+                else:
+                    status = save_clip(cfg, clip)
+                return v4_receipt(
+                    status,
+                    saved_as=saved_as_for_mode(clip.mode),
+                    queued_capture=bool(receipt_stats.get("queued_capture", False)),
+                    images_saved=int(receipt_stats.get("images_saved", 0)),
+                    images_failed=int(receipt_stats.get("images_failed", 0)),
+                )
+            except (IdentityError, ValueError, UnicodeError):
+                return _v4_err("blocked", clip.mode)
+            except PolicyLoadError:
+                return _v4_err("not_ready", clip.mode)
+            except (OSError, sqlite3.Error, BackupWindowTimeout):
+                return _v4_err("retry", clip.mode)
 
         try:
             if version == 3:
@@ -197,21 +260,21 @@ def _handle(
             else:
                 clip = Clip.model_validate(request)
         except (ValueError, RecursionError):
-            return "blocked"
+            return _v1("blocked")
         if not cfg.catalog_path.is_file() or not cfg.policy_path.is_file():
-            return "not_ready"
+            return _v1("not_ready")
         try:
             if version == 3:
-                return save_rich_page_clip(cfg, clip)
-            return save_rich_x_clip(cfg, clip) if version == 2 else save_clip(cfg, clip)
+                return _v1(save_rich_page_clip(cfg, clip))
+            return _v1(save_rich_x_clip(cfg, clip) if version == 2 else save_clip(cfg, clip))
         except (IdentityError, ValueError, UnicodeError):
-            return "blocked"
+            return _v1("blocked")
         except PolicyLoadError:
-            return "not_ready"
+            return _v1("not_ready")
         except (OSError, sqlite3.Error, BackupWindowTimeout):
-            return "retry"
+            return _v1("retry")
     if not cfg.catalog_path.is_file() or not cfg.policy_path.is_file():
-        return "not_ready"
+        return _v1("not_ready")
     from siftark.catalog import MIGRATIONS, current_version
     from siftark.policy import PolicyLoadError, load_policy
 
@@ -220,19 +283,19 @@ def _handle(
         uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             if current_version(conn) != max(MIGRATIONS):
-                return "not_ready"
+                return _v1("not_ready")
             conn.execute("SELECT resource_id FROM resources LIMIT 0")
         if setup:
             from siftark.desktop.bookmark_setup import exchange
 
-            return exchange(request, client)
-        return "ready"
+            return _v1(exchange(request, client))
+        return _v1("ready")
     except (ValueError, UnicodeError):
-        return "blocked"
+        return _v1("blocked")
     except PolicyLoadError:
-        return "not_ready"
+        return _v1("not_ready")
     except (OSError, sqlite3.Error):
-        return "retry"
+        return _v1("retry")
 
 
 def _expected_origin() -> str:
@@ -257,15 +320,19 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
     return b"".join(chunks)
 
 
-def _write_status(outgoing: BinaryIO, status: str) -> bool:
+def _write_reply(outgoing: BinaryIO, reply: dict[str, Any]) -> bool:
     # No paths, titles, note content, identifiers or error details leave the host.
-    data = json.dumps({"v": 1, "status": status}, separators=(",", ":")).encode()
+    data = json.dumps(reply, separators=(",", ":")).encode()
     try:
         outgoing.write(HEADER.pack(len(data)) + data)
         outgoing.flush()
     except BrokenPipeError:
         return False
     return True
+
+
+def _write_status(outgoing: BinaryIO, status: str) -> bool:
+    return _write_reply(outgoing, {"v": 1, "status": status})
 
 
 def serve(
@@ -312,8 +379,8 @@ def serve(
             if current_cfg.library_root.resolve() != session_root:
                 _write_status(outgoing, "retry")
                 return
-        status = _handle(body, current_cfg, client, allow_setup=allow_setup)
-        if not _write_status(outgoing, status):
+        reply = _handle(body, current_cfg, client, allow_setup=allow_setup)
+        if not _write_reply(outgoing, reply):
             return
         sent_any = True
 

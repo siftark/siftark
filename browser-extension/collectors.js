@@ -1,15 +1,79 @@
 import localCollectors from "./collectors.local.js";
 
-let activeCollectors = Array.isArray(localCollectors) ? [...localCollectors] : [];
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{4,24}$/;
+const YOUTUBE_WATCH_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com"]);
+const VALID_CLIP_KINDS = new Set(["video_ingest", "page_rich", "link_only"]);
+const UNSAFE_QUERY_KEY_RE = /^(?:.*(?:token|secret|password|passwd|auth|cookie|api[-_]?key|access[-_]?key|signature|session[-_]?id)|sig)$/i;
+
+function extractYouTubeVideoId(input) {
+  try {
+    const u = new URL(input);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    if (u.username || u.password) return "";
+    const host = u.hostname.toLowerCase().replace(/\.$/, "");
+    if (host === "youtu.be") {
+      const m = /^\/([A-Za-z0-9_-]{4,24})\/?$/.exec(u.pathname);
+      return m && YOUTUBE_VIDEO_ID_RE.test(m[1]) ? m[1] : "";
+    }
+    if (!YOUTUBE_WATCH_HOSTS.has(host)) return "";
+    const path = u.pathname;
+    if (path === "/watch" || path === "/watch/") {
+      const id = u.searchParams.get("v") || "";
+      return YOUTUBE_VIDEO_ID_RE.test(id) ? id : "";
+    }
+    const shortOrLive = /^\/(?:shorts|live)\/([A-Za-z0-9_-]{4,24})\/?$/.exec(path);
+    return shortOrLive && YOUTUBE_VIDEO_ID_RE.test(shortOrLive[1]) ? shortOrLive[1] : "";
+  } catch {
+    return "";
+  }
+}
+
+function hasUnsafeQueryParam(urlObj) {
+  for (const key of urlObj.searchParams.keys()) {
+    if (UNSAFE_QUERY_KEY_RE.test(key)) return true;
+  }
+  return false;
+}
+
+const builtInCollectors = [
+  {
+    id: "youtube-video",
+    clipKind: "video_ingest",
+    label: "YouTube 视频",
+    hint: "仅保存视频链接、干净标题与封面预览，由纸燕在后台解析字幕与详情（不抓取网页评论）。",
+    match: url => Boolean(extractYouTubeVideoId(url)),
+    canonicalize(input) {
+      const id = extractYouTubeVideoId(input);
+      if (!id) return null;
+      try {
+        const u = new URL(input);
+        if (hasUnsafeQueryParam(u)) return null;
+      } catch {
+        return null;
+      }
+      return `https://www.youtube.com/watch?v=${id}`;
+    },
+    cleanTitle(title) {
+      if (typeof title !== "string") return "";
+      const trimmed = title.trim();
+      const cleaned = trimmed.replace(/\s+-\s+YouTube$/i, "").trim();
+      return cleaned || trimmed;
+    },
+  },
+];
+
+function defaultCollectors() {
+  return [...(Array.isArray(localCollectors) ? localCollectors : []), ...builtInCollectors];
+}
+
+let activeCollectors = defaultCollectors();
 
 export function getCollectors() {
   return activeCollectors;
 }
 
 export function setCollectorsForTest(list) {
-  activeCollectors = Array.isArray(list)
-    ? [...list]
-    : (Array.isArray(localCollectors) ? [...localCollectors] : []);
+  activeCollectors = Array.isArray(list) ? [...list] : defaultCollectors();
 }
 
 function normalizeHost(input) {
@@ -18,6 +82,17 @@ function normalizeHost(input) {
   } catch {
     return "";
   }
+}
+
+function resolveField(field, url) {
+  if (typeof field === "function") {
+    try {
+      return field(url);
+    } catch {
+      return null;
+    }
+  }
+  return field;
 }
 
 export function matchCollector(url) {
@@ -46,6 +121,42 @@ export function matchCollector(url) {
     }
   }
   return null;
+}
+
+export function clipKindFor(url) {
+  const col = matchCollector(url);
+  if (!col) return null;
+  const raw = resolveField(col.clipKind, url);
+  if (typeof raw === "string" && VALID_CLIP_KINDS.has(raw)) return raw;
+  if (col.scriptFile) return "page_rich";
+  return null;
+}
+
+export function collectorLabelFor(url) {
+  const col = matchCollector(url);
+  if (!col) return "";
+  const raw = resolveField(col.label ?? col.modeLabel, url);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function collectorHintFor(url) {
+  const col = matchCollector(url);
+  if (!col) return "";
+  const raw = resolveField(col.hint ?? col.modeHint, url);
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function cleanTitleWithCollectors(title, url) {
+  const fallback = typeof title === "string" ? title.trim().slice(0, 300) : "";
+  const col = matchCollector(url);
+  if (!col || typeof col.cleanTitle !== "function") return fallback;
+  try {
+    const next = col.cleanTitle(fallback, url);
+    if (typeof next === "string" && next.trim()) return next.trim().slice(0, 300);
+    return fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 export function canonicalizeWithCollectors(input) {

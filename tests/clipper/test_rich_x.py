@@ -830,7 +830,7 @@ def test_honest_coverage_and_browser_shelf_labels_for_text_only_rich_x(cfg):
         assert "原视频未下载" in exp["coverage_note"]
         assert "视频仅保存封面" not in exp["coverage_note"]
     inbox = desktop_browser.browser_inbox(_mock_ws(cfg))
-    assert inbox["list"]["items"][0]["label"] == "已收正文"
+    assert inbox["list"]["items"][0]["label"] == "帖子"
 
 
 def test_read_paths_reject_traversal_and_symlinks(cfg, tmp_path):

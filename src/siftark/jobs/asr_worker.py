@@ -35,7 +35,7 @@ from siftark.media.retention import (
 )
 from siftark.objects.layout import UnsafePathError, capture_dir, require_safe_id
 from siftark.policy import NetworkForbidden, PolicyEngine, load_policy
-from siftark.service.stages import register_stage_jobs
+from siftark.service.stages import finalize_content_ready
 
 log = logging.getLogger(__name__)
 
@@ -637,6 +637,35 @@ def _has_committed_transcript(
     return row is not None
 
 
+def _asr_summary_scope(
+    conn: sqlite3.Connection, job_id: str, policy: Any
+) -> tuple[bool, str]:
+    """Return ``(allow_enqueue, summary_permissions_json)`` from the ASR grant snapshot."""
+    row = conn.execute("SELECT permissions FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+    cloud_granted = False
+    if row is not None and row[0]:
+        try:
+            perms = json.loads(row[0])
+            if isinstance(perms, dict):
+                cloud_granted = perms.get("cloud_processing") is True
+        except (TypeError, ValueError):
+            cloud_granted = False
+    if cloud_granted:
+        return True, '{"cloud_processing":true}'
+    if policy is None:
+        return False, '{"cloud_processing":false}'
+    from siftark.summarize.llm import is_local_loopback_llm
+
+    return bool(is_local_loopback_llm(policy)), '{"cloud_processing":false}'
+
+
+def _asr_allows_auto_summary(
+    conn: sqlite3.Connection, job_id: str, policy: Any
+) -> bool:
+    """Honor the ASR job's grant snapshot: never enqueue cloud summary when denied."""
+    return _asr_summary_scope(conn, job_id, policy)[0]
+
+
 def _finalize_recovered_asr_tx(
     conn: sqlite3.Connection,
     *,
@@ -672,7 +701,16 @@ def _finalize_recovered_asr_tx(
         if changed:
             _append_event(conn, action_id, event_type, "asr_worker", detail)
             if resource_id and capture_id:
-                register_stage_jobs(conn, resource_id, capture_id, kinds=("index",))
+                include_summary, summary_perms = _asr_summary_scope(conn, job_id, None)
+                finalize_content_ready(
+                    conn,
+                    None,
+                    resource_id,
+                    capture_id,
+                    include_summary=include_summary,
+                    summary_permissions_json=summary_perms,
+                    require_content=False,
+                )
         conn.commit()
         return changed
     except BaseException:
@@ -1321,7 +1359,18 @@ class AsrWorker:
                 "WHERE grant_id=? AND state='active'",
                 (stamp, grant_id),
             )
-            register_stage_jobs(tx_conn, resource_id, capture_id, kinds=("index",))
+            include_summary, summary_perms = _asr_summary_scope(
+                tx_conn, job_id, self.service.policy
+            )
+            finalize_content_ready(
+                tx_conn,
+                self.service.cfg.library_root,
+                resource_id,
+                capture_id,
+                policy=self.service.policy,
+                include_summary=include_summary,
+                summary_permissions_json=summary_perms,
+            )
             has_missing_span = _has_asr_partial_missing(missing_items)
             final_action_state = "partial" if has_missing_span else "completed"
             if keep_media_pending:
@@ -1437,7 +1486,18 @@ class AsrWorker:
                         },
                         allowed_from=active_states,
                     )
-                    register_stage_jobs(cc, resource_id, capture_id, kinds=("index",))
+                    include_summary, summary_perms = _asr_summary_scope(
+                        cc, job_id, self.service.policy
+                    )
+                    finalize_content_ready(
+                        cc,
+                        self.service.cfg.library_root,
+                        resource_id,
+                        capture_id,
+                        policy=self.service.policy,
+                        include_summary=include_summary,
+                        summary_permissions_json=summary_perms,
+                    )
                     if self.on_done is not None:
                         self.on_done(resource_id)
                 elif outcome.state == "cancelled":

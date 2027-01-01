@@ -70,9 +70,13 @@ def check_links(workspace: Workspace, urls: list[str]) -> list[dict]:
                 row["status"] = "short"
                 continue
             match = db.execute(
-                """SELECT resource_id, removed_at,
+                """SELECT resource_id, platform, content_type, removed_at,
                           (SELECT COUNT(*) FROM captures c
                             WHERE c.resource_id=resources.resource_id) AS cap_n,
+                          EXISTS (SELECT 1 FROM captures c
+                            WHERE c.resource_id=resources.resource_id
+                              AND coalesce(c.adapter,'') NOT IN ('browser_page','browser_clip'))
+                            AS has_standard_cap,
                           EXISTS (SELECT 1 FROM relations e
                             WHERE e.src_resource_id=resources.resource_id
                               AND e.type='embedded_in') AS is_embedded,
@@ -87,9 +91,27 @@ def check_links(workspace: Workspace, urls: list[str]) -> list[dict]:
             if match and match["removed_at"]:
                 row["status"] = "removed"
             elif match and not (match["is_embedded"] and match["cap_n"] == 0):
-                row.update(status="saved", id=match["resource_id"])
-                if match["last_capture"] not in (None, "completed"):
-                    row.update(status="attention", result=capture_notice(match["last_capture"]))
+                from siftark.service.resource_state import is_video_resource
+
+                is_legacy_video_upgrade = (
+                    (
+                        is_video_resource(match["content_type"], match["platform"])
+                        or (
+                            match["content_type"] == "article"
+                            and is_video_resource(None, match["platform"])
+                        )
+                    )
+                    and match["cap_n"] > 0
+                    and not match["has_standard_cap"]
+                    and match["last_capture"]
+                    not in ("queued", "probing", "metadata_saved", "content_saved", "processing")
+                )
+                if is_legacy_video_upgrade:
+                    row.update(status="new", id=match["resource_id"], upgrade=True)
+                else:
+                    row.update(status="saved", id=match["resource_id"])
+                    if match["last_capture"] not in (None, "completed"):
+                        row.update(status="attention", result=capture_notice(match["last_capture"]))
             else:
                 row["status"] = "file" if is_file_link_url(url) else "new"
     return rows

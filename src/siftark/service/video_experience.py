@@ -100,6 +100,9 @@ _SUGGESTION_TEXT: dict[str, str] = {
     "rate_limited": "稍后重试（平台限流，等窗口过后重新获取）",
     "media_missing": "重新获取媒体（重抓资源或导入本地已下载文件）",
     "needs_login": "补充平台登录凭证（「登录与凭证」页刷新）后重试",
+    "ytdlp_missing": (
+        "未找到 yt-dlp 工具：请安装 yt-dlp（如 brew install yt-dlp）或检查运行环境后重试"
+    ),
     "unknown": "查看任务状态了解失败类别并按提示处理（该类别无补件映射）",
 }
 
@@ -111,6 +114,7 @@ _CATEGORY_TO_CODE: dict[str, str] = {
     "rate_limited": "rate_limited",
     "needs_login": "needs_login",
     "auth_expired": "needs_login",
+    "ytdlp_missing": "ytdlp_missing",
 }
 
 # ---------------------------------------------------------------------------
@@ -122,19 +126,33 @@ _SQL_RESOURCE = "SELECT platform, content_type FROM resources WHERE resource_id=
 
 _SQL_CAPTURE_EXISTS = "SELECT 1 FROM captures WHERE capture_id=?"
 
-_SQL_CAPTURE_OF_RESOURCE = "SELECT 1 FROM captures WHERE capture_id=? AND resource_id=?"
+_SQL_CAPTURE_META = "SELECT capture_id, resource_id, coverage_mode, captured_at, missing FROM captures WHERE capture_id=?"  # noqa: E501
 
-_SQL_LATEST_CAPTURE_ROW = "SELECT capture_id, missing FROM captures WHERE resource_id=? ORDER BY captured_at DESC, capture_id DESC LIMIT 1"  # noqa: E501
+_SQL_CAPTURE_OF_RESOURCE = "SELECT capture_id, resource_id, coverage_mode, captured_at, missing FROM captures WHERE capture_id=? AND resource_id=?"  # noqa: E501
+
+_SQL_LATEST_CAPTURE_ROW = "SELECT capture_id, coverage_mode, captured_at, missing FROM captures WHERE resource_id=? ORDER BY captured_at DESC, capture_id DESC LIMIT 1"  # noqa: E501
 
 _SQL_CURRENT_ORIGINS = "SELECT origin, COUNT(*) AS n FROM documents WHERE capture_id=? AND (documents.derivation_id IS NULL OR documents.derivation_id IN (SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1)) GROUP BY origin"  # noqa: E501
+
+_SQL_TRANSCRIPT_EVIDENCE = "SELECT 1 FROM artifacts WHERE capture_id=? AND kind IN ('subtitle_raw','transcript_raw','transcript_readable') LIMIT 1"  # noqa: E501
 
 _SQL_CURRENT_TIMEMETA = "SELECT meta FROM documents WHERE capture_id=? AND start_ms IS NOT NULL AND (documents.derivation_id IS NULL OR documents.derivation_id IN (SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1))"  # noqa: E501
 
 _SQL_CURRENT_HAS_TIMECODE = "SELECT 1 FROM documents WHERE capture_id=? AND start_ms IS NOT NULL AND (documents.derivation_id IS NULL OR documents.derivation_id IN (SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1)) LIMIT 1"  # noqa: E501
 
-_SQL_MAKEUP_JOBS = "SELECT kind, state, last_error FROM jobs WHERE resource_id=? AND kind IN ('capture','asr','vision') ORDER BY updated_at DESC, job_id"  # noqa: E501
+_SQL_MAKEUP_JOBS_SCOPED = "SELECT kind, state, last_error FROM jobs WHERE resource_id=? AND kind IN ('capture','asr','vision') AND (capture_id=? OR (capture_id IS NULL AND created_at>=? AND NOT EXISTS (SELECT 1 FROM captures c2 WHERE c2.resource_id=jobs.resource_id AND c2.captured_at>jobs.created_at))) ORDER BY updated_at DESC, job_id"  # noqa: E501
 
-_SQL_VISION_JOBS = "SELECT state FROM jobs WHERE resource_id=? AND kind='vision' ORDER BY created_at, job_id"  # noqa: E501
+_SQL_MAKEUP_JOBS_UNSCOPED = "SELECT kind, state, last_error FROM jobs WHERE resource_id=? AND kind IN ('capture','asr','vision') ORDER BY updated_at DESC, job_id"  # noqa: E501
+
+_SQL_VISION_JOBS_SCOPED = "SELECT state FROM jobs WHERE resource_id=? AND kind='vision' AND (capture_id=? OR (capture_id IS NULL AND created_at>=? AND NOT EXISTS (SELECT 1 FROM captures c2 WHERE c2.resource_id=jobs.resource_id AND c2.captured_at>jobs.created_at))) ORDER BY created_at, job_id"  # noqa: E501
+
+_SQL_VISION_JOBS_ALL = "SELECT state FROM jobs WHERE resource_id=? AND kind='vision' ORDER BY created_at, job_id"  # noqa: E501
+
+_SQL_FRAMES_CAPTURE_N = "SELECT COUNT(*) AS n FROM artifacts WHERE kind='frame' AND capture_id=?"  # noqa: E501
+
+_SQL_FRAMES_OTHER_N = "SELECT COUNT(*) AS n FROM artifacts WHERE kind='frame' AND capture_id!=? AND capture_id IN (SELECT capture_id FROM captures WHERE resource_id=?)"  # noqa: E501
+
+_SQL_OCR_STATS_CAPTURE = "SELECT COUNT(*) AS n, MIN(start_ms) AS lo, MAX(start_ms) AS hi FROM documents WHERE origin='ocr' AND capture_id=?"  # noqa: E501
 
 _SQL_FRAMES_N = "SELECT COUNT(*) AS n FROM artifacts WHERE kind='frame' AND capture_id IN (SELECT capture_id FROM captures WHERE resource_id=?)"  # noqa: E501
 
@@ -312,11 +330,40 @@ def _hard_max_frames() -> int:
     return HARD_MAX_FRAMES
 
 
+def _legacy_null_origin_target(conn: sqlite3.Connection, capture_id: str) -> str | None:
+    """Conservatively map legacy ``origin IS NULL`` rows only with same-capture proof.
+
+    Requires ``coverage_mode`` in ``('platform_subtitle', 'local_transcript')``
+    AND verifiable same-capture evidence (transcript/subtitle artifact or
+    timecoded blocks). Generic/browser scrapes stay ``source``.
+    """
+    cap = conn.execute(_SQL_CAPTURE_META, (capture_id,)).fetchone()
+    if cap is None:
+        return None
+    mode = cap["coverage_mode"]
+    if mode not in ("platform_subtitle", "local_transcript"):
+        return None
+    has_artifact = conn.execute(_SQL_TRANSCRIPT_EVIDENCE, (capture_id,)).fetchone() is not None
+    has_timecode = conn.execute(_SQL_CURRENT_HAS_TIMECODE, (capture_id,)).fetchone() is not None
+    if not (has_artifact or has_timecode):
+        return None
+    return "ai_subtitle" if mode == "platform_subtitle" else "asr"
+
+
 def _current_origin_counts(conn: sqlite3.Connection, capture_id: str) -> dict[str, int]:
-    """当前集合 origin → 块数（只含观察到的 origin；NULL 归一 source）。"""
+    """当前集合 origin → 块数（只含观察到的 origin；旧视频字幕/转写 NULL 保守归一）。"""
     observed: dict[str, int] = {}
+    legacy_target: str | None = None
+    legacy_checked = False
     for row in conn.execute(_SQL_CURRENT_ORIGINS, (capture_id,)).fetchall():
-        origin = effective_content_origin(row["origin"])
+        raw_origin = row["origin"]
+        if raw_origin is None:
+            if not legacy_checked:
+                legacy_target = _legacy_null_origin_target(conn, capture_id)
+                legacy_checked = True
+            origin = legacy_target or effective_content_origin(None)
+        else:
+            origin = effective_content_origin(raw_origin)
         observed[origin] = observed.get(origin, 0) + int(row["n"])
     return observed
 
@@ -430,20 +477,26 @@ def timecode_profile(conn: sqlite3.Connection, capture_id: str) -> TimecodeProfi
 # ---------------------------------------------------------------------------
 
 
-def makeup_status(conn: sqlite3.Connection, resource_id: str) -> MakeupStatus:
+def makeup_status(
+    conn: sqlite3.Connection,
+    resource_id: str,
+    *,
+    capture_id: str | None = None,
+) -> MakeupStatus:
     """该资源的补件状态（jobs + captures.missing + 来源构成综合，只读）。
 
     原因码（封闭集）：``no_subtitle``（无字幕/转写内容——平台无字幕停
     授权门、missing 标 transcript、或视频资源当前集合无字幕/ASR/OCR 行）、
     ``needs_file``（job 落 needs_file / 类别 needs_file）、``rate_limited``、
     ``media_missing``（capture missing 标 media_file）、``needs_login``
-    （job 落 needs_login / 类别 needs_login|auth_expired）、``unknown``
-    （词表外失败类别的如实兜底，detail 携带类别名）。同码去重只留首条。
+    （job 落 needs_login / 类别 needs_login|auth_expired）、``ytdlp_missing``、
+    ``unknown``（词表外失败类别的如实兜底，detail 携带类别名）。同码去重只留首条。
 
     来源构成只对 ``content_type='video'`` 的资源评 no_subtitle（文章无
-    字幕概念，不虚构原因）；评估对象=**最新 capture** 的当前集合。
+    字幕概念，不虚构原因）；评估对象=目标 capture（默认最新）的当前集合，
+    jobs 按目标 capture 作用域过滤避免历史旧版本失败误报到已完成版本。
 
-    :raises LookupError: resource_id 不存在（id 前缀脱敏）
+    :raises LookupError: resource_id 或显式 capture_id 不存在（id 前缀脱敏）
     """
     resource = conn.execute(_SQL_RESOURCE, (resource_id,)).fetchone()
     if resource is None:
@@ -451,7 +504,13 @@ def makeup_status(conn: sqlite3.Connection, resource_id: str) -> MakeupStatus:
         raise LookupError(msg)
     platform = resource["platform"]
     content_type = resource["content_type"]
-    latest = conn.execute(_SQL_LATEST_CAPTURE_ROW, (resource_id,)).fetchone()
+    if capture_id is not None:
+        latest = conn.execute(_SQL_CAPTURE_OF_RESOURCE, (capture_id, resource_id)).fetchone()
+        if latest is None:
+            msg = f"capture 不存在或不属于该资源: {_id_prefix(capture_id)}"
+            raise LookupError(msg)
+    else:
+        latest = conn.execute(_SQL_LATEST_CAPTURE_ROW, (resource_id,)).fetchone()
 
     reasons: list[MakeupReason] = []
     seen: set[str] = set()
@@ -461,10 +520,16 @@ def makeup_status(conn: sqlite3.Connection, resource_id: str) -> MakeupStatus:
             seen.add(code)
             reasons.append(MakeupReason(code=code, detail=detail))
 
-    # a) 任务态（capture/asr/vision；duplicate 标记行不产出原因）——
-    #    deep-read 现行落点在 capture job（awaiting_deep_read/needs_file…），
-    #    asr kind 为 DDL 预留值一并覆盖
-    for job in conn.execute(_SQL_MAKEUP_JOBS, (resource_id,)).fetchall():
+    # a) 任务态（capture/asr/vision；按目标 capture 作用域过滤，避免历史旧失败误报）
+    job_rows = (
+        conn.execute(
+            _SQL_MAKEUP_JOBS_SCOPED,
+            (resource_id, latest["capture_id"], latest["captured_at"]),
+        ).fetchall()
+        if latest is not None
+        else conn.execute(_SQL_MAKEUP_JOBS_UNSCOPED, (resource_id,)).fetchall()
+    )
+    for job in job_rows:
         kind, state, last_error = job["kind"], job["state"], job["last_error"]
         if state == "awaiting_deep_read":
             add(
@@ -523,39 +588,67 @@ def makeup_status(conn: sqlite3.Connection, resource_id: str) -> MakeupStatus:
 # ---------------------------------------------------------------------------
 
 
-def vision_summary(conn: sqlite3.Connection, resource_id: str) -> VisionSummary | None:
-    """该资源的视觉抽样概览；无任何视觉痕迹（无 vision job、无 frame
-    artifact、无 OCR 行）→ None（不是异常）。
+def vision_summary(
+    conn: sqlite3.Connection,
+    resource_id: str,
+    *,
+    capture_id: str | None = None,
+) -> VisionSummary | None:
+    """该资源（按目标 capture，默认最新 capture）的视觉抽样概览；无视觉痕迹 → None。
 
-    - ``frames``：artifacts(kind='frame') 全资源累计计数；超过
-      vision.sample.HARD_MAX_FRAMES（60）说明数据异常 → ``frames_note``
-      如实标注（管道单轮不可能超上限，请核对登记）；
-    - ``coverage``：OCR 行（origin='ocr'）start_ms 的 min–max 人读时段串，
-      固定标注「抽样」口径（非逐帧）；无 OCR 行 → None；
-    - ``partial``：frame 数 > OCR 行数 → True（部分帧无 OCR 文本行——
-      帧上无可见文字或该帧 OCR 失败，库内无逐帧成败记录，不编造原因）；
-      无帧 → None（无从判定）。
+    - ``frames``：目标 capture 的 artifacts(kind='frame') 计数；其它版本的帧
+      单独在注记中说明，不混淆到当前版本；
+    - ``coverage``：目标 capture OCR 行（origin='ocr'）start_ms 的 min–max；
+    - ``partial``：frame 数 > OCR 行数 → True；无帧 → None。
 
-    :raises LookupError: resource_id 不存在（id 前缀脱敏）
+    :raises LookupError: resource_id 或显式 capture_id 不存在（id 前缀脱敏）
     """
     if conn.execute(_SQL_RESOURCE, (resource_id,)).fetchone() is None:
         msg = f"资源不存在: {_id_prefix(resource_id)}"
         raise LookupError(msg)
-    job_states = tuple(
-        row["state"] for row in conn.execute(_SQL_VISION_JOBS, (resource_id,)).fetchall()
-    )
-    frames = int(conn.execute(_SQL_FRAMES_N, (resource_id,)).fetchone()["n"])
-    ocr = conn.execute(_SQL_OCR_STATS, (resource_id,)).fetchone()
+    if capture_id is not None:
+        target = conn.execute(_SQL_CAPTURE_OF_RESOURCE, (capture_id, resource_id)).fetchone()
+        if target is None:
+            msg = f"capture 不存在或不属于该资源: {_id_prefix(capture_id)}"
+            raise LookupError(msg)
+    else:
+        target = conn.execute(_SQL_LATEST_CAPTURE_ROW, (resource_id,)).fetchone()
+
+    if target is not None:
+        target_cid = target["capture_id"]
+        job_states = tuple(
+            row["state"]
+            for row in conn.execute(
+                _SQL_VISION_JOBS_SCOPED,
+                (resource_id, target_cid, target["captured_at"]),
+            ).fetchall()
+        )
+        frames = int(conn.execute(_SQL_FRAMES_CAPTURE_N, (target_cid,)).fetchone()["n"])
+        other_frames = int(
+            conn.execute(_SQL_FRAMES_OTHER_N, (target_cid, resource_id)).fetchone()["n"]
+        )
+        ocr = conn.execute(_SQL_OCR_STATS_CAPTURE, (target_cid,)).fetchone()
+    else:
+        job_states = tuple(
+            row["state"] for row in conn.execute(_SQL_VISION_JOBS_ALL, (resource_id,)).fetchall()
+        )
+        frames = int(conn.execute(_SQL_FRAMES_N, (resource_id,)).fetchone()["n"])
+        other_frames = 0
+        ocr = conn.execute(_SQL_OCR_STATS, (resource_id,)).fetchone()
     ocr_n = int(ocr["n"])
-    if not job_states and frames == 0 and ocr_n == 0:
+    if not job_states and frames == 0 and ocr_n == 0 and other_frames == 0:
         return None
 
     cap = _hard_max_frames()
-    frames_note = (
-        f"帧数 {frames} 超过抽样硬上限 {cap}（数据异常：管道单轮上限 {cap}，请核对 artifacts 登记）"
-        if frames > cap
-        else None
-    )
+    notes: list[str] = []
+    if frames > cap:
+        notes.append(
+            f"帧数 {frames} 超过抽样硬上限 {cap}"
+            f"（数据异常：管道单轮上限 {cap}，请核对 artifacts 登记）"
+        )
+    if other_frames > 0:
+        notes.append(f"其他历史版本另有 {other_frames} 帧抽样记录")
+    frames_note = "；".join(notes) if notes else None
 
     coverage: str | None = None
     lo, hi = ocr["lo"], ocr["hi"]

@@ -205,9 +205,16 @@ def create_transcription_action_request(
     source_job_id = t_info.get("source_job_id")
     safe_nid = sanitize_external_native_id(state["native_id"])
     title = sanitize_text_urls(state["title"]) or safe_nid or "视频"
+    from siftark.summarize.llm import is_local_loopback_llm
+
+    local_summary_copy = (
+        "完成后仅在本机生成摘要，不自动发给云端摘要模型，"
+        if is_local_loopback_llm(policy)
+        else "仅建立本地检索索引，不自动发给云端摘要模型，"
+    )
     summary_text = (
         f"转写《{title}》：将获取音频，在本机转写服务处理；"
-        "不做画面分析，不自动发给云端摘要模型，默认不长期保留音频。"
+        f"不做画面分析，{local_summary_copy}默认不长期保留音频。"
     )
     params = {
         "destination_mode": "local_only",

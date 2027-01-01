@@ -150,32 +150,63 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "endpoint_mode": "invalid",
             "endpoint_fingerprint": "",
             "reachable": False,
+            "local_asr_ready": False,
+            "model_configured": False,
             "tested_transcription": False,
             "message": "尚未配置本地转写服务。",
         }
     endpoint = policy.asr.endpoint
+    has_model_attr = hasattr(policy.asr, "model")
+    model_configured = (
+        bool(str(getattr(policy.asr, "model", "") or "").strip()) if has_model_attr else None
+    )
     mode = classify_asr_endpoint(endpoint)
     fp = endpoint_fingerprint(endpoint) if mode != "invalid" else ""
     if probe_provider:
         probe = probe_local_asr(endpoint)
+        probe_model_ok = bool(probe.get("model_configured", probe.get("local_asr_ready")))
+        ready_local = bool(probe.get("local_asr_ready")) and (
+            model_configured is not False and probe_model_ok
+        )
         status = (
             "ready_local"
-            if mode == "local" and probe["reachable"]
+            if mode == "local" and ready_local
+            else "model_missing"
+            if mode == "local" and (model_configured is False or probe.get("reason") == "model_missing")  # noqa: E501
             else "configured_local_unreachable"
             if mode == "local"
             else "not_local"
             if mode == "remote"
             else "unconfigured"
         )
-        return {**probe, "status": status}
+        msg = (
+            "尚未检测到可用的本地转写模型，请先在服务中加载模型。"
+            if status == "model_missing"
+            else probe["message"]
+        )
+        return {
+            **probe,
+            "status": status,
+            "local_asr_ready": ready_local,
+            "model_configured": (
+                model_configured if model_configured is False else probe_model_ok
+            ),
+            "message": msg,
+        }
     if mode == "local":
         return {
-            "status": "configured_local",
+            "status": "model_missing" if model_configured is False else "configured_local",
             "endpoint_mode": "local",
             "endpoint_fingerprint": fp,
             "reachable": None,
+            "local_asr_ready": False,
+            "model_configured": model_configured,
             "tested_transcription": False,
-            "message": "已配置本机转写地址（未检测连通性）。",
+            "message": (
+                "尚未配置本地转写模型名称，请先在设置中填写。"
+                if model_configured is False
+                else "已配置本机转写地址（未检测连通性）。"
+            ),
         }
     if mode == "remote":
         return {
@@ -183,6 +214,8 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "endpoint_mode": "remote",
             "endpoint_fingerprint": fp,
             "reachable": None,
+            "local_asr_ready": False,
+            "model_configured": model_configured,
             "tested_transcription": False,
             "message": "当前转写地址不是本机回环服务。",
         }
@@ -191,6 +224,8 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
         "endpoint_mode": "invalid",
         "endpoint_fingerprint": "",
         "reachable": False,
+        "local_asr_ready": False,
+        "model_configured": model_configured,
         "tested_transcription": False,
         "message": "本地转写地址无效，请检查配置。",
     }
@@ -479,7 +514,10 @@ def inspect_resource_state(
         can_asr_platform and coverage_mode == "metadata_only"
     ):
         t_state = "awaiting_authorization"
-        t_reason = "目前只保存了基本信息，未取得可用平台字幕，正在等待转写授权。"
+        if coverage_mode == "metadata_only":
+            t_reason = "目前只保存了基本信息，未取得可用平台字幕，正在等待转写授权。"
+        else:
+            t_reason = "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。"
         can_request_local = can_asr_platform
     elif not can_asr_platform and coverage_mode == "metadata_only":
         t_state = "awaiting_authorization"
@@ -487,7 +525,10 @@ def inspect_resource_state(
         can_request_local = False
     else:
         t_state = "awaiting_authorization"
-        t_reason = "当前版本尚未取得字幕或转写稿。"
+        if content["readable_blocks"] > 0:
+            t_reason = "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。"
+        else:
+            t_reason = "当前版本尚未取得字幕或转写稿。"
         can_request_local = can_asr_platform
 
     available_actions: list[str] = []

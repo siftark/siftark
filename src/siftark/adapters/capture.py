@@ -65,10 +65,13 @@ def record_capture_failure(
     resource_id: str,
     capture_dir: Path | None,
     via_metadata_saved: bool = False,
+    expected_owner: str | None = None,
 ) -> CaptureOutcome:
     if via_metadata_saved:
-        queue.transition(job_id, JobState.METADATA_SAVED)
-    row = queue.transition(job_id, target, error_category=category)
+        queue.transition(job_id, JobState.METADATA_SAVED, expected_owner=expected_owner)
+    row = queue.transition(
+        job_id, target, error_category=category, expected_owner=expected_owner
+    )
     return CaptureOutcome(
         job_id=job_id,
         resource_id=resource_id,

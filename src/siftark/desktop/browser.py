@@ -20,7 +20,43 @@ from siftark.desktop.sources import classify_source, extract_x_handle
 from siftark.desktop.views import PAGE_SIZE, PageNumber, source_label
 from siftark.identity.parsers import x_status_label, x_status_url
 from siftark.service.browser_clips import BOOKMARK_TAG, CLIP_TAG, Clip, save_clip
-from siftark.service.browser_records import CLIPS as _CLIPS
+from siftark.service.capture_select import select_captures
+from siftark.service.resource_state import is_video_resource
+
+# Anchor `received` to the original browser clip receipt timestamp when an old
+# clip is later re-parsed into a standard non-browser video capture.
+_BROWSER_CLIPS = """
+WITH tagged AS (
+    SELECT n.resource_id AS rid, max(n.created_at) AS added, max(n.body=:x) AS bookmarked
+    FROM user_notes n WHERE n.kind='tag' AND n.author='user' AND n.status='active'
+        AND n.body IN (:x,:browser) GROUP BY n.resource_id
+), recent AS (
+    SELECT r.resource_id AS id, coalesce(s.title_override,r.title) AS title, r.native_id,
+           r.platform, r.content_type, t.bookmarked, t.added,
+           (SELECT capture_id FROM captures WHERE resource_id=r.resource_id
+            ORDER BY coalesce(coverage_mode='metadata_only',1), captured_at DESC,
+                     capture_id DESC LIMIT 1) AS cid
+    FROM tagged t JOIN resources r ON r.resource_id=t.rid
+    LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id WHERE s.removed_at IS NULL
+), clips AS (
+    SELECT recent.*, c.missing, c.adapter, c.coverage_mode,
+           CASE
+               WHEN coalesce(c.adapter, '') IN ('browser_page', 'browser_clip', 'social_bookmark')
+                    OR coalesce(c.adapter, '') LIKE '%_bookmark'
+               THEN max(added, coalesce(c.captured_at, ''))
+               ELSE added
+           END AS received,
+           coalesce(c.coverage_mode='metadata_only',1) AS link_only,
+           coalesce(c.coverage_mode='metadata_only' AND c.access_state='client_required'
+                    AND (coalesce(c.adapter, '') IN ('browser_clip','social_bookmark')
+                         OR coalesce(c.adapter, '') LIKE '%_bookmark'),0)
+               AS waiting
+    FROM recent LEFT JOIN captures c ON c.capture_id=recent.cid
+)
+"""
+
+CLIPS = _BROWSER_CLIPS
+_CLIPS = _BROWSER_CLIPS
 
 
 def register_browser(workspace: Workspace, client: Client, reconnect: bool = False) -> dict:
@@ -78,7 +114,7 @@ def browser_inbox(
         db.execute("BEGIN")
         counts = dict(
             db.execute(
-                _CLIPS
+                _BROWSER_CLIPS
                 + """SELECT count(*) AS 'all', count(*) FILTER (WHERE bookmarked) AS bookmarks,
                 count(*) FILTER (WHERE waiting) AS waiting FROM clips""",
                 params,
@@ -88,13 +124,48 @@ def browser_inbox(
         pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
         page = min(page, max(1, pages))
         rows = db.execute(
-            _CLIPS
+            _BROWSER_CLIPS
             + """SELECT * FROM clips WHERE :section='all'
                 OR (:section='bookmarks' AND bookmarked) OR (:section='waiting' AND waiting)
                 ORDER BY received DESC, id DESC LIMIT :size OFFSET :offset""",
             {**params, "section": section, "size": PAGE_SIZE, "offset": (page - 1) * PAGE_SIZE},
         ).fetchall()
-        cids = list(dict.fromkeys(row["cid"] for row in rows if row["cid"]))
+        video_rids = [
+            row["id"]
+            for row in rows
+            if is_video_resource(row["content_type"], row["platform"])
+        ]
+        selected_map = (
+            select_captures(db, video_rids, library_root=cfg.library_root)
+            if video_rids
+            else {}
+        )
+        cids = list(
+            dict.fromkeys(
+                (selected_map[row["id"]].capture_id if row["id"] in selected_map else row["cid"])
+                for row in rows
+                if (row["id"] in selected_map or row["cid"])
+            )
+        )
+        adapter_by_cid: dict[str, str] = {
+            row["cid"]: str(row["adapter"] or "") for row in rows if row["cid"]
+        }
+        coverage_by_cid: dict[str, str] = {
+            row["cid"]: str(row["coverage_mode"] or "") for row in rows if row["cid"]
+        }
+        missing_by_cid: dict[str, str] = {
+            row["cid"]: str(row["missing"] or "") for row in rows if row["cid"]
+        }
+        extra_cids = [cid for cid in cids if cid not in adapter_by_cid]
+        if extra_cids:
+            for crow in db.execute(
+                "SELECT capture_id, adapter, coverage_mode, missing FROM captures "
+                "WHERE capture_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(extra_cids),),
+            ):
+                adapter_by_cid[crow["capture_id"]] = str(crow["adapter"] or "")
+                coverage_by_cid[crow["capture_id"]] = str(crow["coverage_mode"] or "")
+                missing_by_cid[crow["capture_id"]] = str(crow["missing"] or "")
         has_image_cids: set[str] = set()
         avatar_by_cid: dict[str, str] = {}
         if cids:
@@ -111,30 +182,40 @@ def browser_inbox(
         clips = []
         for row in rows:
             url = row["native_id"]
+            cid = selected_map[row["id"]].capture_id if row["id"] in selected_map else row["cid"]
             host = source_label(url, row["platform"])
             fallback = x_status_label(url) or host
-            missing_labels = capture_missing_labels(row["missing"])
-            label = "正文"
+            missing_labels = capture_missing_labels(
+                missing_by_cid.get(cid, row["missing"]) if cid else row["missing"]
+            )
+            adapter = adapter_by_cid.get(cid, "") if cid else str(row["adapter"] or "")
+            coverage_mode = (
+                coverage_by_cid.get(cid, "") if cid else str(row["coverage_mode"] or "")
+            )
+            is_video = is_video_resource(row["content_type"], row["platform"])
             if row["waiting"]:
                 label = "待补正文"
+            elif is_video:
+                label = "视频"
             elif row["content_type"] == "file":
                 label = "文件链接"
             elif row["link_only"]:
-                label = "仅链接"
+                label = "链接"
             elif "x_thread_unverified" in missing_labels:
                 label = "已补原件"
             elif "x_browser_detail" in missing_labels or "x_browser_card" in missing_labels:
-                if row["cid"] in has_image_cids:
-                    label = "已收图文"
-                else:
-                    label = "已收原帖" if "x_browser_detail" in missing_labels else "已收正文"
+                label = "图文" if cid in has_image_cids else "帖子"
             elif BROWSER_SELECTION in missing_labels:
                 label = "选段"
-            source_kind = classify_source(url, row["platform"])
+            elif adapter == "browser_clip" and coverage_mode == "metadata_only":
+                label = "链接"
+            else:
+                label = "网页正文"
+            source_kind = classify_source(url, row["platform"], row["content_type"])
             handle = extract_x_handle(url) if source_kind == "x" else None
             clips.append(
                 {
-                    "target": {"id": row["id"], "capture": row["cid"], "doc": None},
+                    "target": {"id": row["id"], "capture": cid, "doc": None},
                     "title": row["title"] or fallback,
                     "host": host,
                     "source_kind": source_kind,
@@ -144,8 +225,8 @@ def browser_inbox(
                         db=db,
                         root=cfg.library_root,
                         rid=row["id"],
-                        cid=row["cid"],
-                        avatar_rel_path=avatar_by_cid.get(row["cid"]),
+                        cid=cid,
+                        avatar_rel_path=avatar_by_cid.get(cid),
                     )
                     if source_kind == "x"
                     else None,

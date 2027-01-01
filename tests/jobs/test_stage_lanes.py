@@ -185,3 +185,34 @@ def test_desktop_stages_recovers_acquisitions_when_ai_unconfigured_and_no_index(
     stages._scan_index()
     assert len(recovered_calls) == 1
     assert ai_ran == []
+
+
+def test_runner_pause_and_drain_waits_for_capture_lane():
+    runner = JobRunner()
+    runner.start()
+    cap_started = threading.Event()
+    release_cap = threading.Event()
+    cap_done = threading.Event()
+    index_done = threading.Event()
+    try:
+        def blocking_capture():
+            cap_started.set()
+            release_cap.wait(5.0)
+            cap_done.set()
+            return {"lane": "capture"}
+
+        runner.submit_capture(blocking_capture, event={"type": "stage_scan"})
+        assert cap_started.wait(2.0)
+
+        # Index lane must remain unblocked while capture lane runs.
+        runner.submit_index(lambda: (index_done.set(), None)[1], event={"type": "stage_scan"})
+        assert index_done.wait(1.0)
+
+        assert runner.pause_and_drain(0.05) is False
+        release_cap.set()
+        assert runner.pause_and_drain(2.0) is True
+        assert cap_done.is_set()
+    finally:
+        release_cap.set()
+        runner.resume()
+        runner.stop(timeout=2.0)

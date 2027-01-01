@@ -431,6 +431,32 @@ impl Ui<'_, '_> {
                         )
                     })
                     .child(fill())
+                    .when(!item.status_label.is_empty(), |e| {
+                        let (ink, bg) = match item.status.as_str() {
+                            "working" | "running" | "queued" => (p.accent, p.wash),
+                            "failed" | "error" => (p.error, p.soft),
+                            "waiting"
+                            | "pending"
+                            | "awaiting_authorization"
+                            | "needs_content"
+                            | "needs_reparse"
+                            | "partial" => (p.amber, p.soft),
+                            _ => (p.muted, p.soft),
+                        };
+                        e.child(
+                            div()
+                                .px(px(5.5))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(rgb(bg))
+                                .text_size(px(10.5))
+                                .text_color(rgb(ink))
+                                .flex_shrink_0()
+                                .max_w(px(120.))
+                                .truncate()
+                                .child(item.status_label.clone()),
+                        )
+                    })
                     .when(
                         !self.d.sample && self.d.nav.features.vault_enabled && item.x_bookmark,
                         |e| {
@@ -448,6 +474,21 @@ impl Ui<'_, '_> {
                         },
                     )
                     .when(item.summary, |e| e.child(glyph("sparkles", 11.5, p.muted))),
+            )
+            .when(
+                !item.status_label.is_empty()
+                    && (matches!(
+                        item.status.as_str(),
+                        "working" | "waiting" | "failed" | "running" | "queued"
+                    ) || item.progress.is_some()),
+                |e| {
+                    let tone = match item.status.as_str() {
+                        "working" | "running" | "queued" => p.accent,
+                        "failed" | "error" => p.error,
+                        _ => p.amber,
+                    };
+                    e.child(self.progress_bar(item.progress, tone, 3.))
+                },
             )
     }
     fn shelf_empty(&self, filter: &Filter, source: Option<&str>) -> Div {
@@ -845,7 +886,70 @@ impl Ui<'_, '_> {
     }
     pub(super) fn activity(&self, l: &Listing<Activity>) -> Div {
         let p = self.p;
+        let active_filter = self.d.activity_filter;
+        let (active_n, completed_n, all_n) =
+            activity_filter_counts(&l.counts, l.total, active_filter);
+        let filter_pill = |id: &'static str, filter: ActivityFilter, label: String| {
+            let selected = active_filter == filter;
+            press(id, Act::SetActivityFilter(filter), self.cx)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px(px(11.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if selected { p.accent } else { p.line }))
+                .bg(rgb(if selected {
+                    if p.dark { p.wash } else { p.paper }
+                } else {
+                    p.soft
+                }))
+                .hover(move |s| s.bg(rgb(p.hover)))
+                .text_size(px(12.5))
+                .font_weight(if selected {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(if selected { p.accent } else { p.muted }))
+                .child(label)
+        };
+        let (empty_head, empty_hint) = match active_filter {
+            ActivityFilter::Active => (
+                "暂无进行中或待处理的任务",
+                "新收藏的抓取、转写和整理任务会实时显示在这里。",
+            ),
+            ActivityFilter::Completed => (
+                "暂无已完成记录",
+                "完成整理的资料会归档在这里，方便随时回看。",
+            ),
+            ActivityFilter::All => ("暂无整理记录", "新收藏的获取和摘要进度会显示在这里。"),
+        };
         self.column()
+            .child(self.list_header(all_n, "条"))
+            .child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .mb(px(14.))
+                    .child(filter_pill(
+                        "activity-filter-active",
+                        ActivityFilter::Active,
+                        format!("进行中与待处理 ({active_n})"),
+                    ))
+                    .child(filter_pill(
+                        "activity-filter-completed",
+                        ActivityFilter::Completed,
+                        format!("已完成 ({completed_n})"),
+                    ))
+                    .child(filter_pill(
+                        "activity-filter-all",
+                        ActivityFilter::All,
+                        format!("全部 ({all_n})"),
+                    )),
+            )
             .when(!l.actions.is_empty(), |e| {
                 e.child(
                     col()
@@ -859,55 +963,307 @@ impl Ui<'_, '_> {
                         ),
                 )
             })
-            .child(self.list_header(l.total, "条"))
             .when(l.items.is_empty(), |e| {
-                e.child(self.empty(
-                    "circle-check",
-                    "暂无整理记录",
-                    "新收藏的获取和摘要进度会显示在这里。",
-                ))
+                e.child(self.empty("circle-check", empty_head, empty_hint))
             })
             .children(l.items.iter().enumerate().map(|(i, item)| {
-                let tone = match item.tone.as_str() {
-                    "green" => p.good,
-                    "amber" => p.amber,
-                    "blue" => p.accent,
-                    _ => p.muted,
+                let (tone, badge_bg) = match item.tone.as_str() {
+                    "green" => (p.good, p.soft),
+                    "amber" => (p.amber, p.soft),
+                    "blue" => (p.accent, p.wash),
+                    "red" => (p.error, p.soft),
+                    _ => (p.muted, p.soft),
                 };
-                press(
-                    ("progress", i),
-                    Act::Locate(Target::latest(&item.resource_id)),
-                    self.cx,
-                )
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .flex_shrink_0()
-                .py(px(14.))
-                .px(px(8.))
-                .rounded(px(8.))
-                .hover(move |s| s.bg(rgb(p.soft)))
-                .child(
-                    div()
-                        .size(px(7.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(rgb(tone)),
-                )
-                .child(
-                    col()
-                        .flex_1()
-                        .gap(px(3.))
-                        .child(title(15., p.text).truncate().child(item.title.clone()))
-                        .child(type_size(13., p.muted).child(item.message.clone())),
-                )
-                .child(
-                    type_size(12., tone)
-                        .flex_shrink_0()
-                        .child(item.label.clone()),
-                )
-                .child(glyph("chevron-right", 14., p.hint))
+                let badge_text = if !item.stage_label.is_empty() {
+                    item.stage_label.clone()
+                } else {
+                    item.label.clone()
+                };
+                let is_active_item = matches!(
+                    item.status.as_str(),
+                    "working" | "waiting" | "running" | "queued"
+                );
+                let computed_progress = item.progress.or_else(|| {
+                    (item.stage_total > 0).then(|| item.stage_step as f32 / item.stage_total as f32)
+                });
+                let show_bar = is_active_item || computed_progress.is_some();
+                let step_note = if let Some(pct) = item.progress.filter(|v| v.is_finite()) {
+                    format!("{}%", (pct.clamp(0.0, 1.0) * 100.0).round() as u32)
+                } else if item.stage_total > 0 {
+                    format!("步骤 {}/{}", item.stage_step, item.stage_total)
+                } else {
+                    String::new()
+                };
+                let row_target = Target {
+                    id: item.resource_id.clone(),
+                    capture: item.capture_id.clone(),
+                    doc: None,
+                };
+                let cta = if self.d.sample {
+                    None
+                } else {
+                    activity_action_spec(&item.action_kind, &item.retry_stage).map(
+                        |(label, primary)| {
+                            let act = match activity_retry_command(item) {
+                                Some((op, payload)) => Act::Command(op, payload),
+                                None => match item.action_kind.as_str() {
+                                    "start_local_transcription" => Act::StartLocalTranscription(
+                                        item.resource_id.clone(),
+                                        item.capture_id.clone(),
+                                    ),
+                                    "reparse_video" => Act::ReparseVideo(item.resource_id.clone()),
+                                    "configure" => Act::OpenSettings(AiTab::Transcription),
+                                    _ => Act::Locate(row_target.clone()),
+                                },
+                            };
+                            (label, primary, act)
+                        },
+                    )
+                };
+                press(("progress", i), Act::Locate(row_target), self.cx)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .flex_shrink_0()
+                    .w_full()
+                    .py(px(12.))
+                    .px(px(12.))
+                    .mb(px(6.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .bg(rgb(p.paper))
+                    .hover(move |s| s.bg(rgb(p.soft)))
+                    .child(
+                        div()
+                            .size(px(7.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(tone)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(5.))
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(8.))
+                                    .child(
+                                        title(14.5, p.text)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(item.title.clone()),
+                                    )
+                                    .when(!badge_text.is_empty(), |r| {
+                                        r.child(self.pill(badge_text, tone, badge_bg))
+                                    }),
+                            )
+                            .when(!item.message.is_empty(), |c| {
+                                c.child(
+                                    type_size(12.5, p.muted)
+                                        .w_full()
+                                        .line_clamp(2)
+                                        .child(item.message.clone()),
+                                )
+                            })
+                            .when(show_bar, |c| {
+                                c.child(
+                                    row()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(8.))
+                                        .child(fill().child(self.progress_bar(
+                                            computed_progress,
+                                            tone,
+                                            3.,
+                                        )))
+                                        .when(!step_note.is_empty(), |r| {
+                                            r.child(
+                                                type_size(11., p.hint)
+                                                    .flex_shrink_0()
+                                                    .child(step_note),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .when_some(cta, |r, (label, primary, act)| {
+                        r.child(self.button(("activity-cta", i), label, act, primary))
+                    })
+                    .when(
+                        self.d.sample
+                            || activity_action_spec(&item.action_kind, &item.retry_stage).is_none(),
+                        |r| r.child(glyph("chevron-right", 14., p.hint)),
+                    )
             }))
             .child(self.pages(l, Route::Activity))
+    }
+}
+
+pub(crate) fn activity_filter_counts(
+    counts: &ActivityCounts,
+    total: usize,
+    active_filter: ActivityFilter,
+) -> (usize, usize, usize) {
+    if counts.all == 0 && counts.active == 0 && counts.completed == 0 && total > 0 {
+        match active_filter {
+            ActivityFilter::Active => (total, 0, total),
+            ActivityFilter::Completed => (0, total, total),
+            ActivityFilter::All => (0, 0, total),
+        }
+    } else {
+        (counts.active, counts.completed, counts.all)
+    }
+}
+
+pub(crate) fn activity_action_spec(
+    action_kind: &str,
+    retry_stage: &str,
+) -> Option<(&'static str, bool)> {
+    match action_kind {
+        "start_local_transcription" => Some(("开始本地转写", true)),
+        "reparse_video" => Some(("重新解析", false)),
+        "configure" => Some(("检查转写设置", false)),
+        "retry_stage" | "retry" if !retry_stage.trim().is_empty() => Some(("重试", false)),
+        "confirm" => Some(("去确认", true)),
+        _ => None,
+    }
+}
+
+pub(crate) fn activity_retry_command(item: &Activity) -> Option<(&'static str, serde_json::Value)> {
+    let stage = item.retry_stage.trim();
+    match item.action_kind.as_str() {
+        "retry_stage" if !stage.is_empty() => Some((
+            "retry_stage",
+            json!({
+                "rid": item.resource_id,
+                "stage": stage,
+                "capture": item.capture_id,
+            }),
+        )),
+        "retry" if stage == "capture" => {
+            Some(("retry", json!({"rid": item.resource_id, "refetch": true})))
+        }
+        "retry" if !stage.is_empty() => Some((
+            "retry_stage",
+            json!({
+                "rid": item.resource_id,
+                "stage": stage,
+                "capture": item.capture_id,
+            }),
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Activity, ActivityCounts, ActivityFilter, activity_action_spec, activity_filter_counts,
+        activity_retry_command, json,
+    };
+
+    #[test]
+    fn activity_filter_counts_fall_back_when_counts_absent() {
+        let empty = ActivityCounts::default();
+        assert_eq!(
+            activity_filter_counts(&empty, 3, ActivityFilter::Active),
+            (3, 0, 3)
+        );
+        assert_eq!(
+            activity_filter_counts(&empty, 2, ActivityFilter::Completed),
+            (0, 2, 2)
+        );
+        let populated = ActivityCounts {
+            active: 2,
+            completed: 5,
+            all: 7,
+        };
+        assert_eq!(
+            activity_filter_counts(&populated, 2, ActivityFilter::Active),
+            (2, 5, 7)
+        );
+    }
+
+    #[test]
+    fn activity_action_spec_maps_known_kinds() {
+        assert_eq!(
+            activity_action_spec("start_local_transcription", ""),
+            Some(("开始本地转写", true))
+        );
+        assert_eq!(
+            activity_action_spec("reparse_video", ""),
+            Some(("重新解析", false))
+        );
+        assert_eq!(
+            activity_action_spec("configure", ""),
+            Some(("检查转写设置", false))
+        );
+        assert_eq!(
+            activity_action_spec("retry_stage", "index"),
+            Some(("重试", false))
+        );
+        assert_eq!(activity_action_spec("retry_stage", ""), None);
+        assert_eq!(activity_action_spec("retry", ""), None);
+        assert_eq!(
+            activity_action_spec("retry", "capture"),
+            Some(("重试", false))
+        );
+        assert_eq!(activity_action_spec("confirm", ""), Some(("去确认", true)));
+        assert_eq!(activity_action_spec("", ""), None);
+    }
+
+    #[test]
+    fn activity_retry_command_never_refetches_non_capture_stages() {
+        let make = |action_kind: &str, retry_stage: &str| Activity {
+            resource_id: "r1".into(),
+            title: "Item".into(),
+            message: String::new(),
+            label: String::new(),
+            tone: "red".into(),
+            status: "failed".into(),
+            stage_step: 0,
+            stage_total: 0,
+            progress: None,
+            stage_label: String::new(),
+            action_kind: action_kind.into(),
+            retry_stage: retry_stage.into(),
+            capture_id: Some("c1".into()),
+        };
+
+        for stage in ["index", "summarize", "translate"] {
+            let (op, args) = activity_retry_command(&make("retry_stage", stage)).expect("cmd");
+            assert_eq!(op, "retry_stage");
+            assert_eq!(args, json!({"rid": "r1", "stage": stage, "capture": "c1"}));
+            assert!(args.get("refetch").is_none());
+
+            // Defensive check even if an older payload sends action_kind="retry" with a non-capture stage.
+            let (op2, args2) = activity_retry_command(&make("retry", stage)).expect("cmd");
+            assert_eq!(op2, "retry_stage");
+            assert!(args2.get("refetch").is_none());
+        }
+
+        // Empty retry_stage must never silently turn into refetch: true.
+        assert!(activity_retry_command(&make("retry_stage", "")).is_none());
+        assert!(activity_retry_command(&make("retry", "")).is_none());
+        assert!(activity_retry_command(&make("configure", "")).is_none());
+        assert!(activity_retry_command(&make("configure", "capture")).is_none());
+
+        let (cap_op, cap_args) =
+            activity_retry_command(&make("retry", "capture")).expect("capture retry");
+        assert_eq!(cap_op, "retry");
+        assert_eq!(cap_args, json!({"rid": "r1", "refetch": true}));
+
+        let (cap_stage_op, cap_stage_args) =
+            activity_retry_command(&make("retry_stage", "capture")).expect("capture stage retry");
+        assert_eq!(cap_stage_op, "retry_stage");
+        assert_eq!(
+            cap_stage_args,
+            json!({"rid": "r1", "stage": "capture", "capture": "c1"})
+        );
     }
 }

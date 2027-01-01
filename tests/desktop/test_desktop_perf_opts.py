@@ -108,8 +108,9 @@ def test_activity_skips_image_admission(tmp_path):
             "siftark.service.image_admission.capture_display_images",
             side_effect=AssertionError("activity must not query display images"),
         ):
-            res = views.activity(w, page=1)
+            res = views.activity(w, page=1, filter="all")
         assert res["total"] == 1
+        assert res["counts"] == {"active": 0, "completed": 1, "all": 1}
         assert res["items"][0]["resource_id"] == rid
         with w.service.catalog_connection() as db:
             with patch(
@@ -412,7 +413,7 @@ def test_browser_inbox_batches_artifact_queries(tmp_path):
         with patch.object(w.service, "catalog_connection", wrapped_conn):
             inbox = browser.browser_inbox(w, section="all", page=1)
         assert inbox["list"]["total"] == 4
-        assert all(item["label"] == "已收图文" for item in inbox["list"]["items"])
+        assert all(item["label"] == "图文" for item in inbox["list"]["items"])
         assert artifact_queries == 1
     finally:
         w.close()

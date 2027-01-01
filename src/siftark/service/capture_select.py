@@ -77,16 +77,34 @@ WHERE a.capture_id = ?
 ORDER BY CASE a.kind WHEN 'source_text' THEN 0 ELSE 1 END, a.created_at, a.artifact_id
 """
 
-#: 资源的 capture 候选（倒序=最新在前）
+#: 资源的 capture 候选（倒序=最新在前；adapter/coverage_mode 供视频分层）
 _CAPTURES_SQL = """
-SELECT capture_id, resource_id FROM captures
-WHERE resource_id IN (SELECT value FROM json_each(?))
-ORDER BY captured_at DESC, capture_id DESC
+SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode,
+       r.content_type, r.platform
+FROM captures c
+JOIN resources r ON r.resource_id = c.resource_id
+WHERE c.resource_id IN (SELECT value FROM json_each(?))
+ORDER BY c.captured_at DESC, c.capture_id DESC
 """
 
 #: 显式归属校验
 _BELONGS_SQL = """
-SELECT capture_id, resource_id FROM captures WHERE capture_id = ? AND resource_id = ?
+SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode,
+       r.content_type, r.platform
+FROM captures c
+JOIN resources r ON r.resource_id = c.resource_id
+WHERE c.capture_id = ? AND c.resource_id = ?
+"""
+
+_LEGACY_BROWSER_ADAPTERS = frozenset({"browser_page", "browser_clip"})
+_TRANSCRIPT_ARTIFACT_SQL = """
+SELECT a.kind, a.path FROM artifacts a
+WHERE a.capture_id = ?
+  AND a.kind IN ('transcript_readable', 'transcript_raw', 'subtitle_raw')
+ORDER BY CASE a.kind
+    WHEN 'transcript_readable' THEN 0
+    WHEN 'transcript_raw' THEN 1
+    ELSE 2 END, a.created_at, a.artifact_id
 """
 
 
@@ -122,26 +140,127 @@ def resolve_artifact_path(library_root: Path, resource_id: str, rel_path: str) -
     return resolved
 
 
+def _video_platform_ids() -> frozenset[str]:
+    from siftark.plugins import iter_platform_plugins
+
+    return frozenset({"youtube"}) | frozenset(
+        p.id for p in iter_platform_plugins() if p.is_video
+    )
+
+
+def _is_video_row(row: sqlite3.Row, video_platforms: frozenset[str]) -> bool:
+    ctype = row["content_type"] if "content_type" in row.keys() else None  # noqa: SIM118
+    platform = row["platform"] if "platform" in row.keys() else None  # noqa: SIM118
+    if ctype == "video":
+        return True
+    return ctype in (None, "", "unknown") and platform in video_platforms
+
+
+def _has_verified_artifact(
+    conn: sqlite3.Connection, library_root: Path, rid: str, cid: str, sql: str
+) -> bool:
+    for artifact in conn.execute(sql, (cid,)):
+        try:
+            path = resolve_artifact_path(library_root, rid, artifact["path"])
+        except ValueError:
+            continue
+        if path.is_file():
+            return True
+    return False
+
+
+_TRANSCRIPT_SPAN_SQL = """
+SELECT DISTINCT capture_id FROM documents
+WHERE capture_id IN (SELECT value FROM json_each(:versions))
+AND origin IN ('manual_subtitle', 'ai_subtitle', 'asr')
+AND (
+  REPLACE(REPLACE(REPLACE(REPLACE(text, ' ', ''), CHAR(10), ''),
+  CHAR(13), ''), CHAR(9), '') <> ''
+)
+LIMIT :count
+"""
+
+
 def _choose(
     conn: sqlite3.Connection, rows: list[sqlite3.Row], library_root: Path
 ) -> dict[str, SelectedCapture]:
     if not rows:
         return {}
     # Evaluate body presence once per page. No persistent cache or schema changes.
+    versions_json = json.dumps([r["capture_id"] for r in rows])
     spans = {
         row["capture_id"]
         for row in conn.execute(
             _READABLE_SQL,
             {
-                "versions": json.dumps([r["capture_id"] for r in rows]),
+                "versions": versions_json,
                 "excluded": json.dumps(sorted(NON_SOURCE_ORIGINS)),
                 "count": len(rows),
             },
         )
     }
+    video_platforms = _video_platform_ids()
+    has_video_rows = any(_is_video_row(r, video_platforms) for r in rows)
+    tx_spans: set[str] = (
+        {
+            row["capture_id"]
+            for row in conn.execute(
+                _TRANSCRIPT_SPAN_SQL,
+                {"versions": versions_json, "count": len(rows)},
+            )
+        }
+        if has_video_rows
+        else set()
+    )
     selected: dict[str, SelectedCapture] = {}
-    for row in rows:  # Newest first, retain the first of each tier.
+    selected_rank: dict[str, int] = {}
+
+    for row in rows:  # Newest first within each rank.
         rid, cid = row["resource_id"], row["capture_id"]
+        adapter = str(row["adapter"] or "") if "adapter" in row.keys() else ""  # noqa: SIM118
+        if _is_video_row(row, video_platforms):
+            is_legacy = adapter in _LEGACY_BROWSER_ADAPTERS
+            # S3: Real subtitle/ASR transcript evidence always outranks metadata_only
+            # regardless of adapter. Rank:
+            # 1=standard video + spans OR verified subtitle/ASR transcript spans,
+            # 2=verified transcript artifact,
+            # 3=standard video metadata_only (incl. cover-only),
+            # 4=legacy browser text/selection (non-transcript),
+            # 5=legacy browser link stub.
+            best_rank = selected_rank.get(rid, 99)
+            if best_rank == 1:
+                continue
+            if cid in tx_spans:
+                rank, sel = 1, SelectedCapture(cid, rid, 1, True)
+            elif not is_legacy:
+                if cid in spans:
+                    rank, sel = 1, SelectedCapture(cid, rid, 1, True)
+                elif best_rank > 2 and _has_verified_artifact(
+                    conn, library_root, rid, cid, _TRANSCRIPT_ARTIFACT_SQL
+                ):
+                    rank, sel = 2, SelectedCapture(cid, rid, 2, True)
+                elif best_rank > 3:
+                    rank, sel = 3, SelectedCapture(cid, rid, 3, False)
+                else:
+                    continue
+            else:
+                if best_rank > 2 and _has_verified_artifact(
+                    conn, library_root, rid, cid, _TRANSCRIPT_ARTIFACT_SQL
+                ):
+                    rank, sel = 2, SelectedCapture(cid, rid, 2, True)
+                elif best_rank <= 4:
+                    continue
+                elif cid in spans:
+                    rank, sel = 4, SelectedCapture(cid, rid, 1, True)
+                elif _has_verified_artifact(conn, library_root, rid, cid, _BODY_ARTIFACT_SQL):
+                    rank, sel = 4, SelectedCapture(cid, rid, 2, True)
+                else:
+                    rank, sel = 5, SelectedCapture(cid, rid, 3, False)
+            if rank < best_rank:
+                selected[rid] = sel
+                selected_rank[rid] = rank
+            continue
+
         best = selected.get(rid)
         if best and best.tier == 1:
             continue
@@ -150,17 +269,10 @@ def _choose(
             continue
         if best and best.tier == 2:
             continue
-        for artifact in conn.execute(_BODY_ARTIFACT_SQL, (cid,)):
-            try:
-                path = resolve_artifact_path(library_root, rid, artifact["path"])
-            except ValueError:
-                continue
-            if path.is_file():
-                selected[rid] = SelectedCapture(cid, rid, 2, True)
-                break
-        else:
-            if not best:
-                selected[rid] = SelectedCapture(cid, rid, 3, False)
+        if _has_verified_artifact(conn, library_root, rid, cid, _BODY_ARTIFACT_SQL):
+            selected[rid] = SelectedCapture(cid, rid, 2, True)
+        elif not best:
+            selected[rid] = SelectedCapture(cid, rid, 3, False)
     return selected
 
 

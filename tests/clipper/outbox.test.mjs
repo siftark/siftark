@@ -479,7 +479,8 @@ test("persistent connectNative port reuses connection, caches capabilities per l
     await send({kind: "bookmark", url: url(962), snapshot: makeSnap(962), ticket});
     await drain(true);
     assert.equal(ports.length, 1);
-    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "save", "save"]);
+    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "capabilities", "save", "save"]);
+    assert.equal(ports[0].sent[1].target, "v4_receipt");
     assert.equal(local.queue.length, 0);
 
     // Remote disconnect clears cached capabilities immediately; next packet reconnects and re-probes.
@@ -487,10 +488,11 @@ test("persistent connectNative port reuses connection, caches capabilities per l
     await send({kind: "bookmark", url: url(963), snapshot: makeSnap(963), ticket});
     await drain(true);
     assert.equal(ports.length, 2);
-    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "capabilities", "save"]);
+    assert.equal(ports[1].sent[1].target, "v4_receipt");
     assert.equal(local.queue.length, 0);
-    ports[1].simulateRemoteDisconnect();
   } finally {
+    for (const p of ports) p.simulateRemoteDisconnect();
     if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
     else globalThis.chrome.runtime.connectNative = prevConnect;
     globalThis.chrome.runtime.sendNativeMessage = prevSend;
@@ -526,8 +528,9 @@ test("connectNative port falls back to sendNativeMessage when unavailable and cl
     ]);
     await drain(true);
     assert.equal(ports.length, 1);
-    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "save"]);
-    const idleTimer = scheduled.findLast(t => !t.cleared);
+    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "capabilities", "save"]);
+    assert.equal(ports[0].sent[1].target, "v4_receipt");
+    const idleTimer = scheduled.findLast(t => !t.cleared && t.ms === 15_000);
     assert.ok(idleTimer);
     assert.equal(idleTimer.ms, 15_000);
     idleTimer.fn();
@@ -538,9 +541,10 @@ test("connectNative port falls back to sendNativeMessage when unavailable and cl
     ]);
     await drain(true);
     assert.equal(ports.length, 2);
-    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
-    ports[1].simulateRemoteDisconnect();
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "capabilities", "save"]);
+    assert.equal(ports[1].sent[1].target, "v4_receipt");
   } finally {
+    for (const p of ports) p.simulateRemoteDisconnect();
     globalThis.setTimeout = prevSetTimeout;
     globalThis.clearTimeout = prevClearTimeout;
     if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
@@ -579,11 +583,11 @@ test("retry reply closes port, clears cached capabilities, keeps queue durable, 
 
     await drain(true);
     assert.equal(ports.length, 2);
-    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "capabilities", "save"]);
     assert.equal(local.queue.length, 0);
     assert.equal(local.last.status, "saved");
-    ports[1].simulateRemoteDisconnect();
   } finally {
+    for (const p of ports) p.simulateRemoteDisconnect();
     if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
     else globalThis.chrome.runtime.connectNative = prevConnect;
   }
@@ -602,6 +606,17 @@ test("plain v1 clip after retry performs ping handshake and stays queued when fr
       throw new Error("save must not be sent after blocked handshake");
     }
     if (message.op === "ping") return {v: 1, status: "ready"};
+    if (message.op === "capabilities") return {v: 1, status: "v4_receipt"};
+    if (message.op === "save" && message.v === 4) {
+      return {
+        v: 4,
+        status: "saved",
+        saved_as: message.mode === "selection" ? "selection" : "link",
+        queued_capture: false,
+        images_saved: 0,
+        images_failed: 0,
+      };
+    }
     return {v: 1, status: "saved"};
   });
   const trackedConnect = host => {
@@ -629,11 +644,12 @@ test("plain v1 clip after retry performs ping handshake and stays queued when fr
 
     await drain(true);
     assert.equal(ports.length, 3);
-    assert.deepEqual(ports[2].sent.map(m => m.op), ["ping", "save"]);
+    assert.deepEqual(ports[2].sent.map(m => m.op), ["ping", "capabilities", "save"]);
+    assert.equal(ports[2].sent[1].target, "v4_receipt");
     assert.equal(local.queue.length, 0);
     assert.equal(local.last.status, "saved");
-    ports[2].simulateRemoteDisconnect();
   } finally {
+    for (const p of ports) p.simulateRemoteDisconnect();
     if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
     else globalThis.chrome.runtime.connectNative = prevConnect;
   }

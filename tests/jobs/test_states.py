@@ -105,6 +105,7 @@ class TestErrorCategories:
                 "policy_refused",
                 "asr_failed",
                 "vision_failed",
+                "ytdlp_missing",
                 "internal_error",
                 "budget_exceeded", "tool_budget", "evidence_unverified", "output_truncated",
                 "input_limit", "input_budget", "context_limit", "timeout", "upstream_error",

@@ -1,5 +1,5 @@
 import "./posts.js";
-import {canonicalizeWithCollectors, extraUnsafeKeys} from "./collectors.js";
+import {canonicalizeWithCollectors, cleanTitleWithCollectors, extraUnsafeKeys} from "./collectors.js";
 
 const coreUnsafeKeys = [
   "authorization", "api[-_]?key", "access[-_]?key", "access[-_]?token",
@@ -167,6 +167,10 @@ export function canonicalizeClipUrl(input) {
   return canonicalizeWithCollectors(input);
 }
 
+const volatileQueryKeys = new Set([
+  "t", "time_continue", "start", "start_time", "timestamp", "playback_time",
+]);
+
 export function samePageUrl(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
   const ca = canonicalizeClipUrl(a);
@@ -178,9 +182,11 @@ export function samePageUrl(a, b) {
     ua.hash = "";
     ub.hash = "";
     const normPath = p => p.replace(/\/+$/, "") || "/";
-    const normQuery = params => [...params.entries()].sort((x, y) =>
-      x[0] === y[0] ? x[1].localeCompare(y[1]) : x[0].localeCompare(y[0])
-    ).map(([k, v]) => `${k}=${v}`).join("&");
+    const normQuery = params => [...params.entries()]
+      .filter(([k]) => !volatileQueryKeys.has(k.toLowerCase()))
+      .sort((x, y) => x[0] === y[0] ? x[1].localeCompare(y[1]) : x[0].localeCompare(y[0]))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("&");
     return ua.origin === ub.origin &&
       normPath(ua.pathname) === normPath(ub.pathname) &&
       normQuery(ua.searchParams) === normQuery(ub.searchParams);
@@ -538,7 +544,10 @@ function richPagePayload(item) {
     });
   }
   const hasContent =
-    cleanBlocks.some(b => b.type !== "figure") || cleanMedia.length > 0 || cleanComments.length > 0;
+    cleanBlocks.some(b => b.type !== "figure") ||
+    cleanMedia.length > 0 ||
+    cleanComments.length > 0 ||
+    (item.has_video === true && Boolean(title));
   if (!hasContent) return {error: "empty"};
   const packet = {
     v: 3,
@@ -581,9 +590,63 @@ function richPagePayload(item) {
   return {packet};
 }
 
+const deliveryIdRe = /^[A-Za-z0-9_-]{8,64}$/;
+
+function safeHttpsCoverUrl(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || !allowedUrl(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    const port = parsed.port || "";
+    if (parsed.protocol !== "https:" || (port && port !== "443") || host.startsWith("[")) {
+      return "";
+    }
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+function videoIngestPayload(item) {
+  const cleanUrl = canonicalizeClipUrl(item?.url);
+  const rawTitle = item?.title ?? "";
+  const note = item?.note ?? "";
+  const tags = Array.isArray(item?.tags) ? item.tags : [];
+  if (!allowedUrl(cleanUrl) || typeof rawTitle !== "string" || rawTitle.length > 300 ||
+      typeof note !== "string" || note.length > 2000 ||
+      hasUnsafe(rawTitle) || hasUnsafe(note)) {
+    return {error: "blocked"};
+  }
+  if (tags.length > 5 || tags.some(tag => typeof tag !== "string" || !tag || tag.length > 40 || hasUnsafe(tag))) {
+    return {error: "tags"};
+  }
+  const title = cleanTitleWithCollectors(rawTitle, cleanUrl);
+  const rawId = typeof item?.delivery_id === "string" ? item.delivery_id.trim() : "";
+  const delivery_id = deliveryIdRe.test(rawId) ? rawId : crypto.randomUUID();
+  const cover_preview_url = safeHttpsCoverUrl(item?.cover_preview_url);
+  const packet = {
+    v: 4,
+    op: "save",
+    mode: "video_ingest",
+    delivery_id,
+    url: cleanUrl,
+    title,
+    ...(cover_preview_url ? {cover_preview_url} : {}),
+    note,
+    tags,
+  };
+  if (new TextEncoder().encode(JSON.stringify(packet)).length > maxBytes) {
+    return {error: "too_long"};
+  }
+  return {packet};
+}
+
 export function payload(item) {
   if (item?.mode === "bookmark_rich" || item?.mode === "post_rich") return richPayload(item);
   if (item?.mode === "page_rich") return richPagePayload(item);
+  if (item?.mode === "video_ingest") return videoIngestPayload(item);
   const {mode, title = "", text = "", note = "", tags = []} = item;
   const url = canonicalizeClipUrl(item?.url);
   if (!["link", "page", "selection", "post", "bookmark", "post_visible", "bookmark_visible"].includes(mode) ||

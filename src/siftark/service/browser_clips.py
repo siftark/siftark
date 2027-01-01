@@ -31,7 +31,7 @@ from siftark.contracts.records import (
     BROWSER_SELECTION,
     X_TEXT_ONLY,
 )
-from siftark.export.public_text import contains_credentials
+from siftark.export.public_text import contains_credentials, url_has_credentials
 from siftark.extract.result import (
     ExtractResult,
     RawBlock,
@@ -52,6 +52,7 @@ from siftark.service.browser_records import BOOKMARKS, POSTS
 from siftark.service.browser_records import CLIP_TAG as CLIP_TAG
 from siftark.service.browser_records import Clip as Clip
 from siftark.service.browser_records import RichXClip as RichXClip
+from siftark.service.capture_journal import capture_publish_lock
 from siftark.service.capture_select import select_captures
 from siftark.service.config import LibraryConfig
 from siftark.service.image_admission import (
@@ -233,6 +234,15 @@ def _save(
     rid = existing["resource_id"] if existing else new_ulid()
     is_file = is_file_link_url(source)
     if not existing:
+        from siftark.service.resource_state import is_video_resource
+
+        hint = identity.identity.extra.get("content_type_hint")
+        if is_file:
+            ctype = "file"
+        elif is_video_resource(None, identity.identity.platform) and hint != "images":
+            ctype = "video"
+        else:
+            ctype = "unknown"
         db.execute(
             """INSERT INTO resources
                (resource_id,platform,native_id,part_id,content_type,save_intent)
@@ -240,7 +250,7 @@ def _save(
             (
                 rid,
                 *identity.identity.dedup_key(),
-                "file" if is_file else "unknown",
+                ctype,
                 "file_register" if is_file else None,
             ),
         )
@@ -341,6 +351,28 @@ def save_clip(
                     platform="web", native_id=clean_short, part_id=None, extra={}
                 ),
             )
+    except IdentityError:
+        if (
+            clip.mode != "link"
+            or not public_link(raw_url)
+            or contains_credentials(raw_url)
+            or url_has_credentials(raw_url)
+        ):
+            raise
+        clean_link = strip_tracking_params(_strip_xsec_params(raw_url)).split("#", 1)[0]
+        if (
+            not public_link(clean_link)
+            or contains_credentials(clean_link)
+            or url_has_credentials(clean_link)
+        ):
+            raise
+        identity = UrlIdentity(
+            submitted_url=clean_link,
+            resolved_page_url=None,
+            identity=CanonicalIdentity(
+                platform="web", native_id=clean_link, part_id=None, extra={}
+            ),
+        )
     key = identity.identity
     if key.platform == "web":
         source = key.native_id
@@ -391,7 +423,11 @@ def save_clip(
                     post = None
         # Network work never holds a writer lock. Re-check all identities under
         # the lock before creating any resource, capture, tag or annotation.
-        with browser_write_window(cfg.library_root, timeout=3), db:
+        with (
+            browser_write_window(cfg.library_root, timeout=3),
+            capture_publish_lock(cfg.library_root, timeout=10.0),
+            db,
+        ):
             db.execute("BEGIN IMMEDIATE")
             return _save(db, cfg, clip, identity, source, post)
 
@@ -898,7 +934,11 @@ def _store_rich_x(
 
 
 def save_rich_x_clip(
-    cfg: LibraryConfig, clip: RichXClip, *, transport: httpx.BaseTransport | None = None
+    cfg: LibraryConfig,
+    clip: RichXClip,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    receipt_out: dict[str, object] | None = None,
 ) -> str:
     """Save a v2 structured X post with isolated comments and verified static media."""
     policy = load_policy(cfg.policy_path)
@@ -957,11 +997,22 @@ def save_rich_x_clip(
             r.status == "saved" and r.data is not None and r.candidate.role != "avatar"
             for r in media_results
         )
+        if receipt_out is not None:
+            receipt_out["images_saved"] = sum(
+                1 for r in media_results if r.status == "saved" and r.candidate.role != "avatar"
+            )
+            receipt_out["images_failed"] = sum(
+                1 for r in media_results if r.status != "saved" and r.candidate.role != "avatar"
+            )
+            receipt_out["queued_capture"] = False
         effective_content = (
             text_present or saved_non_avatar or (not should_download and has_content)
         )
 
-        with browser_write_window(cfg.library_root, timeout=3):
+        with (
+            browser_write_window(cfg.library_root, timeout=3),
+            capture_publish_lock(cfg.library_root, timeout=10.0),
+        ):
             db.execute("BEGIN IMMEDIATE")
             committed = False
             try:

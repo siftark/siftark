@@ -169,10 +169,21 @@ class TestSubprocessFailures:
         assert excinfo.value.reason == "ytdlp_missing"
 
     def test_binary_not_on_path_raises_ytdlp_missing(self, monkeypatch):
-        monkeypatch.setattr(runner_mod.shutil, "which", lambda _n: None)
+        monkeypatch.setattr(runner_mod, "find_ytdlp", lambda: None)
         with pytest.raises(YtDlpCallError) as excinfo:
             YtDlpRunner()
         assert excinfo.value.reason == "ytdlp_missing"
+
+    def test_find_ytdlp_respects_explicit_env_and_fallback(self, monkeypatch, tmp_path):
+        from siftark.adapters.ytdlp_output import find_ytdlp
+
+        fake_bin = tmp_path / "yt-dlp"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        assert find_ytdlp(fake_bin) == str(fake_bin)
+        assert find_ytdlp(tmp_path / "nonexistent") is None
+        monkeypatch.setenv("SIFTARK_YTDLP_BIN", str(fake_bin))
+        assert find_ytdlp() == str(fake_bin)
 
     def test_nonzero_exit_message_is_sanitized(self, monkeypatch):
         """stderr 原文（可能含任意上游内容）不透传进异常消息。"""

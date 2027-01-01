@@ -43,6 +43,7 @@ __all__ = [
     "maybe_enqueue_auto_transcription",
     "reject_action",
     "request_transcription_action",
+    "start_local_transcription",
 ]
 
 _CANCEL_CALLERS = frozenset({"desktop", "desktop_human", "cli"})
@@ -554,3 +555,270 @@ def _maybe_enqueue_auto_transcription_locked(
             if conn.in_transaction:
                 conn.rollback()
             raise
+
+
+def start_local_transcription(
+    service: Any,
+    resource_id: str,
+    capture_id: str | None = None,
+    *,
+    ctx: InteractionContext | None = None,
+    keep_audio: bool = False,
+    on_kick: Any = None,
+    probe_transport: Any = None,
+) -> dict[str, Any]:
+    """One-click trusted local transcription when loopback ASR is verified ready.
+
+    Only creates/reuses the action request, single-click human grant, and unique
+    ASR job when ``is_local_asr_ready(service.policy, probe_provider=True)``
+    succeeds (loopback endpoint + configured model + non-401/403 2xx probe).
+    Non-local or unverified endpoints return ``requires_confirmation=True``
+    without granting permissions so callers keep the 2-step confirmation flow.
+    """
+    from siftark.asr.destination import is_local_asr_ready
+    from siftark.service.resource_state import is_video_resource, supports_local_asr
+
+    if ctx is None or not ctx.is_trusted_human:
+        raise PermissionError("只有可信桌面点击才能发起一键本地转写。")
+
+    readiness = is_local_asr_ready(
+        service.policy, probe_provider=True, transport=probe_transport
+    )
+    if not readiness["ready"]:
+        return {
+            "ok": False,
+            "status": (
+                "requires_confirmation"
+                if readiness.get("endpoint_mode") == "remote"
+                else "not_ready"
+            ),
+            "requires_confirmation": True,
+            "reason": readiness.get("reason", "not_ready"),
+            "message": readiness.get("message", "本地转写服务尚未就绪。"),
+            "provider_readiness": readiness,
+        }
+
+    fp = str(readiness.get("endpoint_fingerprint") or "")
+    kicked = False
+    with service.catalog_connection() as conn:
+        state = inspect_resource_state(
+            conn,
+            service.cfg.library_root,
+            service.policy,
+            resource_id=resource_id,
+            capture_id=capture_id,
+            probe_provider=False,
+        )
+        target_cid = state.get("capture_id")
+        if not target_cid:
+            return {
+                "ok": False,
+                "status": "missing_capture",
+                "requires_confirmation": False,
+                "message": "尚未保存该视频的采集记录。",
+            }
+        if not is_video_resource(state.get("content_type"), state.get("platform")):
+            return {
+                "ok": False,
+                "status": "not_video",
+                "requires_confirmation": False,
+                "message": "这条收藏不是视频，不需要音频转写。",
+            }
+        if not supports_local_asr(state.get("platform")):
+            return {
+                "ok": False,
+                "status": "unsupported_platform",
+                "requires_confirmation": False,
+                "message": "该平台暂不支持自动下载音频，可导入字幕或本地媒体文件。",
+            }
+
+        queue = JobQueue(conn, PolicyEngine(service.policy))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing_row = conn.execute(
+                "SELECT * FROM action_requests "
+                "WHERE action_kind=? AND resource_id=? AND capture_id=? "
+                "AND state IN ('pending_confirmation','confirmed','queued','running') "
+                "ORDER BY created_at DESC, action_id DESC LIMIT 1",
+                (ACTION_TRANSCRIBE, resource_id, target_cid),
+            ).fetchone()
+            if existing_row is not None:
+                existing_row = _expire_stale_if_needed(conn, existing_row)
+            if existing_row is not None and existing_row["state"] in (
+                "confirmed",
+                "queued",
+                "running",
+            ):
+                conn.commit()
+                result = {
+                    "ok": True,
+                    "status": "already_queued",
+                    "action_id": existing_row["action_id"],
+                    "execution_job_id": existing_row["execution_job_id"],
+                    "resource_id": resource_id,
+                    "capture_id": target_cid,
+                    "state": existing_row["state"],
+                }
+                kicked = True
+            else:
+                from siftark.summarize.llm import is_local_loopback_llm
+
+                allow_cloud_summary = bool(service.policy.permissions_default.cloud_processing)
+                local_llm_summary = is_local_loopback_llm(service.policy)
+                auto_summary_scope = (
+                    "cloud"
+                    if allow_cloud_summary
+                    else "local"
+                    if local_llm_summary
+                    else "none"
+                )
+                snapshot_json = json.dumps(
+                    {
+                        "asr": True,
+                        "vision": False,
+                        "cloud_processing": allow_cloud_summary,
+                        KEEP_MEDIA_KEY: {
+                            "keep_audio": bool(keep_audio),
+                            "keep_video": False,
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                stamp = utc_now_iso()
+                source_job_id = (state.get("transcription") or {}).get("source_job_id")
+                policy_rev = str(service.policy.auto_transcription.consent_revision)
+                safe_nid = sanitize_external_native_id(state["native_id"])
+                safe_title = sanitize_text_urls(state["title"]) or safe_nid or ""
+                if auto_summary_scope == "cloud":
+                    summary_copy = (
+                        f"本机转写：《{safe_title}》（完成后将自动生成摘要，默认不长期保留音频）"
+                    )
+                elif auto_summary_scope == "local":
+                    summary_copy = (
+                        f"本机转写：《{safe_title}》（完成后仅在本机生成摘要，默认不长期保留音频）"
+                    )
+                else:
+                    summary_copy = (
+                        f"本机转写：《{safe_title}》"
+                        "（仅本地转写与建索引，不自动发给云端摘要模型，默认不长期保留音频）"
+                    )
+                if existing_row is not None and existing_row["state"] == "pending_confirmation":
+                    action_id = existing_row["action_id"]
+                    params = json.loads(existing_row["params_json"] or "{}")
+                    source_job_id = existing_row["source_job_id"] or source_job_id
+                    if params.get("auto_summary_scope") != "cloud":
+                        allow_cloud_summary = False
+                        snapshot_json = json.dumps(
+                            {
+                                "asr": True,
+                                "vision": False,
+                                "cloud_processing": False,
+                                KEEP_MEDIA_KEY: {
+                                    "keep_audio": bool(keep_audio),
+                                    "keep_video": False,
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                else:
+                    action_id = new_ulid()
+                    params = {
+                        "destination_mode": "local_only",
+                        "endpoint_mode": "local",
+                        "endpoint_fingerprint": fp,
+                        "keep_audio": bool(keep_audio),
+                        "allow_audio_fetch": True,
+                        "title": safe_title,
+                        "native_id": safe_nid,
+                        "platform": state["platform"],
+                        "one_click_local": True,
+                        "auto_summary_scope": auto_summary_scope,
+                    }
+                    conn.execute(
+                        "INSERT INTO action_requests("
+                        "action_id, action_kind, resource_id, capture_id, source_job_id, "
+                        "execution_job_id, caller, state, params_json, summary_text"
+                        ") VALUES (?,?,?,?,?,?, 'desktop_human', 'pending_confirmation', ?, ?)",
+                        (
+                            action_id,
+                            ACTION_TRANSCRIBE,
+                            resource_id,
+                            target_cid,
+                            source_job_id,
+                            None,
+                            json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+                            summary_copy,
+                        ),
+                    )
+                exec_job_id = queue.enqueue_kind_in_tx(
+                    resource_id,
+                    capture_id=target_cid,
+                    kind="asr",
+                    permissions_json=snapshot_json,
+                    idempotency_key=f"action-asr:{action_id}",
+                    state=JobState.QUEUED,
+                )
+                grant_id = new_ulid()
+                conn.execute(
+                    "INSERT INTO action_grants("
+                    "grant_id, action_id, grant_type, action_kind, resource_id, capture_id, "
+                    "source_job_id, destination_mode, endpoint_fingerprint, keep_audio, "
+                    "allow_audio_fetch, policy_revision, decided_by, state"
+                    ") VALUES (?,?, 'single_action', ?,?,?,?, 'local_only', "
+                    "?,?,?,?, 'desktop_human', 'active')",
+                    (
+                        grant_id,
+                        action_id,
+                        ACTION_TRANSCRIBE,
+                        resource_id,
+                        target_cid,
+                        source_job_id,
+                        fp,
+                        int(bool(keep_audio)),
+                        1,
+                        policy_rev,
+                    ),
+                )
+                params["keep_audio"] = bool(keep_audio)
+                params["endpoint_fingerprint"] = fp
+                conn.execute(
+                    "UPDATE action_requests SET state='queued', execution_job_id=?, "
+                    "params_json=?, updated_at=? WHERE action_id=?",
+                    (
+                        exec_job_id,
+                        json.dumps(params, ensure_ascii=False, separators=(",", ":")),
+                        stamp,
+                        action_id,
+                    ),
+                )
+                _append_event(
+                    conn,
+                    action_id,
+                    "confirmed",
+                    "desktop_human",
+                    {
+                        "grant_id": grant_id,
+                        "execution_job_id": exec_job_id,
+                        "keep_audio": bool(keep_audio),
+                        "one_click_local": True,
+                    },
+                )
+                conn.commit()
+                result = {
+                    "ok": True,
+                    "status": "queued",
+                    "action_id": action_id,
+                    "grant_id": grant_id,
+                    "execution_job_id": exec_job_id,
+                    "resource_id": resource_id,
+                    "capture_id": target_cid,
+                    "state": "queued",
+                }
+                kicked = True
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+    if kicked and callable(on_kick):
+        on_kick()
+    return result

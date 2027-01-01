@@ -175,6 +175,7 @@ _FAILURE_MESSAGES: dict[str, str] = {
     "policy_refused": "当前安全策略拒绝了该请求，请检查 AI 设置。",
     "asr_failed": "本地转写未完成，无法翻译。",
     "vision_failed": "图像识别未完成，无法翻译。",
+    "ytdlp_missing": "未找到 yt-dlp 工具，无法获取视频内容。",
     "internal_error": "翻译过程遇到内部错误，原文已保留，可稍后重试。",
     "budget_exceeded": "本次翻译超出调用预算，原文已保留。",
     "tool_budget": "本次翻译超出工具调用预算，原文已保留。",
