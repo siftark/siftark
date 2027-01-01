@@ -20,8 +20,11 @@ from siftark.application.appearance import saved_theme
 from siftark.application.brief import excerpt, linkify_summary_positions
 from siftark.application.connections import summary as connection_summary
 from siftark.application.experience import (
+    LEGACY_BROWSER_ADAPTERS,
     ai_wait_reason,
-    list_experiences,
+    batch_stage_progress,
+    cached_local_asr_ready,
+    count_active_tasks,
     resource_experience,
 )
 from siftark.application.scopes import search_context
@@ -561,6 +564,7 @@ def navigation(workspace: Workspace) -> dict:
                 ).fetchone()
                 else 0
             ),
+            "active_tasks_count": count_active_tasks(db, sample=workspace.sample),
         }
 
 
@@ -671,7 +675,7 @@ def shelf(
                      GROUP BY d.capture_id
                    )
                    SELECT r.resource_id, r.native_id, sc.missing AS capture_missing,
-                          sc.captured_at AS capture_date,
+                          sc.captured_at AS capture_date, sc.adapter AS capture_adapter,
                           e.excerpt, coalesce(rp.reply_count, 0) AS reply_count,
                           EXISTS (
                               SELECT 1 FROM artifacts a
@@ -696,6 +700,21 @@ def shelf(
                 },
             )
         }
+        from siftark.service.resource_state import is_video_resource
+
+        local_ready = cached_local_asr_ready(
+            workspace.service.policy, sample=workspace.sample
+        )
+        progress_by_rid = batch_stage_progress(
+            db,
+            workspace.service,
+            [i.resource_id for i in result.items],
+            selections=selected,
+            local_ready=local_ready,
+            worker_running=workspace.stages.running(),
+            paused=workspace.runner.paused(),
+            sample=workspace.sample,
+        )
         rows = []
         for item in result.items:
             preview = previews[item.resource_id]
@@ -744,8 +763,18 @@ def shelf(
                 else None
             )
             thumbnail, thumbnail_contain, media_count = resolve_card_media(
-                db, root, item.resource_id, cid, sample=workspace.sample
+                db,
+                root,
+                item.resource_id,
+                cid,
+                sample=workspace.sample,
+                is_video=is_video_resource(item.content_type, item.platform),
+                adapter=preview["capture_adapter"] or "",
             )
+            sp = progress_by_rid.get(item.resource_id) or {}
+            card_status = "" if workspace.sample else str(sp.get("status") or "")
+            card_status_label = "" if workspace.sample else str(sp.get("label") or "")
+            card_progress = None if workspace.sample else sp.get("progress")
             card_date = (preview["capture_date"] or item.created_at)[:10]
             rows.append(
                 {
@@ -776,6 +805,9 @@ def shelf(
                     "read": item.read_status == "read",
                     "pinned": item.pinned,
                     "summary": bool(preview["capture_has_summary"]),
+                    "status": card_status,
+                    "status_label": card_status_label,
+                    "progress": card_progress,
                 }
             )
         return {"items": rows, "total": result.total, "pages": result.pages, "page": page}
@@ -926,14 +958,28 @@ def _pending_action_views(db: sqlite3.Connection, workspace: Workspace) -> list[
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_requests'"
     ).fetchone():
         return []
-    from siftark.asr.destination import classify_asr_endpoint
-
-    local_ready = classify_asr_endpoint(workspace.service.policy.asr.endpoint) == "local"
+    local_ready = cached_local_asr_ready(
+        workspace.service.policy, sample=workspace.sample
+    )
     rows = db.execute(
-        "SELECT * FROM action_requests "
-        "WHERE state IN ('pending_confirmation','confirmed','queued','running','failed') "
-        "ORDER BY CASE state WHEN 'pending_confirmation' THEN 0 WHEN 'running' THEN 1 "
-        "WHEN 'queued' THEN 2 WHEN 'confirmed' THEN 3 ELSE 4 END, updated_at DESC LIMIT 20"
+        "SELECT a.* FROM action_requests a "
+        "WHERE a.state IN ('pending_confirmation','confirmed','queued','running','failed') "
+        "AND NOT (a.state='failed' AND ("
+        "  EXISTS ("
+        "    SELECT 1 FROM action_requests ok "
+        "    WHERE ok.resource_id=a.resource_id "
+        "      AND coalesce(ok.capture_id,'')=coalesce(a.capture_id,'') "
+        "      AND ok.state IN ('completed','partial') "
+        "      AND ok.updated_at >= a.updated_at"
+        "  ) OR ("
+        "    a.capture_id IS NOT NULL AND a.capture_id != ("
+        "      SELECT c2.capture_id FROM captures c2 WHERE c2.resource_id=a.resource_id "
+        "      ORDER BY c2.captured_at DESC, c2.capture_id DESC LIMIT 1"
+        "    )"
+        "  )"
+        ")) "
+        "ORDER BY CASE a.state WHEN 'pending_confirmation' THEN 0 WHEN 'running' THEN 1 "
+        "WHEN 'queued' THEN 2 WHEN 'confirmed' THEN 3 ELSE 4 END, a.updated_at DESC LIMIT 20"
     ).fetchall()
     history_rows = db.execute(
         "SELECT * FROM action_requests "
@@ -946,30 +992,114 @@ def _pending_action_views(db: sqlite3.Connection, workspace: Workspace) -> list[
     ]
 
 
-def activity(workspace: Workspace, page: PageNumber) -> dict:
+def activity(
+    workspace: Workspace,
+    page: PageNumber = 1,
+    filter: Literal["active", "completed", "all"] = "active",
+) -> dict:
+    vis = visible_where("r")
+    worker_running = workspace.stages.running()
+    paused = workspace.runner.paused()
+    local_ready = cached_local_asr_ready(
+        workspace.service.policy, sample=workspace.sample
+    )
     with workspace.service.catalog_connection() as db:
-        items, total = list_experiences(
+        all_rids = [
+            row["resource_id"]
+            for row in db.execute(
+                f"SELECT r.resource_id FROM resources r "
+                f"LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id "
+                f"WHERE s.removed_at IS NULL AND {vis} "
+                f"ORDER BY r.created_at DESC, r.resource_id DESC"
+            ).fetchall()
+        ]
+        progress_map = batch_stage_progress(
             db,
             workspace.service,
-            limit=PAGE_SIZE,
-            offset=(page - 1) * PAGE_SIZE,
-            include_image=False,
-            worker_running=workspace.stages.running(),
-            paused=workspace.runner.paused(),
+            all_rids,
+            local_ready=local_ready,
+            worker_running=worker_running,
+            paused=paused,
+            sample=workspace.sample,
         )
+        active_rids = [rid for rid in all_rids if progress_map.get(rid, {}).get("is_active")]
+        completed_rids = [
+            rid for rid in all_rids if not progress_map.get(rid, {}).get("is_active")
+        ]
+        counts = {
+            "active": len(active_rids),
+            "completed": len(completed_rids),
+            "all": len(all_rids),
+        }
+        pool = (
+            active_rids
+            if filter == "active"
+            else completed_rids
+            if filter == "completed"
+            else all_rids
+        )
+        total = len(pool)
+        pages = max(1, -(-total // PAGE_SIZE))
+        page = min(page, pages)
+        page_rids = pool[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]
+        selections = select_captures(db, page_rids, library_root=workspace.service.cfg.library_root)
+        items = [
+            resource_experience(
+                db,
+                workspace.service,
+                rid,
+                page_selections=selections,
+                include_image=False,
+                worker_running=worker_running,
+                paused=paused,
+            )
+            for rid in page_rids
+        ]
         pending_actions = _pending_action_views(db, workspace)
     if workspace.sample:
         for item in items:
             _sample_status(item)
+    out_items = []
+    for item in items:
+        rid = item["resource_id"]
+        sp = progress_map.get(rid) or {}
+        norm_status = (
+            item["status"]
+            if workspace.sample
+            else str(sp.get("status") or item["status"])
+        )
+        tone = item["tone"]
+        if not workspace.sample:
+            if norm_status == "working":
+                tone = "blue"
+            elif norm_status in ("waiting", "failed"):
+                tone = "amber"
+            elif norm_status == "ready":
+                tone = "green"
+        out_items.append(
+            {
+                "resource_id": rid,
+                "title": item["title"],
+                "label": item["label"],
+                "message": sp.get("detail") or item["message"],
+                "status": norm_status,
+                "tone": tone,
+                "stage_step": int(sp.get("step") or 0),
+                "stage_total": int(sp.get("total") or 0),
+                "progress": None if workspace.sample else sp.get("progress"),
+                "stage_label": "" if workspace.sample else str(sp.get("label") or ""),
+                "action_kind": "" if workspace.sample else str(sp.get("action_kind") or ""),
+                "retry_stage": "" if workspace.sample else str(sp.get("retry_stage") or ""),
+                "capture_id": sp.get("capture_id") or item.get("capture_id"),
+            }
+        )
     return {
-        "items": [
-            {k: item[k] for k in ("resource_id", "title", "label", "message", "status", "tone")}
-            for item in items
-        ],
+        "items": out_items,
         "actions": pending_actions,
         "page": page,
-        "pages": max(1, -(-total // PAGE_SIZE)),
+        "pages": pages,
         "total": total,
+        "counts": counts,
     }
 
 
@@ -1210,10 +1340,61 @@ def article(
         embedded_media = _load_embedded_media(db, root, rid, cid) if cid else []
         cap_meta = (
             db.execute(
-                "SELECT access_state, coverage_mode, missing FROM captures WHERE capture_id=?",
+                "SELECT access_state, coverage_mode, missing, adapter FROM captures "
+                "WHERE capture_id=?",
                 (cid,),
             ).fetchone()
             if cid
+            else None
+        )
+        from siftark.service.resource_state import is_video_resource
+        from siftark.service.video_metadata import read_video_metadata
+
+        is_video = is_video_resource(content_type, raw_platform)
+        cap_adapter = str(cap_meta["adapter"] or "") if cap_meta else ""
+        needs_reparse = bool(is_video and cid and cap_adapter in LEGACY_BROWSER_ADAPTERS)
+        raw_video_meta = read_video_metadata(db, root, cid) if (cid and is_video) else None
+        video_metadata = (
+            {
+                "duration_s": raw_video_meta.get("duration_s"),
+                "duration_estimated": bool(raw_video_meta.get("duration_estimated", False)),
+                "published_at": raw_video_meta.get("published_at"),
+                "description": raw_video_meta.get("description") or "",
+                "chapters": [
+                    {
+                        "start_ms": int(ch["start_ms"]),
+                        "end_ms": int(ch["end_ms"]) if ch.get("end_ms") is not None else None,
+                        "title": ch["title"],
+                    }
+                    for ch in (raw_video_meta.get("chapters") or [])
+                ],
+            }
+            if raw_video_meta is not None
+            else None
+        )
+        local_ready = cached_local_asr_ready(
+            workspace.service.policy, sample=workspace.sample
+        )
+        sp_map = batch_stage_progress(
+            db,
+            workspace.service,
+            [rid],
+            local_ready=local_ready,
+            worker_running=workspace.stages.running(),
+            paused=workspace.runner.paused(),
+            sample=workspace.sample,
+        )
+        sp = sp_map.get(rid)
+        stage_progress = (
+            {
+                "status": str(sp["status"]),
+                "label": str(sp["label"]),
+                "step": int(sp["step"]),
+                "total": int(sp["total"]),
+                "progress": sp["progress"],
+                "detail": str(sp["detail"]),
+            }
+            if (sp is not None and not workspace.sample)
             else None
         )
         repairable_images = 0
@@ -1277,6 +1458,9 @@ def article(
             "repairable_images": repairable_images,
             "playback": playback,
             "repo_profile": repo_profile,
+            "video_metadata": video_metadata,
+            "needs_reparse": needs_reparse,
+            "stage_progress": stage_progress,
             "author_name": author_name,
             "author_handle": author_handle,
             "avatar": avatar,
@@ -1285,7 +1469,14 @@ def article(
             "transcription": (
                 None
                 if workspace.sample or not cid
-                else _article_transcription(db, workspace, rid, cid)
+                else _article_transcription(
+                    db,
+                    workspace,
+                    rid,
+                    cid,
+                    local_ready=local_ready,
+                    stage_progress=sp,
+                )
             ),
             "read": state.read_status == "read",
             "pinned": state.pinned,
@@ -1338,9 +1529,14 @@ def article(
 
 
 def _article_transcription(
-    db: sqlite3.Connection, workspace: Workspace, rid: str, cid: str
+    db: sqlite3.Connection,
+    workspace: Workspace,
+    rid: str,
+    cid: str,
+    *,
+    local_ready: bool | None = None,
+    stage_progress: dict | None = None,
 ) -> dict | None:
-    from siftark.asr.destination import classify_asr_endpoint
     from siftark.service.resource_state import inspect_resource_state
 
     try:
@@ -1357,7 +1553,10 @@ def _article_transcription(
     t = info["transcription"]
     if t["state"] == "not_applicable":
         return None
-    local_ready = classify_asr_endpoint(workspace.service.policy.asr.endpoint) == "local"
+    if local_ready is None:
+        local_ready = cached_local_asr_ready(
+            workspace.service.policy, sample=workspace.sample
+        )
     action_view = None
     if (
         t.get("active_action")
@@ -1371,12 +1570,37 @@ def _article_transcription(
         ).fetchone()
         if arow is not None:
             action_view = _action_card_view(db, arow, local_ready=local_ready)
+    chunk_done = 0
+    chunk_total = 0
+    if action_view is not None:
+        if isinstance(action_view.get("segment"), int):
+            chunk_done = max(0, action_view["segment"])
+        if isinstance(action_view.get("total_segments"), int):
+            chunk_total = max(0, action_view["total_segments"])
+    if chunk_total == 0 and stage_progress is not None:
+        chunk_done = int(stage_progress.get("chunk_done") or 0)
+        chunk_total = int(stage_progress.get("chunk_total") or 0)
+    awaiting_tx = t["state"] in (
+        "awaiting_authorization",
+        "failed",
+        "other_capture_transcribed",
+        "transcribed_partial",
+    )
+    can_start_local = bool(local_ready and t["can_request_local"] and awaiting_tx)
+    provider_status = (
+        "ready_local"
+        if local_ready
+        else t["provider_readiness"]["status"]
+    )
     return {
         "state": t["state"],
         "reason": t["reason"],
         "can_request_local": bool(t["can_request_local"]),
-        "local_ready": local_ready,
-        "provider_status": t["provider_readiness"]["status"],
+        "local_ready": bool(local_ready),
+        "can_start_local": can_start_local,
+        "chunk_done": chunk_done,
+        "chunk_total": chunk_total,
+        "provider_status": provider_status,
         "action": action_view,
     }
 
@@ -1450,12 +1674,8 @@ def _conversation(
     for source in sources:
         if target := source["target"]:
             source["title"] = names.get(target["id"], source["title"])
-    from siftark.asr.destination import classify_asr_endpoint
-
-    local_ready = (
-        False
-        if workspace.sample
-        else classify_asr_endpoint(workspace.service.policy.asr.endpoint) == "local"
+    local_ready = cached_local_asr_ready(
+        workspace.service.policy, sample=workspace.sample
     )
     has_actions_table = bool(
         db.execute(

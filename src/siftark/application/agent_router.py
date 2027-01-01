@@ -48,7 +48,8 @@ _TRANSCRIBE_REQUEST_RE = re.compile(
     re.I,
 )
 _CONTENT_READ_HINT_RE = re.compile(
-    r"(讲了什么|总结一下内容|核心观点|有哪些方法|提到了哪些|怎么评价|解释一下|分析一下|对比|比较|里面说|说了啥)",
+    r"(讲了什么|讲啥|总结一下内容|核心观点|主要观点|核心内容|主要内容|主要讲|内容是什么|"
+    r"摘要|概括|要点|有哪些方法|提到了哪些|怎么评价|解释一下|分析一下|对比|比较|里面说|说了啥|说了什么)",
     re.I,
 )
 _SUMMARY_CHAIN_RE = re.compile(r"(转好后|转完后|转写后|之后).{0,8}(总结|摘要|概括)", re.I)
@@ -78,16 +79,46 @@ _ORDINAL_RE = re.compile(
 )
 
 
+def _capture_adapter_for_state(service: Any, capture_id: str | None) -> str:
+    if not capture_id:
+        return ""
+    with service.catalog_connection() as conn:
+        row = conn.execute(
+            "SELECT adapter FROM captures WHERE capture_id=?", (capture_id,)
+        ).fetchone()
+    return str(row["adapter"] or "") if row is not None else ""
+
+
+def _cloud_auto_summary_enabled(policy: Any) -> bool:
+    if policy is None or getattr(policy, "llm", None) is None:
+        return False
+    perms = getattr(policy, "permissions_default", None)
+    if not bool(getattr(perms, "cloud_processing", False)):
+        return False
+    from siftark.summarize.llm import is_local_loopback_llm
+
+    return not is_local_loopback_llm(policy)
+
+
 def _format_status_response(
     state: dict[str, Any],
     *,
     ask_summary_chain: bool,
+    capture_adapter: str = "",
+    cloud_auto_summary: bool = False,
 ) -> str:
     t = state["transcription"]
     t_state = t["state"]
     title = state["title"] or state["native_id"] or "这条视频"
     readiness = t["provider_readiness"]
     ready_local = readiness["endpoint_mode"] == "local"
+    coverage_mode = state.get("coverage") or ""
+    is_legacy_browser = capture_adapter in ("browser_page", "browser_clip")
+    summary_clause = (
+        "（不做画面分析，默认不长期保留音频；如已开启云端处理，转写完成后会按你的设置自动生成摘要）"
+        if cloud_auto_summary
+        else "（不做画面分析，默认不长期保留音频；不会自动发给云端摘要模型）"
+    )
 
     if t_state == "has_platform_subtitle":
         blocks = state["content"]["readable_blocks"]
@@ -158,21 +189,65 @@ def _format_status_response(
         ]
     else:
         # awaiting_authorization
-        if t["can_request_local"] and ready_local:
+        if is_legacy_browser:
+            guidance = (
+                "你可以先点击「重新解析为标准视频」；如果仍无字幕，"
+                "我可以获取音频并使用本机转写服务生成文字稿"
+                f"{summary_clause}。"
+                if t["can_request_local"] and ready_local
+                else (
+                    "你可以先点击「重新解析为标准视频」，"
+                    "或在「视频与转写」设置中检查本机转写服务。"
+                )
+                if t["can_request_local"]
+                else "你可以先点击「重新解析为标准视频」，或导入字幕/本地媒体文件。"
+            )
+            lines = [
+                "**还没有字幕或转写稿。**",
+                "",
+                f"这条视频《{title}》目前是通过浏览器保存的网页可见文字，"
+                "不包含视频字幕或语音转写稿。",
+                "",
+                guidance,
+            ]
+        elif coverage_mode == "metadata_only":
+            if t["can_request_local"] and ready_local:
+                lines = [
+                    "**还没有转写。**",
+                    "",
+                    f"这条视频《{title}》目前只保存了基本信息，"
+                    "未取得可用的平台字幕，正在等待转写授权。",
+                    "",
+                    "我可以获取这条视频的音频，并使用本机转写服务生成文字稿"
+                    f"{summary_clause}。",
+                ]
+            elif t["can_request_local"]:
+                lines = [
+                    "**还没有转写。**",
+                    "",
+                    f"这条视频《{title}》目前只保存了基本信息，未取得可用的平台字幕；"
+                    "当前尚未配置可用的本机回环转写服务，请先打开「视频与转写」设置检查。",
+                ]
+            else:
+                lines = [
+                    "**还没有转写。**",
+                    "",
+                    f"《{title}》目前还没有字幕或文字稿，且当前平台暂不支持自动下载音频，可以打开资料页导入字幕或本地媒体文件。",
+                ]
+        elif t["can_request_local"] and ready_local:
             lines = [
                 "**还没有转写。**",
                 "",
-                f"这条视频《{title}》目前只保存了基本信息，"
-                "未取得可用的平台字幕，正在等待转写授权。",
+                f"这条视频《{title}》目前虽保存了部分页面内容，但尚未取得可用的字幕或语音转写稿。",
                 "",
                 "我可以获取这条视频的音频，并使用本机转写服务生成文字稿"
-                "（不做画面分析，不自动发给云端摘要模型，默认不长期保留音频）。",
+                f"{summary_clause}。",
             ]
         elif t["can_request_local"]:
             lines = [
                 "**还没有转写。**",
                 "",
-                f"这条视频《{title}》目前只保存了基本信息，未取得可用的平台字幕；"
+                f"这条视频《{title}》尚未取得可用的字幕或语音转写稿；"
                 "当前尚未配置可用的本机回环转写服务，请先打开「视频与转写」设置检查。",
             ]
         else:
@@ -183,12 +258,16 @@ def _format_status_response(
             ]
 
     if ask_summary_chain:
-        lines.extend(
-            [
-                "",
-                "关于转写后的摘要：完成本地转写后，如果需要使用云端模型生成摘要，需要再单独确认一次，我不会自动把文字稿发给云端。",
-            ]
+        chain_note = (
+            "关于转写后的摘要：你当前已开启云端处理权限，完成本地转写后会按你的设置自动生成摘要；"
+            "如需避免自动外发，请先在「AI 与用量」中关闭云端处理。"
+            if cloud_auto_summary
+            else (
+                "关于转写后的摘要：完成本地转写后，如果需要使用云端模型生成摘要，"
+                "需要再单独确认一次，我不会自动把文字稿发给云端。"
+            )
         )
+        lines.extend(["", chain_note])
     return "\n".join(lines)
 
 
@@ -501,6 +580,60 @@ def route_local_turn(
     wants_status = bool(_TRANSCRIBE_STATUS_RE.search(text))
     wants_request = bool(_TRANSCRIBE_REQUEST_RE.search(text)) and not wants_status
     ask_summary_chain = bool(_SUMMARY_CHAIN_RE.search(text))
+    # Never let a content question on a legacy browser-scraped video treat UI chrome as transcript.
+    if not (wants_status or wants_request) and _CONTENT_READ_HINT_RE.search(text):
+        with service.catalog_connection() as conn:
+            probe_match = resolve_resource(conn, ctx, query=text, video_only=True)
+        if probe_match["status"] == "resolved" and probe_match.get("source") in (
+            "scope_capture",
+            "focus",
+            "reader",
+            "query_native_id",
+            "query_url",
+            "explicit_id",
+            "explicit_capture",
+            "explicit_native_id",
+            "session_disambiguation",
+        ):
+            m_info = probe_match["match"]
+            with service.catalog_connection() as conn:
+                m_state = inspect_resource_state(
+                    conn,
+                    service.cfg.library_root,
+                    service.policy,
+                    resource_id=m_info["resource_id"],
+                    capture_id=m_info["capture_id"],
+                    probe_provider=False,
+                )
+            m_adapter = _capture_adapter_for_state(service, m_state.get("capture_id"))
+            m_tx = m_state["transcription"]
+            if (
+                m_adapter in ("browser_page", "browser_clip")
+                and not m_state["content"]["platform_subtitle"]
+                and not m_state["content"]["asr"]
+                and m_tx["state"]
+                in ("awaiting_authorization", "failed", "other_capture_transcribed")
+            ):
+                m_title = m_state["title"] or m_state["native_id"] or "这条视频"
+                extra = (
+                    "重新解析后若仍无字幕，可在视频页发起本机转写。"
+                    if m_tx["can_request_local"]
+                    else "重新解析后若仍无字幕，可导入字幕或本地媒体文件。"
+                )
+                return {
+                    "text": (
+                        f"**这条视频暂时无法总结内容。**\n\n"
+                        f"《{m_title}》目前是通过浏览器剪藏保存的网页可见文字，"
+                        "不包含视频字幕或语音转写稿，不能把页面上的导航或杂项文字当成视频内容。\n\n"
+                        f"建议先点击「重新解析为标准视频」；{extra}"
+                    ),
+                    "sources": [],
+                    "action_cards": [],
+                    "candidates": [],
+                    "intent": "video_needs_reparse",
+                    "resource_state": m_state,
+                }
+        return None
     if not (wants_status or wants_request):
         return None
     # If the user asks about content rather than status/action, defer to the cloud Agent
@@ -595,7 +728,12 @@ def route_local_turn(
         if card is not None:
             action_cards.append(card)
 
-    reply_text = _format_status_response(state, ask_summary_chain=ask_summary_chain)
+    reply_text = _format_status_response(
+        state,
+        ask_summary_chain=ask_summary_chain,
+        capture_adapter=_capture_adapter_for_state(service, state.get("capture_id")),
+        cloud_auto_summary=_cloud_auto_summary_enabled(service.policy),
+    )
     return {
         "text": reply_text,
         "sources": [],

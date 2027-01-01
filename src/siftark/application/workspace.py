@@ -93,7 +93,9 @@ class Workspace:
                 "WHERE job_id=(SELECT job_id FROM jobs WHERE resource_id=? AND kind='capture' "
                 "AND NOT (state='completed' AND last_error IS 'duplicate') "
                 "ORDER BY created_at DESC, job_id DESC LIMIT 1) "
-                "AND state='queued' AND owner IS NULL AND updated_at<?",
+                "AND state='queued' AND owner IS NULL AND updated_at<? "
+                "AND NOT EXISTS (SELECT 1 FROM catalog_meta m "
+                "WHERE m.key = 'bg_capture_job:' || jobs.job_id)",
                 (rid, cutoff),
             )
             conn.commit()

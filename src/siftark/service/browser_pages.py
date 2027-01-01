@@ -60,6 +60,7 @@ from siftark.service.browser_records import (
 )
 from siftark.service.capture_journal import (
     BROWSER_PAGE_PENDING_DIR,
+    capture_publish_lock,
     recover_pending_journal,
     write_pending_journal,
 )
@@ -277,6 +278,7 @@ def save_rich_page_clip(
     clip: RichPageClip,
     *,
     transport: httpx.BaseTransport | None = None,
+    receipt_out: dict[str, object] | None = None,
 ) -> str:
     """Persist a v3 structured page clip with verified images and rasterized PNG charts."""
     policy = load_policy(cfg.policy_path)
@@ -286,6 +288,7 @@ def save_rich_page_clip(
     identity = parse(raw_url)
     key = identity.identity
     from siftark.plugins import get_platform_plugin
+    from siftark.service.resource_state import is_video_resource
 
     plugin = get_platform_plugin(key.platform)
     if key.platform == "web":
@@ -298,11 +301,19 @@ def save_rich_page_clip(
         )
         if isinstance(pb, dict) and isinstance(pb.get("watch_url"), str) and pb["watch_url"]:
             source = pb["watch_url"]
+        elif key.platform == "youtube":
+            from siftark.adapters.youtube.extract import is_video_id, watch_url
+
+            source = (
+                watch_url(key.native_id)
+                if is_video_id(key.native_id)
+                else strip_tracking_params(raw_url)
+            )
         else:
             source = strip_tracking_params(raw_url)
     default_ctype = (
         "video"
-        if plugin is not None and plugin.is_video and key.extra.get("content_type_hint") != "images"
+        if is_video_resource(None, key.platform) and key.extra.get("content_type_hint") != "images"
         else "article"
     )
     if not public_link(source):
@@ -311,9 +322,11 @@ def save_rich_page_clip(
     uri = cfg.catalog_path.resolve().as_uri() + "?mode=rw"
     # R2-B06: File direct links register metadata only with zero media network fetches.
     if is_file_link_url(source):
-        with browser_write_window(cfg.library_root, timeout=3), closing(
-            sqlite3.connect(uri, uri=True, timeout=3)
-        ) as db:
+        with (
+            browser_write_window(cfg.library_root, timeout=3),
+            capture_publish_lock(cfg.library_root, timeout=10.0),
+            closing(sqlite3.connect(uri, uri=True, timeout=3)) as db,
+        ):
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             if current_version(db) != max(MIGRATIONS):
@@ -369,10 +382,16 @@ def save_rich_page_clip(
     saved_media, media_failures = _prepare_media(
         clip, guard=NetworkGuard(policy), transport=transport
     )
+    if receipt_out is not None:
+        receipt_out["images_saved"] = len(saved_media)
+        receipt_out["images_failed"] = len(media_failures)
+        receipt_out["queued_capture"] = False
 
-    with browser_write_window(cfg.library_root, timeout=3), closing(
-        sqlite3.connect(uri, uri=True, timeout=3)
-    ) as db:
+    with (
+        browser_write_window(cfg.library_root, timeout=3),
+        capture_publish_lock(cfg.library_root, timeout=10.0),
+        closing(sqlite3.connect(uri, uri=True, timeout=3)) as db,
+    ):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         if current_version(db) != max(MIGRATIONS):

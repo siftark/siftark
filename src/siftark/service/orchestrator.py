@@ -64,7 +64,7 @@ from siftark.search.keyword import (
     SNIPPET_MAX_CHARS,
 )
 from siftark.search.scope import SearchScope
-from siftark.service.actions import ActionResult
+from siftark.service.actions import ActionResult, ActionStatus
 from siftark.service.actions import refetch as actions_refetch
 from siftark.service.actions import (
     regenerate_summary as actions_regenerate,
@@ -92,7 +92,7 @@ from siftark.service.results import (
     UnknownResource,
 )
 from siftark.service.shortlink import HttpShortLinkExpander, ShortLinkExpandError
-from siftark.service.stages import register_stage_jobs
+from siftark.service.stages import finalize_content_ready
 from siftark.snapshot import SnapshotError, take_snapshot
 from siftark.summarize import (
     DeepSeekLlmProvider,
@@ -1009,10 +1009,14 @@ class ClipService:
                     _conn.execute("BEGIN IMMEDIATE")
                     try:
                         if acquired.state == "completed" and cap and cap[0]:
-                            register_stage_jobs(_conn, result.resource_id, cap[0])
-                            from siftark.service.translation import request as request_translation
-
-                            request_translation(_conn, self.cfg.library_root, cap[0])
+                            finalize_content_ready(
+                                _conn,
+                                self.cfg.library_root,
+                                result.resource_id,
+                                cap[0],
+                                policy=self.policy,
+                                include_translation=True,
+                            )
                         _conn.execute(
                             "UPDATE jobs SET idempotency_key=? "
                             "WHERE job_id=? AND idempotency_key=?",
@@ -1220,7 +1224,9 @@ class ClipService:
         except sqlite3.Error:
             return
 
-    def _run_youtube_capture(self, job_id: str, identity: UrlIdentity) -> CaptureOutcome:
+    def _run_youtube_capture(
+        self, job_id: str, identity: UrlIdentity, *, expected_owner: str | None = None
+    ) -> CaptureOutcome:
         """Execute YouTube subtitle/metadata capture pipeline (zero credentials)."""
         with self._session() as (conn, queue):
             return capture_youtube_video(
@@ -1232,6 +1238,7 @@ class ClipService:
                 submitted_url=identity.submitted_url,
                 policy=self.policy,
                 cover_transport=self.transport,
+                expected_owner=expected_owner,
             )
 
     # --------------------------------------------------------------- get_status
@@ -1343,7 +1350,11 @@ class ClipService:
                 raise UnknownResource(f"资源 {resource_id} 没有可授权的任务（无 jobs 行）")
             real = [job for job in jobs if not is_duplicate_marker(job.state, job.last_error)]
             if capture_id is not None:
-                targets = [job for job in real if job.capture_id == capture_id]
+                targets = [
+                    job
+                    for job in real
+                    if job.capture_id == capture_id and job.kind in ("capture", "asr", "vision")
+                ]
                 if not targets:
                     raise UnknownResource(
                         f"资源 {resource_id} 的版本 {capture_id} 没有可授权的任务"
@@ -2100,12 +2111,24 @@ class ClipService:
             row = conn.execute(img_sql, (resource_id,)).fetchone()
             if row is not None and row["platform"] == "image":
                 return self._local_files().images.retry(conn, queue, resource_id)
-            return actions_retry(conn, queue, resource_id, executor=self._fetch_executor())
+            return actions_retry(
+                conn,
+                queue,
+                resource_id,
+                executor=self._fetch_executor(),
+                library_root=self.cfg.library_root,
+            )
 
     def refetch(self, resource_id: str) -> ActionResult:
         """R02-T08 refetch：同资源创建新 capture（旧 capture/原件不动）。"""
         with self._session() as (conn, queue):
-            return actions_refetch(conn, queue, resource_id, executor=self._fetch_executor())
+            return actions_refetch(
+                conn,
+                queue,
+                resource_id,
+                executor=self._fetch_executor(),
+                library_root=self.cfg.library_root,
+            )
 
     def regenerate_summary(
         self,
@@ -2122,10 +2145,50 @@ class ClipService:
         summarize() 同款（不绕过，P09 教训）。"""
         from siftark.summarize.llm import provider_is_local_loopback
 
+        # Enforce persisted job-level local-only scope BEFORE constructing the
+        # provider (avoids DNS lookups or HTTP clients for cloud endpoints).
+        job_cloud_denied = False
+        denied_resource_id: str | None = None
+        if claim_job_id is not None:
+            with self._session() as (perm_conn, _queue):
+                perm_row = perm_conn.execute(
+                    "SELECT resource_id, permissions FROM jobs WHERE job_id=?",
+                    (claim_job_id,),
+                ).fetchone()
+            if perm_row is not None and perm_row["permissions"]:
+                try:
+                    job_perms = json.loads(perm_row["permissions"])
+                except (TypeError, ValueError):
+                    job_perms = None
+                if isinstance(job_perms, dict) and job_perms.get("cloud_processing") is False:
+                    job_cloud_denied = True
+                    denied_resource_id = perm_row["resource_id"]
+                    if not self._llm_is_local(self.policy):
+                        return ActionResult(
+                            ok=False,
+                            action_status=ActionStatus.REJECTED,
+                            message="该摘要任务仅限本地模型处理，当前配置为云端模型，已停止外发。",
+                            next_action="请切回本机模型，或在确认后手动重新发起摘要。",
+                            resource_id=denied_resource_id,
+                            capture_id=capture_id,
+                            job_id=claim_job_id,
+                            error_category="cloud_not_allowed",
+                        )
+
         provider = default_llm_provider(self.policy, transport=self.transport)
-        if isinstance(provider, DeepSeekLlmProvider) and not provider_is_local_loopback(
-            provider, self.policy
-        ):
+        is_local_provider = provider_is_local_loopback(provider, self.policy)
+        if job_cloud_denied and not is_local_provider:
+            return ActionResult(
+                ok=False,
+                action_status=ActionStatus.REJECTED,
+                message="该摘要任务仅限本地模型处理，当前配置为云端模型，已停止外发。",
+                next_action="请切回本机模型，或在确认后手动重新发起摘要。",
+                resource_id=denied_resource_id,
+                capture_id=capture_id,
+                job_id=claim_job_id,
+                error_category="cloud_not_allowed",
+            )
+        if isinstance(provider, DeepSeekLlmProvider) and not is_local_provider:
             snapshot_cm = permission_scope(
                 PermissionSnapshot(
                     asr=self.policy.permissions_default.asr,

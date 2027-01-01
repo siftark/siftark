@@ -613,6 +613,39 @@ impl Ui<'_, '_> {
             .bg(rgb(bg))
             .child(text.into())
     }
+    pub(super) fn progress_bar(&self, progress: Option<f32>, tone: u32, height: f32) -> Div {
+        let p = self.p;
+        let clamped = progress
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+        let track = div()
+            .w_full()
+            .h(px(height))
+            .rounded_full()
+            .bg(rgb(if p.dark { p.hover } else { p.line }))
+            .overflow_hidden();
+        match clamped {
+            Some(frac) => {
+                let fill_w = if frac > 0.0 { frac.max(0.04) } else { 0.0 };
+                track.child(
+                    div()
+                        .h_full()
+                        .w(relative(fill_w))
+                        .rounded_full()
+                        .bg(rgb(tone)),
+                )
+            }
+            None => track.child(
+                div()
+                    .h_full()
+                    .w(relative(0.32))
+                    .ml(relative(0.24))
+                    .rounded_full()
+                    .bg(rgb(tone))
+                    .opacity(0.45),
+            ),
+        }
+    }
     fn empty(&self, name: &str, head: &str, hint: &str) -> Div {
         let p = self.p;
         col()
@@ -784,7 +817,7 @@ impl Render for Desk {
         let can_ask = matches!(
             self.ask_scope(),
             Some(AskScope::Library | AskScope::Topic(_))
-        ) || matches!(self.ask_scope(), Some(AskScope::Capture { .. }) if self.active_article().is_some_and(|a| a.readable))
+        ) || matches!(self.ask_scope(), Some(AskScope::Capture { .. }) if self.active_article().is_some_and(Article::has_companion_access))
             || matches!(self.ask_scope(), Some(AskScope::Session(_)) if self.current_chat().is_none_or(|c| !c.full || c.active.as_ref().is_some_and(Run::busy)))
             || (matches!(self.page, Page::Shelf(_)) && self.article_draft_locked());
         let notice_bar = self.notice.as_ref().map(|msg| {

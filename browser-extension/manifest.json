@@ -22,6 +22,15 @@
       "128": "icons/128.png"
     }
   },
+  "commands": {
+    "clip-current-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "收进纸燕（自动识别视频或网页正文）"
+    }
+  },
   "permissions": [
     "activeTab",
     "scripting",

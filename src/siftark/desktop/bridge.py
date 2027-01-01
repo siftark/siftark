@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from typing import Annotated, Literal, TextIO
 from urllib.parse import urlsplit
@@ -20,7 +21,12 @@ from siftark.agent import store
 from siftark.agent.routing import ChoiceError, bind
 from siftark.application import collection, connections, inbox, intake
 from siftark.application.appearance import Theme, update_appearance
-from siftark.application.experience import ai_wait_reason
+from siftark.application.experience import (
+    ai_wait_reason,
+    cached_local_asr_ready,
+    count_active_tasks,
+    invalidate_local_asr_cache,
+)
 from siftark.application.exporting import ExportIn, export_payload
 from siftark.application.mcp_config import build_mcp_config
 from siftark.application.scopes import agent_context
@@ -96,6 +102,14 @@ def capture(
         )
     if status >= 400:
         raise Notice(receipt["error"]["next_action"])
+    queued_bg_capture = False
+    if not workspace.sample and receipt.get("job_id"):
+        from siftark.service.video_intake import is_bg_capture_job
+
+        with service.catalog_connection() as db:
+            queued_bg_capture = is_bg_capture_job(db, str(receipt["job_id"]))
+    if queued_bg_capture:
+        workspace.stages.kick_capture()
     workspace.stages.kick()
     auto_tx = None
     if (
@@ -150,19 +164,24 @@ def capture(
         message = "已保存网站入口。"
     elif receipt["state"] == "completed":
         message = "文件已保存到收藏。" if file else "已保存到收藏。"
+    elif queued_bg_capture:
+        message = "已加入后台解析队列，正在获取视频信息。"
     elif auto_tx is not None:
         message = "已保存媒体，并按自动本地转写设置加入队列。"
     elif receipt["state"] == "awaiting_deep_read":
         message = "已保存媒体。转写和画面分析需另行授权。"
     else:
         message = "已保留收藏记录，请查看下方的处理结果。"
-    return {
+    out = {
         "id": receipt["resource_id"],
         "capture_id": receipt.get("capture_id"),
         "job_id": receipt.get("job_id"),
         "state": receipt["state"],
         "message": message,
     }
+    if queued_bg_capture:
+        out["queued_capture"] = True
+    return out
 
 
 def collect_link(workspace: Workspace, url: inbox.Address) -> dict:
@@ -481,13 +500,15 @@ def save_asr_endpoint(
     if workspace.sample:
         raise Notice("体验库无法修改转写服务地址。")
     try:
-        return _save_ep(
+        res = _save_ep(
             workspace.service,
             endpoint=endpoint,
             api_key=api_key,
             unbind_key=unbind_key,
             expected_revision=expected_revision,
         )
+        invalidate_local_asr_cache()
+        return res
     except ValueError as exc:
         raise Notice(str(exc)) from None
 
@@ -877,7 +898,208 @@ def save_transcription_settings(
 def probe_local_asr(workspace: Workspace) -> dict:
     from siftark.application.transcription_settings import probe_transcription_service
 
+    invalidate_local_asr_cache()
     return probe_transcription_service(workspace.service)
+
+
+def start_local_transcription(
+    workspace: Workspace,
+    rid: str,
+    capture: str | None = None,
+) -> dict:
+    from siftark.application.capabilities import InteractionContext
+    from siftark.application.capabilities.actions import (
+        start_local_transcription as _start_local_tx,
+    )
+
+    if workspace.sample:
+        raise Notice("体验库不执行本地转写。")
+    result = _start_local_tx(
+        workspace.service,
+        rid,
+        capture,
+        ctx=InteractionContext(caller="desktop_human"),
+        on_kick=workspace.asr_loop.kick,
+    )
+    invalidate_local_asr_cache()
+    if not result.get("ok"):
+        return {
+            "ok": False,
+            "state": result.get("status") or "not_ready",
+            "status_label": "",
+            "requires_confirmation": bool(result.get("requires_confirmation")),
+            "reason": result.get("reason") or "",
+            "message": result.get("message") or "本地转写服务尚未就绪。",
+            "action": None,
+            "provider_readiness": result.get("provider_readiness"),
+        }
+    action_view = None
+    aid = result.get("action_id")
+    if aid:
+        local_ready = cached_local_asr_ready(
+            workspace.service.policy, sample=workspace.sample
+        )
+        with workspace.service.catalog_connection() as db:
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_requests'"
+            ).fetchone():
+                arow = db.execute(
+                    "SELECT * FROM action_requests WHERE action_id=?", (aid,)
+                ).fetchone()
+                if arow is not None:
+                    action_view = views._action_card_view(  # noqa: SLF001
+                        db, arow, local_ready=local_ready
+                    )
+    state = str(result.get("state") or "queued")
+    status_label = (
+        "转写中"
+        if state == "running"
+        else "待转写"
+        if state in ("queued", "confirmed")
+        else ""
+    )
+    return {
+        "ok": True,
+        "state": state,
+        "status_label": status_label,
+        "action": action_view,
+        "action_id": aid,
+        "execution_job_id": result.get("execution_job_id"),
+        "capture_id": result.get("capture_id"),
+    }
+
+
+def reparse_video(workspace: Workspace, rid: str) -> dict:
+    from siftark.service.video_intake import enqueue_video_reparse
+
+    if workspace.sample:
+        raise Notice("体验库不获取外部网页。")
+    result = enqueue_video_reparse(
+        workspace.service, rid, kick=workspace.stages.kick_capture
+    )
+    state = str(result.get("status") or "")
+    queued = bool(result.get("queued_capture"))
+    message = (
+        "已加入后台解析队列，完成后会自动更新内容。"
+        if state == "queued"
+        else "该视频已在解析队列中，请稍候。"
+        if state == "already_queued"
+        else "未能加入解析队列，请确认这条收藏仍存在且为视频。"
+    )
+    return {
+        "ok": bool(result.get("ok")),
+        "id": rid,
+        "queued": queued,
+        "queued_capture": queued,
+        "job_id": result.get("job_id"),
+        "state": state,
+        "message": message,
+    }
+
+
+def retry_stage(
+    workspace: Workspace,
+    rid: str,
+    stage: Literal["index", "summarize", "translate", "capture", "asr"],
+    capture: str | None = None,
+) -> dict:
+    from siftark.service.actions import retry_stage as _retry_stage
+
+    if workspace.sample:
+        raise Notice("体验库不支持重试后台任务。")
+    result = _retry_stage(workspace.service, rid, stage, capture_id=capture)
+    ok = bool(result.get("ok") if isinstance(result, dict) else result.ok)
+    message = str(result.get("message") if isinstance(result, dict) else result.message)
+    if not ok:
+        raise Notice(message or "当前阶段暂不能重试。")
+    if stage == "asr":
+        workspace.asr_loop.kick()
+    else:
+        workspace.stages.kick()
+    return {"id": rid, "stage": stage, "capture": capture, "message": message}
+
+
+def check_updates(workspace: Workspace, cursor: str | None = None) -> dict:
+    """Strictly read-only lightweight change detector for desktop live refresh."""
+    catalog_path = workspace.service.cfg.catalog_path
+    if not catalog_path.is_file():
+        return {
+            "cursor": "empty",
+            "changed": bool(cursor is not None and cursor != "" and cursor != "empty"),
+            "active_tasks_count": 0,
+            "pending_actions_count": 0,
+        }
+    uri = catalog_path.resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            data_ver = db.execute("PRAGMA data_version").fetchone()[0]
+            parts: list[object] = [int(data_ver)]
+            for sql in (
+                "SELECT count(*), coalesce(max(updated_at), '') FROM jobs",
+                "SELECT count(*), coalesce(max(captured_at), ''), coalesce(max(capture_id), '') "
+                "FROM captures",
+                "SELECT count(*), coalesce(max(created_at), ''), coalesce(max(resource_id), '') "
+                "FROM resources",
+                "SELECT count(*), coalesce(max(created_at), '') FROM artifacts",
+                "SELECT count(*), coalesce(max(coalesce(updated_at, created_at)), ''), "
+                "count(*) FILTER (WHERE status='active') FROM user_notes",
+                "SELECT count(*), coalesce(max(updated_at), ''), "
+                "count(*) FILTER (WHERE removed_at IS NOT NULL), "
+                "count(*) FILTER (WHERE title_override IS NOT NULL) FROM resource_user_state",
+                "SELECT count(*), coalesce(max(key), '') FROM catalog_meta "
+                "WHERE key LIKE 'bg_capture_job:%' OR key LIKE 'browser_delivery:%'",
+            ):
+                parts.extend(db.execute(sql).fetchone())
+            has_actions = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_requests'"
+                ).fetchone()
+                is not None
+            )
+            pending_actions_count = 0
+            if has_actions and not workspace.sample:
+                parts.extend(
+                    db.execute(
+                        "SELECT count(*), coalesce(max(updated_at), '') FROM action_requests"
+                    ).fetchone()
+                )
+                pending_actions_count = int(
+                    db.execute(
+                        "SELECT count(*) FROM action_requests WHERE state='pending_confirmation'"
+                    ).fetchone()[0]
+                )
+            if (
+                not workspace.sample
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_events'"
+                ).fetchone()
+                is not None
+            ):
+                parts.extend(
+                    db.execute(
+                        "SELECT count(*), coalesce(max(created_at), '') FROM action_events"
+                    ).fetchone()
+                )
+            active_tasks_count = count_active_tasks(db, sample=workspace.sample)
+    except sqlite3.OperationalError:
+        return {
+            "cursor": cursor or "unavailable",
+            "changed": False,
+            "active_tasks_count": 0,
+            "pending_actions_count": 0,
+        }
+    digest = hashlib.sha256(
+        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    changed = bool(cursor is not None and cursor != "" and cursor != digest)
+    return {
+        "cursor": digest,
+        "changed": changed,
+        "active_tasks_count": active_tasks_count,
+        "pending_actions_count": pending_actions_count,
+    }
 
 
 def vault_page(
@@ -1417,6 +1639,10 @@ _RAW_COMMANDS = {
         transcription_settings,
         save_transcription_settings,
         probe_local_asr,
+        start_local_transcription,
+        reparse_video,
+        retry_stage,
+        check_updates,
     )
 }
 
@@ -1486,6 +1712,9 @@ def respond(workspace: Workspace, request: Request) -> dict:
             "cancel_action",
             "save_transcription_settings",
             "probe_local_asr",
+            "start_local_transcription",
+            "reparse_video",
+            "retry_stage",
             "create_backup",
             "restore_backup_cmd",
             "download_embeddings",
@@ -1551,6 +1780,8 @@ _SLOW_OPS = frozenset(
         "create_backup",
         "verify_backup",
         "restore_backup_cmd",
+        "start_local_transcription",
+        "retry_stage",
     }
 )
 
@@ -1564,6 +1795,7 @@ _READ_VIEW_OPS = frozenset(
         "browser_inbox",
         "activity",
         "vault_page",
+        "check_updates",
     }
 )
 

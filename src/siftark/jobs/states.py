@@ -175,6 +175,7 @@ ERROR_CATEGORIES: frozenset[str] = frozenset(
         "policy_refused",
         "asr_failed",
         "vision_failed",
+        "ytdlp_missing",
         "internal_error",
         # R11: persist fixed summary causes instead of erasing them on restart.
         "budget_exceeded", "tool_budget", "evidence_unverified", "output_truncated",

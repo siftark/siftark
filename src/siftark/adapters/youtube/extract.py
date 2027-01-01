@@ -81,6 +81,9 @@ class YtProbe:
     tracks: tuple[YtTrack, ...]
     thumbnail_url: str | None = None
     thumbnail_urls: tuple[str, ...] = ()
+    upload_date: str | None = None
+    timestamp: int | float | None = None
+    chapters: tuple[dict[str, object], ...] = ()
 
 
 def _normalize_thumbnail_url(raw: object) -> str | None:
@@ -245,6 +248,24 @@ def parse_dump_json(data: dict) -> YtProbe:
         isinstance(live_status, str) and live_status in _LIVE_STATUSES
     )
     thumbnails = _extract_thumbnail_urls(data)
+    raw_upload_date = data.get("upload_date")
+    upload_date = (
+        raw_upload_date.strip()
+        if isinstance(raw_upload_date, str) and raw_upload_date.strip()
+        else None
+    )
+    raw_ts = data.get("timestamp")
+    timestamp = (
+        raw_ts
+        if not isinstance(raw_ts, bool) and isinstance(raw_ts, (int, float))
+        else None
+    )
+    raw_chapters = data.get("chapters")
+    chapters = (
+        tuple(dict(item) for item in raw_chapters if isinstance(item, dict))
+        if isinstance(raw_chapters, list)
+        else ()
+    )
     return YtProbe(
         video_id=data.get("id") if isinstance(data.get("id"), str) else None,
         title=str(data.get("title") or ""),
@@ -255,6 +276,9 @@ def parse_dump_json(data: dict) -> YtProbe:
         tracks=tuple(manual + auto),
         thumbnail_url=thumbnails[0] if thumbnails else None,
         thumbnail_urls=thumbnails,
+        upload_date=upload_date,
+        timestamp=timestamp,
+        chapters=chapters,
     )
 
 

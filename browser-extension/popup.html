@@ -10,7 +10,8 @@
 <body>
   <header>
     <img src="icons/48.png" width="23" height="23" alt="">
-    <h1>纸燕</h1><span class="divider">/</span><span>浏览器剪藏</span>
+    <h1>纸燕</h1>
+    <span id="kind-badge" class="kind-badge" hidden></span>
     <span id="connection" role="status">连接中</span>
   </header>
   <main>
@@ -25,15 +26,26 @@
           <textarea id="note" maxlength="2000" rows="2" placeholder="写点想法…" aria-label="个人备注"></textarea>
           <div class="tag-row">
             <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4a1 1 0 0 1 1-1h8l9 9-9 9-9-9z"/><circle cx="8" cy="8" r="1"/></svg>
-            <input type="text" id="tags" maxlength="204" placeholder="添加标签，用逗号隔开" aria-label="标签">
+            <input type="text" id="tags" maxlength="220" placeholder="添加标签，用逗号隔开" aria-label="标签">
           </div>
         </div>
         <button type="submit" id="save" class="primary">
           <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-5z"/></svg>
-          收进纸燕
+          <span id="save-label">收进纸燕</span>
         </button>
       </form>
     </section>
+    <section id="feedback-card" class="feedback-card" role="status" aria-live="polite" hidden>
+      <span class="fb-indicator" aria-hidden="true"></span>
+      <div class="fb-body">
+        <div id="fb-headline" class="fb-headline"></div>
+        <div id="fb-detail" class="fb-detail" hidden></div>
+      </div>
+    </section>
+    <details id="queue-panel" class="queue-panel" hidden>
+      <summary id="queue-summary">待收队列</summary>
+      <ul id="queue-list" class="queue-list"></ul>
+    </details>
     <section id="importer" hidden>
       <h2>补收 X 书签</h2>
       <p>只列出当前页面里已加载的书签，每批最多 20 条。</p>
@@ -42,7 +54,7 @@
         <button type="button" class="primary" id="import">补收所选</button></div>
     </section>
     <p id="local" role="alert" hidden></p>
-    <section class="auto">
+    <section class="auto" id="auto-section" hidden>
       <div class="split">
         <label for="sync">自动收录 X 书签</label>
         <a id="visit" href="https://x.com/i/bookmarks" target="_blank" rel="noopener noreferrer">去书签页 ↗</a>

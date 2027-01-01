@@ -567,6 +567,7 @@ mod tests {
             },
         );
         Nav {
+            active_tasks_count: 0,
             pending_actions_count: 0,
             total: 4,
             unread: 4,
@@ -663,6 +664,9 @@ mod tests {
         };
         Article {
             transcription: None,
+            video_metadata: None,
+            needs_reparse: false,
+            stage_progress: None,
             id: "r1".into(),
             capture: Some("c1".into()),
             title: "技术社区热议：本地优先桌面知识库如何兼顾阅读体验与 AI 可核查引用".into(),
@@ -906,6 +910,7 @@ mod tests {
     fn sample_shelf() -> Listing<Entry> {
         Listing {
             actions: vec![],
+            counts: ActivityCounts::default(),
             items: vec![
                 Entry {
                     id: "r1".into(),
@@ -930,6 +935,9 @@ mod tests {
                     read: false,
                     pinned: false,
                     summary: true,
+                    status: String::new(),
+                    status_label: String::new(),
+                    progress: None,
                 },
                 Entry {
                     id: "r2".into(),
@@ -954,6 +962,9 @@ mod tests {
                     read: false,
                     pinned: false,
                     summary: false,
+                    status: String::new(),
+                    status_label: String::new(),
+                    progress: None,
                 },
                 Entry {
                     id: "r3".into(),
@@ -978,6 +989,9 @@ mod tests {
                     read: false,
                     pinned: false,
                     summary: false,
+                    status: String::new(),
+                    status_label: String::new(),
+                    progress: None,
                 },
                 Entry {
                     id: "r4".into(),
@@ -1002,6 +1016,9 @@ mod tests {
                     read: false,
                     pinned: false,
                     summary: false,
+                    status: String::new(),
+                    status_label: String::new(),
+                    progress: None,
                 },
             ],
             total: 4,
@@ -1562,6 +1579,9 @@ mod tests {
                     state: "awaiting_authorization".into(),
                     reason: "目前只保存了基本信息，未取得可用平台字幕。".into(),
                     can_request_local: true,
+                    can_start_local: false,
+                    chunk_done: 0,
+                    chunk_total: 0,
                     local_ready: true,
                     provider_status: "configured_local".into(),
                     action: Some(ActionCard {
@@ -1775,6 +1795,7 @@ mod tests {
                         page: 1,
                         pages: 1,
                         actions: vec![],
+                        counts: ActivityCounts::default(),
                     },
                 });
             },

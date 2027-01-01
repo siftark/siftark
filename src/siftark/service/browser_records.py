@@ -7,6 +7,7 @@ import binascii
 import json
 import re
 import sqlite3
+import uuid
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self
@@ -615,9 +616,151 @@ class RichPageClip(BaseModel):
             and not self.media
             and not self.unavailable
             and not self.comments
+            and not (self.has_video and self.title)
         ):
             raise ValueError("empty page_rich payload")
         return self
+
+
+def _is_safe_cover_preview_url(url: str) -> bool:
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        return False
+    if "\x00" in url or any(ch.isspace() for ch in url):
+        return False
+    if not public_link(url) or url_has_credentials(url) or contains_credentials(url):
+        return False
+    from siftark.policy.network import literal_is_internal
+
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return False
+    if (
+        parts.scheme.lower() != "https"
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+        or port not in (None, 443)
+    ):
+        return False
+    return not literal_is_internal(host)
+
+
+class VideoIngestClip(BaseModel):
+    """Native Messaging v4 lightweight video ingest request (no DOM scrape or media)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    v: Literal[4]
+    op: Literal["save"]
+    mode: Literal["video_ingest"]
+    delivery_id: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=1, max_length=4096)
+    title: str = Field(default="", max_length=300)
+    cover_preview_url: str | None = Field(default=None, max_length=2048)
+    note: str = Field(default="", max_length=2000)
+    tags: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
+        default_factory=list, max_length=5
+    )
+
+    @model_validator(mode="after")
+    def validate_video_ingest(self) -> Self:
+        try:
+            parsed_uuid = uuid.UUID(self.delivery_id)
+        except (ValueError, AttributeError):
+            raise ValueError("invalid delivery_id uuid") from None
+        self.delivery_id = str(parsed_uuid)
+        norm_url = canonicalize_clip_url(self.url)
+        if not public_link(norm_url) or contains_credentials(norm_url):
+            raise ValueError("public link required")
+        self.url = norm_url
+        if self.cover_preview_url is not None and (
+            not self.cover_preview_url
+            or not _is_safe_cover_preview_url(self.cover_preview_url)
+        ):
+            # Drop invalid optional preview URLs instead of failing the whole clip.
+            self.cover_preview_url = None
+        _check_safe_text(self.title, self.note, *self.tags)
+        return self
+
+
+_V1_MODES = frozenset(
+    {"bookmark", "bookmark_visible", "post", "post_visible", "page", "selection", "link"}
+)
+_V2_MODES = frozenset({"bookmark_rich", "post_rich"})
+_V3_MODES = frozenset({"page_rich"})
+
+_V4_STATUS_MAP: dict[str, str] = {
+    "saved": "saved",
+    "updated": "saved",
+    "excerpt": "saved",
+    "linked": "saved",
+    "file_registered": "saved",
+    "exists": "exists",
+    "kept": "exists",
+    "annotated": "annotated",
+    "not_ready": "not_ready",
+    "retry": "retry",
+    "needs_content": "needs_content",
+    "blocked": "blocked",
+    "removed": "blocked",
+}
+
+
+def saved_as_for_mode(mode: str | None) -> str:
+    """Map clip request mode onto the pinned v4 receipt ``saved_as`` enum."""
+    if mode == "video_ingest":
+        return "video_ingest"
+    if mode in ("page_rich", "page"):
+        return "page_rich"
+    if mode in (*_V2_MODES, "bookmark", "bookmark_visible", "post", "post_visible"):
+        return "post_rich"
+    if mode == "selection":
+        return "selection"
+    return "link"
+
+
+def validate_v4_save_request(
+    request: dict[str, Any],
+) -> tuple[VideoIngestClip | RichPageClip | RichXClip | Clip, int]:
+    """Validate a ``v: 4`` save packet or wrapper around v1/v2/v3 save modes."""
+    mode = request.get("mode")
+    if mode == "video_ingest":
+        return VideoIngestClip.model_validate(request), 4
+    if mode in _V3_MODES:
+        return RichPageClip.model_validate({**request, "v": 3}), 3
+    if mode in _V2_MODES:
+        return RichXClip.model_validate({**request, "v": 2}), 2
+    if mode in _V1_MODES:
+        return Clip.model_validate({**request, "v": 1}), 1
+    raise ValueError("unsupported v4 mode")
+
+
+def v4_receipt(
+    status: str,
+    *,
+    saved_as: str,
+    queued_capture: bool = False,
+    images_saved: int = 0,
+    images_failed: int = 0,
+) -> dict[str, Any]:
+    """Build a strictly allowlisted v4 Native Messaging receipt (zero PII/paths)."""
+    norm_status = _V4_STATUS_MAP.get(status, "blocked")
+    norm_saved_as = (
+        saved_as
+        if saved_as in ("video_ingest", "page_rich", "post_rich", "selection", "link")
+        else "link"
+    )
+    return {
+        "v": 4,
+        "status": norm_status,
+        "saved_as": norm_saved_as,
+        "queued_capture": bool(queued_capture),
+        "images_saved": max(0, int(images_saved)),
+        "images_failed": max(0, int(images_failed)),
+    }
 
 
 # A manual X clip is not an X bookmark. Classify by import tags, not host.
@@ -639,9 +782,8 @@ WITH tagged AS (
     SELECT recent.*, c.missing, max(added,coalesce(c.captured_at,'')) AS received,
            coalesce(c.coverage_mode='metadata_only',1) AS link_only,
            coalesce(c.coverage_mode='metadata_only' AND c.access_state='client_required'
-                    AND c.adapter IN (
-                        'browser_clip','social_bookmark','weixin_channels_bookmark'
-                    ),0)
+                    AND (c.adapter IN ('browser_clip','social_bookmark')
+                         OR c.adapter LIKE '%_bookmark'),0)
                AS waiting
     FROM recent LEFT JOIN captures c ON c.capture_id=recent.cid
 )

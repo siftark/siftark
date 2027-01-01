@@ -1,27 +1,55 @@
-import {extraShortLinkHosts} from "./collectors.js";
+import {collectorLabelFor, extraShortLinkHosts} from "./collectors.js";
 import {HOST_NAME} from "./host_config.js";
 import {payload} from "./validation.js";
 
 const host = HOST_NAME;
 const clock = "deliver-clips";
 const storage = chrome.storage.local;
+const BADGE_CLEAR_MS = 6_000;
+const FEEDBACK_HISTORY_LIMIT = 30;
+const RECENT_FEEDBACK_CACHE_LIMIT = 20;
+const MAX_DRAFTS = 20;
+const QUEUE_LIST_LIMIT = 50;
+const PING_TIMEOUT_MS = 2_500;
+const DEFAULT_TITLE = "收进纸燕";
+
 const terminal = new Set(["saved", "updated", "exists", "kept", "linked", "excerpt",
   "annotated", "file_registered", "needs_content", "removed", "blocked"]);
 const attention = new Set(["blocked", "needs_content", "removed", "queue_full",
   "too_long", "empty", "unsupported", "not_ready", "retry", "offline",
   "upgrade_required", "protocol_error"]);
+const validSavedAs = new Set(["video_ingest", "page_rich", "post_rich", "selection", "link"]);
 const opAllowedStatuses = {
   ping: new Set(["ready", "not_ready", "retry", "blocked"]),
-  capabilities: new Set(["v2", "v3", "v3_social", "blocked", "not_ready", "retry"]),
+  capabilities: new Set(["v2", "v3", "v3_social", "v4_video", "v4_receipt", "blocked", "not_ready", "retry"]),
   claim_bookmarks: new Set(["enable_visible_bookmarks", "no_setup", "not_ready", "retry", "blocked"]),
   confirm_bookmarks: new Set(["confirmed", "no_setup", "not_ready", "retry", "blocked"]),
   save: new Set([...terminal, "not_ready", "retry"]),
+};
+
+const titleStatusLabels = {
+  blocked: "内容或链接被拦截",
+  needs_content: "待补帖子文字",
+  removed: "已在纸燕中移除",
+  queue_full: "待收队列已满",
+  too_long: "内容过长",
+  empty: "没有可保存的正文",
+  unsupported: "此页暂不支持剪藏",
+  not_ready: "请先打开纸燕",
+  retry: "稍后自动重试",
+  offline: "未连接纸燕",
+  upgrade_required: "需要更新桌面端",
+  protocol_error: "桌面端返回异常",
 };
 
 // No content script may read other pages' clips or notes.
 const isolated = storage.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
 let changes = Promise.resolve();
 let running;
+let badgeTimer = null;
+const feedbackWaiters = new Map();
+const recentFeedbacks = new Map();
+
 function atomic(operation) {
   const result = changes.then(() => isolated).then(operation);
   changes = result.catch(() => {});
@@ -29,19 +57,75 @@ function atomic(operation) {
 }
 
 const PORT_IDLE_MS = 15_000;
-const cacheableCaps = new Set(["v2", "v3", "v3_social"]);
+const cacheableCaps = new Set(["v2", "v3", "v3_social", "v4_video", "v4_receipt"]);
 let activePortState = null;
 let verifyNextV1 = false;
 
+function defaultSavedAsForMode(mode) {
+  if (mode === "video_ingest") return "video_ingest";
+  if (mode === "page_rich" || mode === "page") return "page_rich";
+  if (mode === "post_rich" || mode === "bookmark_rich" ||
+      mode === "bookmark" || mode === "bookmark_visible" ||
+      mode === "post" || mode === "post_visible") {
+    return "post_rich";
+  }
+  if (mode === "selection") return "selection";
+  return "link";
+}
+
+function emptyReply(status, protocolV = 0) {
+  return {status, savedAs: "", queuedCapture: false, imagesSaved: 0, imagesFailed: 0, protocolV};
+}
+
+function safeNonNegInt(value) {
+  return Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
 function normalizeReply(packet, result) {
   const allowed = opAllowedStatuses[packet?.op];
+  if (packet?.op === "save" && packet?.v === 4) {
+    if (result?.v !== 4 || !allowed?.has(result.status)) {
+      return emptyReply("protocol_error", typeof result?.v === "number" ? result.v : 0);
+    }
+    const expectedSavedAs = defaultSavedAsForMode(packet.mode);
+    const savedAs = typeof result.saved_as === "string" && validSavedAs.has(result.saved_as)
+      ? result.saved_as
+      : "";
+    if (!savedAs || savedAs !== expectedSavedAs) {
+      return emptyReply("protocol_error", 4);
+    }
+    return {
+      status: result.status,
+      savedAs,
+      queuedCapture: result.queued_capture === true,
+      imagesSaved: safeNonNegInt(result.images_saved),
+      imagesFailed: safeNonNegInt(result.images_failed),
+      protocolV: 4,
+    };
+  }
+  if (packet?.op === "save" && result?.v === 4) {
+    if (allowed?.has(result.status)) {
+      const savedAs = typeof result.saved_as === "string" && validSavedAs.has(result.saved_as)
+        ? result.saved_as
+        : "";
+      return {
+        status: result.status,
+        savedAs,
+        queuedCapture: result.queued_capture === true,
+        imagesSaved: safeNonNegInt(result.images_saved),
+        imagesFailed: safeNonNegInt(result.images_failed),
+        protocolV: 4,
+      };
+    }
+    return emptyReply("protocol_error", 4);
+  }
   if (result?.v === 1 && allowed?.has(result.status)) {
-    return result.status;
+    return emptyReply(result.status, 1);
   }
   if (result?.v === 1 && packet?.op === "save") {
-    return "protocol_error";
+    return emptyReply("protocol_error", 1);
   }
-  return "offline";
+  return emptyReply("offline", 0);
 }
 
 function capabilityCacheKey(packet) {
@@ -68,28 +152,39 @@ function teardownPort(state) {
   state.closed = true;
   clearPortIdle(state);
   state.caps.clear();
+  state.v4ReceiptAttempted = false;
   if (activePortState === state) activePortState = null;
   const waiting = state.pending.splice(0);
   try { state.port.disconnect?.(); } catch { /* Already disconnected. */ }
-  for (const entry of waiting) entry.resolve("offline");
+  for (const entry of waiting) entry.resolve(emptyReply("offline", 0));
 }
 
 function ensurePort() {
   if (activePortState && !activePortState.closed) return activePortState;
   const port = chrome.runtime.connectNative(host);
-  const state = {port, pending: [], caps: new Map(), idleTimer: null, closed: false};
+  const state = {
+    port,
+    pending: [],
+    caps: new Map(),
+    v4ReceiptAttempted: false,
+    idleTimer: null,
+    closed: false,
+  };
   port.onMessage.addListener(msg => {
     if (state.closed) return;
     const entry = state.pending.shift();
     if (!entry) return;
     const reply = normalizeReply(entry.packet, msg);
     const capKey = capabilityCacheKey(entry.packet);
-    if (capKey !== null && cacheableCaps.has(reply)) {
-      state.caps.set(capKey, reply);
+    if (capKey !== null) {
+      if (cacheableCaps.has(reply.status)) state.caps.set(capKey, reply.status);
+      if (capKey === "v4_receipt" && ["v4_receipt", "blocked", "v2", "v3", "v3_social"].includes(reply.status)) {
+        state.v4ReceiptAttempted = true;
+      }
     }
     if (state.pending.length === 0) schedulePortIdle(state);
     entry.resolve(reply);
-    if (reply === "retry") {
+    if (reply.status === "retry") {
       verifyNextV1 = true;
       teardownPort(state);
     }
@@ -99,24 +194,24 @@ function ensurePort() {
   return state;
 }
 
-export async function native(packet) {
+async function nativeReply(packet) {
   if (typeof chrome.runtime.connectNative !== "function") {
     if (activePortState) teardownPort(activePortState);
     try {
       const result = await chrome.runtime.sendNativeMessage(host, packet);
       return normalizeReply(packet, result);
     } catch { /* Browser offline or host not linked. The pending item is durable. */ }
-    return "offline";
+    return emptyReply("offline", 0);
   }
   let state;
   try {
     state = ensurePort();
   } catch {
-    return "offline";
+    return emptyReply("offline", 0);
   }
   const capKey = capabilityCacheKey(packet);
   if (capKey !== null && state.caps.has(capKey)) {
-    return state.caps.get(capKey);
+    return emptyReply(state.caps.get(capKey), 1);
   }
   return new Promise(resolve => {
     clearPortIdle(state);
@@ -126,6 +221,63 @@ export async function native(packet) {
     } catch {
       teardownPort(state);
     }
+  });
+}
+
+export async function native(packet) {
+  return (await nativeReply(packet)).status;
+}
+
+// Independent short-lived health check that never waits behind deliver(),
+// installBookmarks(), or the persistent activePortState FIFO queue.
+export function pingHost({timeoutMs = PING_TIMEOUT_MS} = {}) {
+  const packet = {v: 1, op: "ping"};
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : PING_TIMEOUT_MS;
+  if (typeof chrome.runtime.connectNative === "function") {
+    return new Promise(resolve => {
+      let settled = false;
+      let port = null;
+      let timer = null;
+      const finish = status => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try { port?.disconnect?.(); } catch { /* Already closed. */ }
+        resolve(status);
+      };
+      timer = setTimeout(() => finish("offline"), budget);
+      timer?.unref?.();
+      try {
+        port = chrome.runtime.connectNative(host);
+        port.onMessage.addListener(msg => finish(normalizeReply(packet, msg).status));
+        port.onDisconnect.addListener(() => finish("offline"));
+        port.postMessage(packet);
+      } catch {
+        finish("offline");
+      }
+    });
+  }
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    const finish = status => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(status);
+    };
+    timer = setTimeout(() => finish("offline"), budget);
+    timer?.unref?.();
+    Promise.resolve()
+      .then(() => chrome.runtime.sendNativeMessage(host, packet))
+      .then(result => finish(normalizeReply(packet, result).status))
+      .catch(() => finish("offline"));
   });
 }
 
@@ -198,6 +350,223 @@ function richKey(packet) {
   return `${id}:${digestText(canonicalV2(packet))}`;
 }
 
+// Never expose note/text/blocks/media/comments/ticket in feedback, toast, badge, or queue listing.
+function safeItemMeta(row) {
+  const p = row?.packet || {};
+  return {
+    id: row.id,
+    rev: row.rev || 1,
+    title: typeof p.title === "string" ? p.title.slice(0, 160) : "",
+    mode: typeof p.mode === "string" ? p.mode : "",
+    url: typeof p.url === "string" ? p.url : "",
+  };
+}
+
+function buildFeedback(row, reply, at = Date.now()) {
+  const meta = safeItemMeta(row);
+  return {
+    id: meta.id,
+    rev: meta.rev,
+    status: reply.status,
+    savedAs: reply.savedAs || defaultSavedAsForMode(meta.mode),
+    queuedCapture: Boolean(reply.queuedCapture),
+    imagesSaved: safeNonNegInt(reply.imagesSaved),
+    imagesFailed: safeNonNegInt(reply.imagesFailed),
+    title: meta.title,
+    mode: meta.mode,
+    url: meta.url,
+    at,
+  };
+}
+
+const blockedDraftStatuses = new Set([
+  "blocked", "removed", "tags", "too_long", "empty", "unsupported",
+]);
+
+function pruneDrafts(draftsObj) {
+  const next = {...(draftsObj && typeof draftsObj === "object" ? draftsObj : {})};
+  const keys = Object.keys(next);
+  if (keys.length <= MAX_DRAFTS) return next;
+  // Prefer keeping blocked drafts when trimming oldest entries.
+  keys.sort((a, b) => {
+    const ba = next[a]?.blocked ? 1 : 0;
+    const bb = next[b]?.blocked ? 1 : 0;
+    if (ba !== bb) return ba - bb;
+    return (next[a]?.at || 0) - (next[b]?.at || 0);
+  });
+  for (const dropKey of keys.slice(0, keys.length - MAX_DRAFTS)) {
+    delete next[dropKey];
+  }
+  return next;
+}
+
+function buildDraft(row, at = Date.now()) {
+  const p = row?.packet || {};
+  const note = typeof p.note === "string" ? p.note : "";
+  const tags = Array.isArray(p.tags)
+    ? p.tags.filter(t => typeof t === "string" && t).slice(0, 5).map(t => t.slice(0, 40))
+    : [];
+  if (!note && !tags.length) return null;
+  return {
+    id: row.id,
+    rev: row.rev || 1,
+    url: typeof p.url === "string" ? p.url : "",
+    mode: typeof p.mode === "string" ? p.mode : "",
+    title: typeof p.title === "string" ? p.title.slice(0, 300) : "",
+    note: note.slice(0, 2000),
+    tags,
+    blocked: false,
+    status: "",
+    at,
+  };
+}
+
+export async function getBlockedDraft(url, mode = "") {
+  await isolated;
+  if (typeof url !== "string" || !url) return null;
+  const {drafts = {}} = await storage.get(["drafts"]);
+  if (!drafts || typeof drafts !== "object") return null;
+  const norm = raw => {
+    try {
+      const u = new URL(raw);
+      u.hash = "";
+      return `${u.origin}${u.pathname.replace(/\/+$/, "") || "/"}${u.search}`;
+    } catch {
+      return raw;
+    }
+  };
+  const target = norm(url);
+  const candidates = Object.values(drafts).filter(
+    d => d && d.blocked === true && typeof d.url === "string" && norm(d.url) === target
+  );
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => {
+    const ma = mode && a.mode === mode ? 1 : 0;
+    const mb = mode && b.mode === mode ? 1 : 0;
+    if (ma !== mb) return mb - ma;
+    return (b.at || 0) - (a.at || 0);
+  });
+  return candidates[0];
+}
+
+export function clearDraft(id) {
+  if (typeof id !== "string" || !id) return Promise.resolve({status: "not_found"});
+  return atomic(async () => {
+    const {drafts = {}} = await storage.get(["drafts"]);
+    if (!drafts || typeof drafts !== "object" || !(id in drafts)) {
+      return {status: "not_found"};
+    }
+    const next = {...drafts};
+    delete next[id];
+    await storage.set({drafts: next});
+    return {status: "cleared", id};
+  });
+}
+
+function storeFeedback(existingMap, entry) {
+  const next = {...(existingMap && typeof existingMap === "object" ? existingMap : {})};
+  next[entry.id] = entry;
+  const keys = Object.keys(next);
+  if (keys.length > FEEDBACK_HISTORY_LIMIT) {
+    keys.sort((a, b) => (next[b]?.at || 0) - (next[a]?.at || 0));
+    for (const staleKey of keys.slice(FEEDBACK_HISTORY_LIMIT)) {
+      delete next[staleKey];
+    }
+  }
+  return next;
+}
+
+function cacheRecentFeedback(key, snapshot) {
+  if (recentFeedbacks.has(key)) recentFeedbacks.delete(key);
+  recentFeedbacks.set(key, snapshot);
+  while (recentFeedbacks.size > RECENT_FEEDBACK_CACHE_LIMIT) {
+    const oldest = recentFeedbacks.keys().next().value;
+    recentFeedbacks.delete(oldest);
+  }
+}
+
+function resolveFeedbackWaiters(snapshot) {
+  const key = `${snapshot.id}:${snapshot.rev}`;
+  cacheRecentFeedback(key, snapshot);
+  const list = feedbackWaiters.get(key);
+  if (!list) return;
+  feedbackWaiters.delete(key);
+  for (const w of list) w(snapshot);
+}
+
+function cancelFeedbackWaiters(id, rev) {
+  const key = `${id}:${rev || 1}`;
+  recentFeedbacks.delete(key);
+  const list = feedbackWaiters.get(key);
+  if (!list) return;
+  feedbackWaiters.delete(key);
+  for (const w of list) w(null);
+}
+
+export function waitForFeedback(id, rev = 1, timeoutMs = 2_800) {
+  if (!id) return Promise.resolve(null);
+  const key = `${id}:${rev || 1}`;
+  if (recentFeedbacks.has(key)) {
+    return Promise.resolve(recentFeedbacks.get(key));
+  }
+  return new Promise(resolve => {
+    let settled = false;
+    let timer = null;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      const list = feedbackWaiters.get(key);
+      if (list) {
+        const rest = list.filter(fn => fn !== finish);
+        if (rest.length) feedbackWaiters.set(key, rest);
+        else feedbackWaiters.delete(key);
+      }
+      resolve(value);
+    };
+    const list = feedbackWaiters.get(key) || [];
+    list.push(finish);
+    feedbackWaiters.set(key, list);
+    timer = setTimeout(() => finish(null), timeoutMs);
+    timer?.unref?.();
+  });
+}
+
+function formatSuccessTitle(last) {
+  if (!last) return DEFAULT_TITLE;
+  const mode = last.savedAs || last.mode || "";
+  if (mode === "video_ingest") {
+    const kind = collectorLabelFor(last.url || "") || "视频";
+    return last.queuedCapture
+      ? `纸燕 · 已收入${kind}，后台解析中`
+      : `纸燕 · 已收入${kind}`;
+  }
+  if (mode === "page_rich" && last.imagesSaved > 0) {
+    return `纸燕 · 已保存正文与 ${last.imagesSaved} 张配图`;
+  }
+  if (last.status === "exists") return "纸燕 · 已在纸燕中";
+  if (last.status === "annotated") return "纸燕 · 已补充备注或标签";
+  if (last.status === "excerpt") return "纸燕 · 已保存选段";
+  if (last.status === "linked") return "纸燕 · 已保存链接";
+  return "纸燕 · 已保存";
+}
+
+function clearBadgeTimer() {
+  if (badgeTimer !== null) {
+    clearTimeout(badgeTimer);
+    badgeTimer = null;
+  }
+}
+
+async function setActionTitle(title) {
+  if (typeof chrome.action?.setTitle === "function") {
+    await chrome.action.setTitle({title});
+  }
+}
+
 // Paused items retain their original consent. A mode change must not release
 // previously queued public requests or a catch-up batch without its switch.
 function canSend(row, {enabled, catchUp, visibleOnly = false, richCapture = false}) {
@@ -207,22 +576,62 @@ function canSend(row, {enabled, catchUp, visibleOnly = false, richCapture = fals
 }
 
 async function badge() {
-  const state = await storage.get(["queue", "last", "enabled", "catchUp", "visibleOnly", "richCapture", "retryAt"]);
-  const {queue = [], last, retryAt = 0} = state;
+  const state = await storage.get([
+    "queue", "last", "badgeClearAt", "enabled", "catchUp", "visibleOnly", "richCapture", "retryAt",
+  ]);
+  const {queue = [], last, badgeClearAt = 0, retryAt = 0} = state;
   const pendingRows = queue.filter(row => canSend(row, state));
   const pending = pendingRows.length;
   const hasUpgrade = pendingRows.some(row => row.lastStatus === "upgrade_required");
   const hasProtocolError = pendingRows.some(row => row.lastStatus === "protocol_error");
   const issue = hasUpgrade || hasProtocolError || attention.has(last?.status);
-  const text = pending ? String(pending) : (issue ? "!" : (last ? "✓" : ""));
-  await chrome.action.setBadgeBackgroundColor({color: issue ? "#AA5822" : "#27795C"});
+  const now = Date.now();
+
+  clearBadgeTimer();
+  let text = "";
+  let color = "#27795C";
+  let title = DEFAULT_TITLE;
+
+  if (pending > 0) {
+    text = pending > 99 ? "99+" : String(pending);
+    color = issue ? "#AA5822" : "#27795C";
+    if (hasUpgrade) title = `纸燕 · ${pending} 条待收（需要更新桌面端）`;
+    else if (hasProtocolError) title = `纸燕 · ${pending} 条待收（有异常需检查）`;
+    else if (last?.status === "offline") title = `纸燕 · ${pending} 条离线暂存，连上后自动同步`;
+    else if (last?.status === "not_ready") title = `纸燕 · ${pending} 条待收（请先打开纸燕）`;
+    else title = `纸燕 · ${pending} 条待收`;
+    if (badgeClearAt) await storage.remove("badgeClearAt");
+  } else if (issue) {
+    text = "!";
+    color = "#AA5822";
+    const reason = titleStatusLabels[last?.status] || "请打开剪藏面板查看";
+    title = `纸燕 · 需要处理：${reason}`;
+    if (badgeClearAt) await storage.remove("badgeClearAt");
+  } else if (last && Number.isFinite(badgeClearAt) && badgeClearAt > now) {
+    text = "✓";
+    color = "#27795C";
+    title = formatSuccessTitle(last);
+    badgeTimer = setTimeout(() => {
+      badgeTimer = null;
+      badge().catch(() => {});
+    }, badgeClearAt - now);
+    badgeTimer?.unref?.();
+  } else {
+    text = "";
+    color = "#27795C";
+    title = DEFAULT_TITLE;
+    if (badgeClearAt) await storage.remove("badgeClearAt");
+  }
+
+  await chrome.action.setBadgeBackgroundColor({color});
   await chrome.action.setBadgeText({text});
+  await setActionTitle(title);
+
   const schedulable = pendingRows.filter(row => !row.protocolError);
   if (!schedulable.length) {
     await chrome.alarms.clear(clock);
     return;
   }
-  const now = Date.now();
   const nextAt = Math.min(...schedulable.map(row => Math.max(retryAt || 0, row.upgradeRetryAt || 0)));
   if (nextAt > now + 60000) {
     await chrome.alarms.clear(clock);
@@ -232,33 +641,78 @@ async function badge() {
   }
 }
 
+export function reconcileBadge() {
+  return atomic(() => badge());
+}
+
 async function armAlarm() {
   if (!await chrome.alarms.get(clock)) {
     await chrome.alarms.create(clock, {periodInMinutes: 1});
   }
 }
 
+function safeQueueItem(row, state) {
+  const sendable = canSend(row, state);
+  const status = row.lastStatus ||
+    (row.protocolError ? "protocol_error" : (!sendable ? "paused" : "pending"));
+  return {
+    id: row.id,
+    rev: row.rev || 1,
+    mode: typeof row.packet?.mode === "string" ? row.packet.mode : "",
+    url: typeof row.packet?.url === "string" ? row.packet.url : "",
+    title: typeof row.packet?.title === "string" ? row.packet.title.slice(0, 120) : "",
+    auto: Boolean(row.auto),
+    paused: !sendable,
+    status,
+    retryAt: row.upgradeRetryAt || state.retryAt || 0,
+    protocolError: Boolean(row.protocolError),
+    queuedAt: row.queuedAt || 0,
+  };
+}
+
+export async function listQueue() {
+  await isolated;
+  const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp", "retryAt"]);
+  const {queue = []} = state;
+  return queue.slice(0, QUEUE_LIST_LIMIT).map(row => safeQueueItem(row, state));
+}
+
 export async function overview() {
   await isolated;
   const state = await storage.get([
-    "queue", "enabled", "visibleOnly", "richCapture", "catchUp", "last", "batch", "batchQueue",
+    "queue", "enabled", "visibleOnly", "richCapture", "catchUp",
+    "last", "lastFeedback", "feedbacks", "badgeClearAt", "retryAt", "batch", "batchQueue",
   ]);
-  const {queue = [], enabled = false, visibleOnly = false, richCapture = false,
-    catchUp = false, last, batch, batchQueue = []} = state;
+  const {
+    queue = [], enabled = false, visibleOnly = false, richCapture = false,
+    catchUp = false, last, lastFeedback = null, feedbacks = {},
+    badgeClearAt = 0, batch, batchQueue = [],
+  } = state;
   const sendable = queue.filter(row => canSend(row, {enabled, catchUp, visibleOnly, richCapture}));
   const paused = queue.length - sendable.length;
   const hasUpgradeRequired = sendable.some(row => row.lastStatus === "upgrade_required");
+  if (badgeClearAt > 0 && Date.now() >= badgeClearAt) {
+    reconcileBadge().catch(() => {});
+  }
   return {
-    enabled, visibleOnly, richCapture, catchUp, last,
+    enabled, visibleOnly, richCapture, catchUp, last, lastFeedback, feedbacks,
     pending: sendable.length, paused, batch,
     batchQueueCount: batchQueue.length,
     hasUpgradeRequired,
+    queueItems: queue.slice(0, QUEUE_LIST_LIMIT).map(row => safeQueueItem(row, state)),
   };
 }
 
 export function record(status) {
   return atomic(async () => {
-    await storage.set({last: {status, at: Date.now()}});
+    const now = Date.now();
+    const update = {last: {status, at: now}};
+    if (!attention.has(status) && terminal.has(status)) {
+      update.badgeClearAt = now + BADGE_CLEAR_MS;
+    } else {
+      await storage.remove("badgeClearAt");
+    }
+    await storage.set(update);
     await badge();
     return {status};
   });
@@ -312,23 +766,34 @@ function sameQueuedPacket(existing, incoming) {
   if (existing.mode !== incoming.mode || existing.url !== incoming.url) return false;
   if (incoming.v === 2) return canonicalV2(existing) === canonicalV2(incoming);
   if (incoming.v === 3) return canonicalV3(existing) === canonicalV3(incoming);
+  if (incoming.v === 4) {
+    return (existing.title || "") === (incoming.title || "") &&
+      (existing.cover_preview_url || "") === (incoming.cover_preview_url || "") &&
+      (existing.note || "") === (incoming.note || "") &&
+      JSON.stringify(canonicalTags(existing.tags)) === JSON.stringify(canonicalTags(incoming.tags));
+  }
   return (existing.title || "") === (incoming.title || "") &&
     (existing.text || "") === (incoming.text || "") &&
     (existing.note || "") === (incoming.note || "") &&
     JSON.stringify(canonicalTags(existing.tags)) === JSON.stringify(canonicalTags(incoming.tags));
 }
 
-export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {}) {
+export function enqueue(items, {ticket, batch = false, detailEnrich = false, sourceDraftId = ""} = {}) {
   const checked = items.map(payload);
   const prepared = checked.filter(item => item.packet);
   const rejected = checked.length - prepared.length;
   if (!prepared.length) return record(checked[0].error);
+  const cleanSourceDraftId = (!ticket && typeof sourceDraftId === "string" && sourceDraftId.trim())
+    ? sourceDraftId.trim().slice(0, 80)
+    : "";
   return atomic(async () => {
     const state = await storage.get([
-      "queue", "enabled", "catchUp", "visibleOnly", "richCapture", "ticket", "batch", "batchQueue",
+      "queue", "drafts", "enabled", "catchUp", "visibleOnly", "richCapture", "ticket", "batch", "batchQueue",
     ]);
-    const {queue = [], enabled, catchUp, visibleOnly = false, richCapture = false,
+    const {queue = [], drafts = {}, enabled, catchUp, visibleOnly = false, richCapture = false,
       ticket: current, batch: existingBatch, batchQueue = []} = state;
+    let nextDrafts = drafts && typeof drafts === "object" ? {...drafts} : {};
+    let draftsChanged = false;
     const expected = expectedAutoMode({visibleOnly, richCapture});
     if (ticket !== undefined && (!enabled || !current || ticket !== current ||
         ((batch || detailEnrich) && !catchUp) ||
@@ -342,6 +807,9 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
     const requiresCatchUp = Boolean(batch || detailEnrich);
     let added = 0;
     let upgraded = 0;
+    let matchedQueued = null;
+    const queuedItems = [];
+    const now = Date.now();
     for (const {packet} of prepared) {
       const id = packet.url.split("/").pop();
       const hasBody = typeof packet.text === "string" && packet.text.trim().length > 0;
@@ -360,33 +828,77 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
           const existingHasBody = typeof queue[matchIdx].packet.text === "string" &&
             queue[matchIdx].packet.text.trim().length > 0;
           if (!existingHasBody && hasBody) {
-            queue[matchIdx] = {
+            const nextRow = {
               ...queue[matchIdx],
               packet,
               id: queue[matchIdx].id,
               rev: (queue[matchIdx].rev || 1) + 1,
               lastStatus: undefined,
               protocolError: false,
+              queuedAt: now,
             };
+            queue[matchIdx] = nextRow;
+            recentFeedbacks.delete(`${nextRow.id}:${nextRow.rev}`);
+            queuedItems.push(safeItemMeta(nextRow));
             upgraded++;
+          } else {
+            matchedQueued = queue[matchIdx];
           }
           continue;
         }
       } else if (packet.mode.startsWith("bookmark")) {
-        if (queue.some(row =>
+        const existingRow = queue.find(row =>
           row.packet.mode === packet.mode && row.packet.url === packet.url &&
           (packet.v !== 2 || richKey(row.packet) === richKey(packet)) &&
-          canSend(row, {enabled, catchUp, visibleOnly, richCapture}))) {
+          canSend(row, {enabled, catchUp, visibleOnly, richCapture}));
+        if (existingRow) {
+          matchedQueued = existingRow;
           continue;
         }
-      } else if (queue.some(row => sameQueuedPacket(row.packet, packet))) {
-        continue;
+      } else {
+        const existingRow = queue.find(row => sameQueuedPacket(row.packet, packet));
+        if (existingRow) {
+          matchedQueued = existingRow;
+          continue;
+        }
       }
-      queue.push({id: crypto.randomUUID(), rev: 1, packet, auto: !!ticket, batchID, requiresCatchUp});
+      const nextRow = {
+        id: crypto.randomUUID(),
+        rev: 1,
+        packet,
+        auto: !!ticket,
+        batchID,
+        requiresCatchUp,
+        ...(cleanSourceDraftId ? {sourceDraftId: cleanSourceDraftId} : {}),
+        queuedAt: now,
+      };
+      queue.push(nextRow);
+      recentFeedbacks.delete(`${nextRow.id}:${nextRow.rev}`);
+      if (!ticket) {
+        const draft = buildDraft(nextRow, now);
+        if (draft) {
+          nextDrafts[draft.id] = draft;
+          draftsChanged = true;
+        }
+      }
+      queuedItems.push(safeItemMeta(nextRow));
       added++;
     }
-    if (!added && !upgraded && !rejected) return {status: "exists", count: 0};
+    if (!added && !upgraded && !rejected) {
+      if (matchedQueued) {
+        const meta = safeItemMeta(matchedQueued);
+        return {
+          status: "already_queued",
+          count: 0,
+          item: meta,
+          items: [meta],
+          pendingStatus: matchedQueued.lastStatus || (matchedQueued.protocolError ? "protocol_error" : "pending"),
+        };
+      }
+      return {status: "exists", count: 0};
+    }
     if (queue.length > 500 || new TextEncoder().encode(JSON.stringify(queue)).length > 7_500_000) {
+      await storage.remove("badgeClearAt");
       await storage.set({last: {status: "queue_full", at: Date.now()}});
       await badge();
       return {status: "queue_full"};
@@ -394,6 +906,7 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
     // Arm before committing to avoid losing a wake-up on service worker termination.
     await armAlarm();
     const update = {queue};
+    if (draftsChanged) update.drafts = pruneDrafts(nextDrafts);
     if (batch && (added > 0 || rejected > 0)) {
       const nextBatch = {
         id: batchID, total: added, done: 0, partial: 0, rejected,
@@ -409,10 +922,133 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
     }
     await storage.set(update);
     await badge();
-    return {status: "queued", count: added + upgraded};
+    return {
+      status: "queued",
+      count: added + upgraded,
+      items: queuedItems,
+      ...(queuedItems.length === 1 ? {item: queuedItems[0]} : {}),
+    };
   }).then(result => {
     if (result.status === "queued") drain(!ticket);
     return result;
+  });
+}
+
+export function retryItem(id) {
+  if (typeof id !== "string" || !id) return Promise.resolve({status: "not_found"});
+  return atomic(async () => {
+    const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
+    const {queue = []} = state;
+    const row = queue.find(item => item.id === id);
+    if (!row) return {status: "not_found"};
+    if (!canSend(row, state)) return {status: "paused"};
+    const nextQueue = queue.map(item =>
+      item.id === id
+        ? {
+            ...item,
+            lastStatus: undefined,
+            protocolError: false,
+            upgradeRetryAt: 0,
+            forceRetry: true,
+          }
+        : item
+    );
+    await storage.set({queue: nextQueue, retryAt: 0, failures: 0});
+    await badge();
+    return {status: "queued", id};
+  }).then(res => {
+    if (res.status === "queued") drain(false);
+    return res;
+  });
+}
+
+export function discardItem(id) {
+  if (typeof id !== "string" || !id) return Promise.resolve({status: "not_found"});
+  return atomic(async () => {
+    const state = await storage.get([
+      "queue", "drafts", "batch", "batchQueue", "last", "enabled", "visibleOnly", "richCapture", "catchUp",
+    ]);
+    const {queue = [], drafts = {}, batch, batchQueue = [], last} = state;
+    const target = queue.find(item => item.id === id);
+    if (!target) return {status: "not_found"};
+    const nextQueue = queue.filter(item => item.id !== id);
+    const update = {queue: nextQueue};
+    if (drafts && typeof drafts === "object" && id in drafts) {
+      const nextDrafts = {...drafts};
+      delete nextDrafts[id];
+      update.drafts = nextDrafts;
+    }
+    if (target.batchID && batch?.id === target.batchID) {
+      const stillInBatch = nextQueue.some(item => item.batchID === target.batchID);
+      if (!stillInBatch && batchQueue.length) {
+        const [promoted, ...rest] = batchQueue;
+        update.batch = promoted;
+        update.batchQueue = rest;
+      } else if (!stillInBatch) {
+        update.batch = null;
+      } else {
+        update.batch = {...batch, total: Math.max(batch.done, (batch.total || 0) - 1)};
+      }
+    } else if (target.batchID && batchQueue.some(b => b.id === target.batchID)) {
+      update.batchQueue = batchQueue
+        .map(b => b.id === target.batchID
+          ? {...b, total: Math.max(b.done, (b.total || 0) - 1)}
+          : b)
+        .filter(b => nextQueue.some(item => item.batchID === b.id));
+    }
+    const hasAttentionQueued = nextQueue.some(item =>
+      canSend(item, state) &&
+      ["upgrade_required", "protocol_error", "offline", "not_ready", "retry"].includes(item.lastStatus)
+    );
+    const lastMatchesDiscarded = last?.id && last.id === id;
+    const lastIsQueueError = ["upgrade_required", "protocol_error", "offline", "not_ready", "retry"].includes(last?.status);
+    if (lastMatchesDiscarded || (lastIsQueueError && !hasAttentionQueued)) {
+      await storage.remove("badgeClearAt");
+      update.last = null;
+    }
+    await storage.set(update);
+    await badge();
+    cancelFeedbackWaiters(target.id, target.rev);
+    return {status: "discarded", id};
+  });
+}
+
+async function maybeProbeV4Receipt() {
+  if (typeof chrome.runtime.connectNative !== "function") return null;
+  let portState;
+  try {
+    portState = ensurePort();
+  } catch {
+    return emptyReply("offline", 0);
+  }
+  if (!portState || portState.closed || portState.v4ReceiptAttempted) {
+    return null;
+  }
+  const cap = await nativeReply({v: 1, op: "capabilities", target: "v4_receipt"});
+  if (["offline", "retry", "not_ready"].includes(cap.status)) {
+    return cap;
+  }
+  if (activePortState === portState && !portState.closed) {
+    portState.v4ReceiptAttempted = true;
+  }
+  return null;
+}
+
+function packetForActivePort(packet) {
+  if (packet.v !== 4 &&
+      activePortState &&
+      !activePortState.closed &&
+      activePortState.caps.get("v4_receipt") === "v4_receipt") {
+    return {...packet, v: 4};
+  }
+  return packet;
+}
+
+function stillSendable(row) {
+  return atomic(async () => {
+    const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
+    const liveRow = (state.queue || []).find(item => item.id === row.id);
+    return Boolean(liveRow && (liveRow.rev || 1) === (row.rev || 1) && canSend(liveRow, state));
   });
 }
 
@@ -425,7 +1061,7 @@ async function deliver(force) {
       const now = Date.now();
       const next = queue.find(item => {
         if (skippedIncompatible.has(item.id) || !canSend(item, state)) return false;
-        if (force) return true;
+        if (force || item.forceRetry) return true;
         if (item.protocolError) return false;
         if ((item.upgradeRetryAt || 0) > now) return false;
         return !(retryAt > now);
@@ -434,15 +1070,21 @@ async function deliver(force) {
         await badge();
         return null;
       }
+      if (next.forceRetry) {
+        const cleaned = queue.map(item =>
+          item.id === next.id ? {...item, forceRetry: false} : item
+        );
+        await storage.set({queue: cleaned});
+      }
       await armAlarm();
       return {row: next, reverifyV1: verifyNextV1 || last?.status === "retry"};
     });
     if (!selected) return;
     const {row, reverifyV1} = selected;
     // Do not hold the queue while launching the host. More tabs can enqueue.
-    // Negotiate v2/v3 capability before sending structured packets so older hosts
-    // never reject and drop queued rich snapshots.
-    let status;
+    // Negotiate capability before sending v2/v3/v4 packets so older hosts
+    // never reject and drop queued rich snapshots or video ingests.
+    let reply;
     const shortLinkHosts = extraShortLinkHosts();
     let needsShortV1 = false;
     if (row.packet.v === 1 && typeof row.packet.url === "string") {
@@ -451,7 +1093,23 @@ async function deliver(force) {
         needsShortV1 = shortLinkHosts.has(h);
       } catch { needsShortV1 = false; }
     }
-    if (row.packet.v === 2 || row.packet.v === 3 || needsShortV1) {
+    if (row.packet.v === 4) {
+      const cap = await nativeReply({v: 1, op: "capabilities", target: "v4_video"});
+      if (cap.status === "v4_video") {
+        const receiptBlock = await maybeProbeV4Receipt();
+        if (receiptBlock) {
+          reply = receiptBlock;
+        } else {
+          if (!(await stillSendable(row))) continue;
+          reply = await nativeReply(row.packet);
+        }
+      } else if (["offline", "retry", "not_ready"].includes(cap.status)) {
+        reply = cap;
+      } else {
+        // NEVER silently downgrade video_ingest to page_rich or link.
+        reply = emptyReply("upgrade_required", 1);
+      }
+    } else if (row.packet.v === 2 || row.packet.v === 3 || needsShortV1) {
       const needsSocial = needsShortV1 || (row.packet.v === 3 &&
         (Boolean(row.packet.comments?.length) || row.packet.has_video === true));
       const probe = needsSocial
@@ -460,53 +1118,72 @@ async function deliver(force) {
           ? {v: 1, op: "capabilities", target: "v3"}
           : {v: 1, op: "capabilities"};
       const expectedCap = needsSocial ? "v3_social" : (row.packet.v === 3 ? "v3" : "v2");
-      const cap = await native(probe);
-      if (cap === expectedCap) {
-        // Re-check queue presence, revision, and live consent after the async capability round-trip.
-        const stillAllowed = await atomic(async () => {
-          const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
-          const liveRow = (state.queue || []).find(item => item.id === row.id);
-          return Boolean(liveRow && (liveRow.rev || 1) === (row.rev || 1) && canSend(liveRow, state));
-        });
-        if (!stillAllowed) continue;
-        status = await native(row.packet);
+      const cap = await nativeReply(probe);
+      if (cap.status === expectedCap) {
+        const receiptBlock = await maybeProbeV4Receipt();
+        if (receiptBlock) {
+          reply = receiptBlock;
+        } else {
+          // Re-check queue presence, revision, and live consent after async capability probes.
+          if (!(await stillSendable(row))) continue;
+          reply = await nativeReply(packetForActivePort(row.packet));
+        }
       } else if (
-        cap === "blocked" ||
-        (needsSocial && (cap === "v2" || cap === "v3")) ||
-        (row.packet.v === 3 && cap === "v2")
-      ) status = "upgrade_required";
-      else status = cap;
+        cap.status === "blocked" ||
+        (needsSocial && (cap.status === "v2" || cap.status === "v3")) ||
+        (row.packet.v === 3 && cap.status === "v2")
+      ) {
+        reply = emptyReply("upgrade_required", 1);
+      } else {
+        reply = cap;
+      }
     } else if (reverifyV1 && typeof chrome.runtime.connectNative === "function") {
       // After a mid-session retry (or worker restart with last=retry), verify the
       // fresh port handshake before sending a plain v1 save so a revoked origin
       // stays durable as retry instead of being deleted as terminal blocked.
-      const probeStatus = await native({v: 1, op: "ping"});
-      if (probeStatus !== "ready") {
-        if (probeStatus === "blocked" && activePortState) teardownPort(activePortState);
+      const probeReply = await nativeReply({v: 1, op: "ping"});
+      if (probeReply.status !== "ready") {
+        if (probeReply.status === "blocked" && activePortState) teardownPort(activePortState);
         verifyNextV1 = true;
-        status = probeStatus === "blocked" ? "retry" : probeStatus;
+        reply = emptyReply(probeReply.status === "blocked" ? "retry" : probeReply.status, 1);
       } else {
         verifyNextV1 = false;
-        const stillAllowed = await atomic(async () => {
-          const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
-          const liveRow = (state.queue || []).find(item => item.id === row.id);
-          return Boolean(liveRow && (liveRow.rev || 1) === (row.rev || 1) && canSend(liveRow, state));
-        });
-        if (!stillAllowed) continue;
-        status = await native(row.packet);
+        const receiptBlock = await maybeProbeV4Receipt();
+        if (receiptBlock) {
+          reply = receiptBlock;
+        } else {
+          if (!(await stillSendable(row))) continue;
+          reply = await nativeReply(packetForActivePort(row.packet));
+        }
       }
     } else {
-      status = await native(row.packet);
+      const receiptBlock = await maybeProbeV4Receipt();
+      if (receiptBlock) {
+        reply = receiptBlock;
+      } else {
+        if (!(await stillSendable(row))) continue;
+        reply = await nativeReply(packetForActivePort(row.packet));
+      }
     }
+
+    const status = reply.status;
     const done = terminal.has(status);
     let superseded = false;
+    let feedbackSnapshot = null;
     await atomic(async () => {
       const liveState = await storage.get([
-        "queue", "batch", "batchQueue", "enabled", "visibleOnly", "richCapture", "catchUp", "failures",
+        "queue", "drafts", "batch", "batchQueue", "enabled", "visibleOnly", "richCapture",
+        "catchUp", "failures", "feedbacks",
       ]);
-      const {queue = [], batch, batchQueue = [], catchUp, failures = 0} = liveState;
+      const {queue = [], drafts = {}, batch, batchQueue = [], catchUp, failures = 0, feedbacks = {}} = liveState;
       const liveRow = queue.find(item => item.id === row.id);
-      if (liveRow && (liveRow.rev || 1) !== (row.rev || 1)) {
+      if (!liveRow) {
+        // The row was discarded while this save was in flight; ignore the late receipt.
+        superseded = true;
+        await badge();
+        return;
+      }
+      if ((liveRow.rev || 1) !== (row.rev || 1)) {
         // The row was upgraded in place while this receipt was in flight. Preserve the
         // newer revision and ignore the stale receipt so upgraded text is never dropped.
         superseded = true;
@@ -516,7 +1193,34 @@ async function deliver(force) {
         await badge();
         return;
       }
-      const update = {last: {status, at: Date.now()}};
+      const now = Date.now();
+      feedbackSnapshot = buildFeedback(row, reply, now);
+      const update = {
+        last: feedbackSnapshot,
+        lastFeedback: feedbackSnapshot,
+        feedbacks: storeFeedback(feedbacks, feedbackSnapshot),
+      };
+      if (!row.auto && drafts && typeof drafts === "object") {
+        const nextDrafts = {...drafts};
+        let draftsDirty = false;
+        if (blockedDraftStatuses.has(status)) {
+          const existingDraft = nextDrafts[row.id] || buildDraft(row, now);
+          if (existingDraft) {
+            nextDrafts[row.id] = {...existingDraft, blocked: true, status, at: now};
+            draftsDirty = true;
+          }
+        } else if (done) {
+          if (row.id in nextDrafts) {
+            delete nextDrafts[row.id];
+            draftsDirty = true;
+          }
+          if (row.sourceDraftId && row.sourceDraftId in nextDrafts) {
+            delete nextDrafts[row.sourceDraftId];
+            draftsDirty = true;
+          }
+        }
+        if (draftsDirty) update.drafts = pruneDrafts(nextDrafts);
+      }
       if (done) {
         update.queue = queue.filter(item => item.id !== row.id);
         if (catchUp && status !== "blocked" && row.packet.mode.startsWith("bookmark")) {
@@ -544,7 +1248,12 @@ async function deliver(force) {
         const stillHasUpgrade = update.queue.some(item =>
           item.lastStatus === "upgrade_required" && canSend(item, liveState));
         if (stillHasUpgrade && !attention.has(status)) {
-          update.last = {status: "upgrade_required", at: Date.now()};
+          update.last = {status: "upgrade_required", at: now};
+          await storage.remove("badgeClearAt");
+        } else if (!attention.has(status)) {
+          update.badgeClearAt = now + BADGE_CLEAR_MS;
+        } else {
+          await storage.remove("badgeClearAt");
         }
         if (row.batchID && batch?.id === row.batchID) {
           const nextBatch = {...batch, done: batch.done + 1,
@@ -564,6 +1273,7 @@ async function deliver(force) {
         }
       } else if (status === "upgrade_required") {
         // Keep incompatible items queued with exponential backoff (2m..360m) without blocking v1.
+        await storage.remove("badgeClearAt");
         update.queue = queue.map(item => {
           if (item.id !== row.id) return item;
           const nextFails = Math.min(9, (item.upgradeFailures || 0) + 1);
@@ -572,21 +1282,31 @@ async function deliver(force) {
             ...item,
             lastStatus: "upgrade_required",
             upgradeFailures: nextFails,
-            upgradeRetryAt: Date.now() + delayMin * 60000,
+            upgradeRetryAt: now + delayMin * 60000,
           };
         });
       } else if (status === "protocol_error") {
         // Non-terminal/unexpected save reply (e.g. "ready"): stop spin-retrying and keep durable.
+        await storage.remove("badgeClearAt");
         update.queue = queue.map(item =>
           item.id === row.id ? {...item, lastStatus: "protocol_error", protocolError: true} : item
         );
       } else {
+        await storage.remove("badgeClearAt");
+        update.queue = queue.map(item =>
+          item.id === row.id ? {...item, lastStatus: status} : item
+        );
         update.failures = Math.min(6, failures + 1);
-        update.retryAt = Date.now() + Math.min(30, 2 ** failures) * 60000;
+        update.retryAt = now + Math.min(30, 2 ** failures) * 60000;
       }
       await storage.set(update);
       await badge();
     });
+    if (feedbackSnapshot) {
+      resolveFeedbackWaiters(feedbackSnapshot);
+    } else if (superseded) {
+      cancelFeedbackWaiters(row.id, row.rev);
+    }
     if (superseded) {
       force = false;
       continue;
@@ -630,6 +1350,8 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === clock) drain();
 });
 chrome.runtime.onStartup.addListener(async () => {
+  await reconcileBadge();
   await installBookmarks();
   await drain(true);
 });
+reconcileBadge().catch(() => {});

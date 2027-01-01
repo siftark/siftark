@@ -110,6 +110,9 @@ impl Desk {
         self.unplaced = false;
         self.expanded = false;
         self.parallel = false;
+        if self.split_selected.as_ref().map(|s| s.id.as_str()) != Some(target.id.as_str()) {
+            self.video_desc_expanded_for = None;
+        }
         self.original = target.doc.is_some();
         self.ai.reset_turn();
         self.ask_list_scope = false;
@@ -167,6 +170,10 @@ impl Desk {
         self.expanded = false;
         self.preview = None;
         self.unplaced = false;
+        if !matches!(&route, Route::Read(t, _) | Route::Beside(t, ..) if self.active_article().is_some_and(|a| a.id == t.id))
+        {
+            self.video_desc_expanded_for = None;
+        }
         // Search, bookmarks and citations always open on the actual source.
         // Following "接着读" keeps the selected language within this capture.
         self.original = match &route {

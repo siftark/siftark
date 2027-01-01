@@ -114,6 +114,9 @@ impl Desk {
                 Pending::TxEndpointSave => {
                     self.notice = Some(error);
                 }
+                Pending::CheckUpdates => {
+                    // Background update probe degrades quietly if an older service does not implement it.
+                }
                 _ => self.notice = Some(error),
             }
             cx.notify();
@@ -132,6 +135,22 @@ impl Desk {
             Pending::Theme(choice) => {
                 self.nav.theme = choice;
                 self.apply_appearance(window, cx);
+            }
+            Pending::CheckUpdates => {
+                if let Ok(check) = serde_json::from_value::<UpdateCheck>(data) {
+                    let had_cursor = !self.update_cursor.is_empty();
+                    if !check.cursor.is_empty() {
+                        self.update_cursor = check.cursor;
+                    }
+                    let counts_changed = check.active_tasks_count != self.nav.active_tasks_count
+                        || check.pending_actions_count != self.nav.pending_actions_count;
+                    if had_cursor && check.changed {
+                        self.silent_refresh_current();
+                    } else if counts_changed {
+                        self.nav.active_tasks_count = check.active_tasks_count;
+                        self.refresh_nav();
+                    }
+                }
             }
             Pending::Nav => match serde_json::from_value::<Nav>(data) {
                 Ok(nav) => {
@@ -373,6 +392,12 @@ impl Desk {
                         let again = matches!(article.status.as_str(), "working" | "waiting")
                             || (self.nav.ai_ready
                                 && matches!(article.translation, Some(Translation::Queued)))
+                            || article.stage_progress.as_ref().is_some_and(|sp| {
+                                matches!(
+                                    sp.status.as_str(),
+                                    "working" | "waiting" | "running" | "queued"
+                                )
+                            })
                             || article
                                 .transcription
                                 .as_ref()
@@ -386,6 +411,7 @@ impl Desk {
                         ) {
                             self.notice = None;
                         }
+                        self.record_article_focus(&article);
                         self.split_selected = Some(article.target(article.focus.clone()));
                         self.split_article = SplitDetail::Ready(Box::new(article));
                         if let Some(offset) = self.resume_detail_scroll.take() {
@@ -449,38 +475,31 @@ impl Desk {
                 }
                 self.page = page;
                 let mut again = false;
+                let mut loaded_focus: Option<Value> = None;
                 match &self.page {
                     Page::Chat(c) => {
-                        again = c.active.as_ref().is_some_and(Run::busy)
-                            || c.messages.iter().any(|m| {
-                                m.actions.iter().any(|a| {
-                                    matches!(a.state.as_str(), "confirmed" | "queued" | "running")
-                                })
-                            });
+                        let chat_running = c.active.as_ref().is_some_and(Run::busy);
+                        again = Self::chat_needs_poll(c);
                         if self.resume_scroll.is_none()
                             && at_end
-                            && (c.messages.len() > old_count || was_running && !again)
+                            && (c.messages.len() > old_count || was_running && !chat_running)
                         {
                             self.scroll.scroll_to_bottom();
                         }
                     }
                     Page::Activity(items) => {
-                        again = items
-                            .items
+                        again = items.items.iter().any(|item| {
+                            matches!(
+                                item.status.as_str(),
+                                "working" | "waiting" | "running" | "queued"
+                            )
+                        }) || items
+                            .actions
                             .iter()
-                            .any(|item| matches!(item.status.as_str(), "working" | "waiting"))
-                            || items.actions.iter().any(|a| {
-                                matches!(a.state.as_str(), "confirmed" | "queued" | "running")
-                            })
+                            .any(|a| matches!(a.state.as_str(), "confirmed" | "queued" | "running"))
                     }
                     Page::Article(a) => {
-                        if let Some(cid) = &a.capture {
-                            self.last_focus = Some(json!({
-                                "resource_id": a.id,
-                                "capture_id": cid,
-                                "source": "reader",
-                            }));
-                        }
+                        loaded_focus = Self::article_focus_payload(a);
                         if should_clear_translation_notice(
                             self.notice.as_deref(),
                             a.translation.as_ref(),
@@ -490,6 +509,12 @@ impl Desk {
                         again = matches!(a.status.as_str(), "working" | "waiting")
                             || (self.nav.ai_ready
                                 && matches!(a.translation, Some(Translation::Queued)))
+                            || a.stage_progress.as_ref().is_some_and(|sp| {
+                                matches!(
+                                    sp.status.as_str(),
+                                    "working" | "waiting" | "running" | "queued"
+                                )
+                            })
                             || a.transcription
                                 .as_ref()
                                 .and_then(|t| t.action.as_ref())
@@ -498,6 +523,9 @@ impl Desk {
                                 });
                     }
                     _ => {}
+                }
+                if let Some(focus) = loaded_focus {
+                    self.last_focus = Some(focus);
                 }
                 if let Page::Article(a) = &self.page {
                     if a.chat.is_some()
@@ -608,7 +636,7 @@ impl Desk {
                     self.scroll.set_offset(offset);
                 }
                 if !again
-                    && matches!(&self.page,Page::Article(a) if a.chat.as_ref().and_then(|c|c.active.as_ref()).is_some_and(Run::busy))
+                    && matches!(&self.page, Page::Article(a) if a.chat.as_ref().is_some_and(Self::chat_needs_poll))
                 {
                     self.poll_companion(cx);
                 }
@@ -786,6 +814,17 @@ impl Desk {
                         && let Some(id) = data["id"].as_str()
                     {
                         self.go(Route::Read(Target::latest(id), None), window, cx);
+                    } else if op == "reparse_video"
+                        && !matches!(self.route, Route::Activity(_))
+                        && let Some(id) = data["id"].as_str()
+                    {
+                        if matches!(self.page, Page::Shelf(_)) {
+                            self.split_pinned_version = false;
+                            self.load_split_article(Target::latest(id), None, false, false);
+                            self.load();
+                        } else {
+                            self.go(Route::Read(Target::latest(id), None), window, cx);
+                        }
                     } else if op != "export" {
                         self.load();
                         if matches!(self.page, Page::Shelf(_)) && self.split_selected.is_some() {

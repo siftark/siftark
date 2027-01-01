@@ -13,6 +13,86 @@ fn format_timecode(ms: u64) -> String {
     }
 }
 
+fn format_duration(seconds: f64, estimated: bool) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return String::new();
+    }
+    let total_secs = seconds.round() as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let core = if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    };
+    if estimated {
+        format!("≈ {core}")
+    } else {
+        core
+    }
+}
+
+fn should_show_video_status_strip(a: &Article) -> bool {
+    if a.needs_reparse {
+        return true;
+    }
+    if let Some(sp) = &a.stage_progress
+        && matches!(
+            sp.status.as_str(),
+            "working"
+                | "waiting"
+                | "running"
+                | "queued"
+                | "failed"
+                | "partial"
+                | "needs_content"
+                | "awaiting_authorization"
+        )
+    {
+        return true;
+    }
+    if let Some(tx) = &a.transcription {
+        let attention_action = tx.action.as_ref().is_some_and(|act| {
+            !matches!(act.state.as_str(), "completed" | "cancelled" | "denied") || a.docs.is_empty()
+        });
+        let attention_state = matches!(
+            tx.state.as_str(),
+            "awaiting_authorization"
+                | "pending"
+                | "queued"
+                | "running"
+                | "failed"
+                | "unavailable"
+                | "needs_transcription"
+                | "not_transcribed"
+                | "no_captions"
+                | "untranscribed"
+        );
+        if tx.can_start_local || tx.can_request_local || attention_action || attention_state {
+            return true;
+        }
+    }
+    false
+}
+
+fn video_jump_action(
+    a: &Article,
+    ms: u64,
+    sample: bool,
+    extra_prefixes: &[String],
+    embed_rules: &[EmbedRule],
+) -> Option<Act> {
+    let pb = a.playback.as_ref()?;
+    if !sample
+        && let Ok(secs) = u32::try_from(ms / 1000)
+        && crate::player::build_embed_url(pb, Some(secs), embed_rules).is_some()
+    {
+        return Some(Act::PlayInline(Some(secs)));
+    }
+    time_jump_url(pb, ms, extra_prefixes).map(Act::OpenExternal)
+}
+
 fn time_jump_url(pb: &Playback, ms: u64, extra_prefixes: &[String]) -> Option<String> {
     if !pb.supports_time || !is_allowed_external_url(&pb.watch_url, extra_prefixes) {
         return None;
@@ -81,7 +161,7 @@ impl Ui<'_, '_> {
                 mark("read", !a.read),
             ))
             .child(div().h(px(1.)).bg(rgb(p.line)).mx(px(4.)))
-            .when(a.readable, |e| {
+            .when(a.has_companion_access() && a.capture.is_some(), |e| {
                 e.child(self.icon(
                     "open-companion",
                     "messages-square",
@@ -885,6 +965,374 @@ impl Ui<'_, '_> {
             .audit_landmark("repo-profile-card")
     }
 
+    fn video_status_strip(&self, a: &Article) -> impl IntoElement {
+        let p = self.p;
+        if a.needs_reparse {
+            return row()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(11.))
+                .mb(px(14.))
+                .rounded(px(10.))
+                .bg(rgb(p.soft))
+                .border_1()
+                .border_l_2()
+                .border_color(rgb(p.amber))
+                .child(glyph("info", 15., p.amber))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(title(13.5, p.text).child("这条剪藏来自旧版网页抓取"))
+                        .child(
+                            type_size(12.5, p.muted)
+                                .child("重新解析后可补全标准播放器、时长、简介、章节与转写入口。"),
+                        ),
+                )
+                .when(!self.d.sample, |r| {
+                    r.child(self.button(
+                        "reparse-video-btn",
+                        "重新解析为标准视频",
+                        Act::ReparseVideo(a.id.clone()),
+                        true,
+                    ))
+                })
+                .audit_landmark("video-status-strip");
+        }
+        let sp = a.stage_progress.as_ref();
+        let tx = a.transcription.as_ref();
+        let active_action = tx.and_then(|t| t.action.as_ref()).is_some_and(|act| {
+            matches!(
+                act.state.as_str(),
+                "pending_confirmation" | "confirmed" | "queued" | "running"
+            )
+        });
+        let is_working = sp
+            .is_some_and(|s| matches!(s.status.as_str(), "working" | "running" | "queued"))
+            || tx.is_some_and(|t| {
+                matches!(t.state.as_str(), "running" | "queued")
+                    || t.action.as_ref().is_some_and(|act| {
+                        matches!(act.state.as_str(), "confirmed" | "queued" | "running")
+                    })
+            });
+        let is_failed = sp.is_some_and(|s| s.status == "failed")
+            || tx.is_some_and(|t| {
+                t.state == "failed" || t.action.as_ref().is_some_and(|act| act.state == "failed")
+            });
+        let bar_tone = if is_failed {
+            p.error
+        } else if is_working {
+            p.accent
+        } else {
+            p.amber
+        };
+        let label_text = if let Some(s) = sp.filter(|s| !s.label.is_empty()) {
+            s.label.clone()
+        } else if let Some(act) = tx.and_then(|t| t.action.as_ref()) {
+            match act.state.as_str() {
+                "pending_confirmation" => "等待确认本地转写".to_owned(),
+                "confirmed" | "queued" => "正在排队转写".to_owned(),
+                "running" => "正在本地转写".to_owned(),
+                "failed" => "转写未完成".to_owned(),
+                "partial" => "已生成部分文字稿".to_owned(),
+                _ => "本地转写".to_owned(),
+            }
+        } else if let Some(t) = tx {
+            match t.state.as_str() {
+                "running" => "正在本地转写".to_owned(),
+                "queued" => "正在排队转写".to_owned(),
+                "failed" => "转写未完成".to_owned(),
+                "awaiting_authorization" => "待本地转写".to_owned(),
+                _ => "尚未生成文字稿".to_owned(),
+            }
+        } else {
+            "处理中".to_owned()
+        };
+        let chunk_note = tx
+            .and_then(|t| {
+                if t.chunk_total > 0 {
+                    Some(format!("第 {}/{} 段", t.chunk_done, t.chunk_total))
+                } else {
+                    t.action
+                        .as_ref()
+                        .and_then(|act| match (act.segment, act.total_segments) {
+                            (Some(s), Some(total)) if total > 0 => {
+                                Some(format!("第 {s}/{total} 段"))
+                            }
+                            _ => None,
+                        })
+                }
+            })
+            .or_else(|| {
+                sp.and_then(|s| (s.total > 0).then(|| format!("步骤 {}/{}", s.step, s.total)))
+            });
+        let progress_opt = sp
+            .and_then(|s| s.progress)
+            .or_else(|| {
+                tx.and_then(|t| {
+                    (t.chunk_total > 0).then(|| t.chunk_done as f32 / t.chunk_total as f32)
+                })
+            })
+            .or_else(|| sp.and_then(|s| (s.total > 0).then(|| s.step as f32 / s.total as f32)));
+        let show_bar = is_working
+            || progress_opt.is_some()
+            || sp.is_some_and(|s| matches!(s.status.as_str(), "waiting" | "queued"));
+        let detail_text = sp
+            .filter(|s| !s.detail.is_empty())
+            .map(|s| s.detail.clone())
+            .or_else(|| {
+                tx.filter(|t| !t.reason.is_empty())
+                    .map(|t| t.reason.clone())
+            });
+        let show_start_local =
+            !self.d.sample && !active_action && tx.is_some_and(|t| t.can_start_local);
+        let show_legacy_request = !self.d.sample
+            && !show_start_local
+            && !active_action
+            && tx.is_some_and(|t| t.can_request_local && t.local_ready && t.action.is_none());
+        let show_configure_local = !self.d.sample
+            && !show_start_local
+            && tx.is_some_and(|t| t.can_request_local && !t.local_ready && t.action.is_none());
+        let show_tx_card = tx.and_then(|t| t.action.as_ref()).filter(|act| {
+            !matches!(act.state.as_str(), "completed" | "cancelled" | "denied") || a.docs.is_empty()
+        });
+        col()
+            .w_full()
+            .min_w_0()
+            .p(px(12.))
+            .mb(px(14.))
+            .gap(px(8.))
+            .rounded(px(10.))
+            .bg(rgb(p.soft))
+            .border_1()
+            .border_color(rgb(p.line))
+            .child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(glyph(
+                        if is_failed {
+                            "circle-alert"
+                        } else if is_working {
+                            "loader-circle"
+                        } else {
+                            "audio-lines"
+                        },
+                        15.,
+                        bar_tone,
+                    ))
+                    .child(title(13.5, p.text).child(label_text))
+                    .when_some(chunk_note, |r, note| {
+                        r.child(self.pill(note, p.muted, p.paper))
+                    })
+                    .child(fill())
+                    .when(show_start_local, |r| {
+                        r.child(self.button(
+                            "start-local-tx",
+                            "开始本地转写",
+                            Act::StartLocalTranscription(a.id.clone(), a.capture.clone()),
+                            true,
+                        ))
+                        .when(tx.is_some_and(|t| !t.local_ready), |r| {
+                            r.child(self.button(
+                                "open-tx-settings",
+                                "转写设置",
+                                Act::Ai(AiAction::Tab(AiTab::Transcription)),
+                                false,
+                            ))
+                        })
+                    })
+                    .when(show_legacy_request, |r| {
+                        r.child(self.button(
+                            "request-local-tx",
+                            "本地转写",
+                            Act::Command(
+                                "request_transcription",
+                                json!({
+                                    "rid": a.id,
+                                    "capture": a.capture,
+                                    "keep_audio": false
+                                }),
+                            ),
+                            true,
+                        ))
+                        .child(self.button(
+                            "open-tx-settings",
+                            "转写设置",
+                            Act::Ai(AiAction::Tab(AiTab::Transcription)),
+                            false,
+                        ))
+                    })
+                    .when(show_configure_local, |r| {
+                        r.child(self.button(
+                            "configure-local-tx",
+                            "配置本地转写",
+                            Act::Ai(AiAction::Tab(AiTab::Transcription)),
+                            true,
+                        ))
+                    }),
+            )
+            .when(show_bar, |c| {
+                c.child(self.progress_bar(progress_opt, bar_tone, 3.5))
+            })
+            .when(show_start_local || show_legacy_request, |c| {
+                c.child(type_size(11.5, p.hint).child("在本机转写，默认不长期保留音频"))
+            })
+            .when_some(detail_text, |c, detail| {
+                c.child(type_size(12., p.muted).child(detail))
+            })
+            .when_some(show_tx_card, |c, card| {
+                c.child(self.action_card("reader-tx", card))
+            })
+            .audit_landmark("video-status-strip")
+    }
+
+    fn video_metadata_sections(&self, a: &Article, vm: &VideoMetadata) -> Div {
+        let p = self.p;
+        let desc = vm.description.trim();
+        let desc_key = format!("{}/{}", a.id, a.capture.as_deref().unwrap_or(""));
+        let expanded = self.d.is_video_desc_expanded(&a.id, a.capture.as_deref());
+        let extra_prefixes = &self.d.nav.features.external_url_prefixes;
+        let embed_rules = &self.d.nav.features.embed_rules;
+        col()
+            .w_full()
+            .min_w_0()
+            .gap(px(10.))
+            .mb(px(16.))
+            .when(!desc.is_empty(), |c| {
+                let preview = truncate_cjk(desc, 68);
+                c.child(
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(10.))
+                        .bg(rgb(p.soft))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .gap(px(8.))
+                        .child(
+                            press(
+                                "toggle-video-desc",
+                                Act::ToggleVideoDescription(desc_key),
+                                self.cx,
+                            )
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .child(glyph(
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                14.,
+                                p.muted,
+                            ))
+                            .child(title(12.5, p.ink).flex_shrink_0().child("视频简介"))
+                            .when(!expanded, |r| {
+                                r.child(
+                                    type_size(12., p.hint)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(preview),
+                                )
+                            }),
+                        )
+                        .when(expanded, |e| {
+                            e.child(
+                                div().w_full().min_w_0().text_color(rgb(p.ink)).child(
+                                    Label::new(desc.to_owned())
+                                        .selectable(true)
+                                        .w_full()
+                                        .text_size(px(13.))
+                                        .line_height(px(21.)),
+                                ),
+                            )
+                        })
+                        .audit_landmark("video-description"),
+                )
+            })
+            .when(!vm.chapters.is_empty(), |c| {
+                c.child(
+                    col()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(10.))
+                        .bg(rgb(p.soft))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .gap(px(6.))
+                        .child(
+                            title(12.5, p.ink).child(format!("章节目录 · {}", vm.chapters.len())),
+                        )
+                        .children(vm.chapters.iter().enumerate().map(|(i, ch)| {
+                            let tc = format_timecode(ch.start_ms);
+                            let jump_act = video_jump_action(
+                                a,
+                                ch.start_ms,
+                                self.d.sample,
+                                extra_prefixes,
+                                embed_rules,
+                            );
+                            let inner = row()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(10.))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(if jump_act.is_some() {
+                                            p.accent
+                                        } else {
+                                            p.muted
+                                        }))
+                                        .flex_shrink_0()
+                                        .child(tc),
+                                )
+                                .child(
+                                    type_size(13., p.ink)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(ch.title.clone()),
+                                )
+                                .when(jump_act.is_some(), |r| {
+                                    r.child(glyph("arrow-up-right", 12., p.hint))
+                                });
+                            if let Some(act) = jump_act {
+                                press(("video-chapter", i), act, self.cx)
+                                    .w_full()
+                                    .min_w_0()
+                                    .rounded(px(6.))
+                                    .hover(move |s| s.bg(rgb(p.hover)))
+                                    .child(inner)
+                                    .into_any_element()
+                            } else {
+                                inner.into_any_element()
+                            }
+                        }))
+                        .audit_landmark("video-chapters"),
+                )
+            })
+    }
+
     pub(super) fn reader(&self, a: &Article) -> Div {
         let p = self.p;
         let start = a.focus.is_none()
@@ -1075,12 +1523,26 @@ impl Ui<'_, '_> {
                                     .child(name.to_owned()),
                             )
                         })
-                        .when_some(first, |e, v| {
-                            e.child(
-                                type_size(12.5, p.hint)
-                                    .child(v.date.chars().take(10).collect::<String>()),
-                            )
-                        })
+                        .when_some(
+                            a.video_metadata
+                                .as_ref()
+                                .and_then(|vm| vm.published_at.as_deref())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.trim().chars().take(10).collect::<String>())
+                                .or_else(|| first.map(|v| v.date.chars().take(10).collect())),
+                            |e, date_str| e.child(type_size(12.5, p.hint).child(date_str)),
+                        )
+                        .when_some(
+                            a.video_metadata.as_ref().and_then(|vm| {
+                                let formatted =
+                                    format_duration(vm.duration_s?, vm.duration_estimated);
+                                (!formatted.is_empty()).then_some(formatted)
+                            }),
+                            |e, dur| {
+                                e.child(type_size(12.5, p.hint).child("·"))
+                                    .child(type_size(12.5, p.muted).child(dur))
+                            },
+                        )
                         .when_some(a.total.filter(|n| *n > 0), |e, n| {
                             e.child(type_size(12.5, p.hint).child(format!("{n} 段")))
                         })
@@ -1296,6 +1758,17 @@ impl Ui<'_, '_> {
                     })
                 },
             )
+            .when(start && should_show_video_status_strip(a), |e| {
+                e.child(self.video_status_strip(a))
+            })
+            .when(start, |e| {
+                e.when_some(
+                    a.video_metadata
+                        .as_ref()
+                        .filter(|vm| !vm.description.trim().is_empty() || !vm.chapters.is_empty()),
+                    |e, vm| e.child(self.video_metadata_sections(a, vm)),
+                )
+            })
             .when(start, |e| {
                 e.when_some(a.repo_profile.as_ref(), |e, rp| {
                     e.child(self.repo_profile_card(rp))
@@ -1402,86 +1875,6 @@ impl Ui<'_, '_> {
                                         Act::ImportSource(a.url.clone()),
                                         false,
                                     )))
-                                },
-                            )
-                            .when_some(
-                                a.transcription.as_ref().filter(|t| {
-                                    t.can_request_local
-                                        || t.action.is_some()
-                                        || t.state == "awaiting_authorization"
-                                }),
-                                |e, tx| {
-                                    e.child(
-                                        col()
-                                            .mt(px(8.))
-                                            .gap(px(8.))
-                                            .when_some(tx.action.as_ref(), |c, card| {
-                                                c.child(self.action_card("reader-tx", card))
-                                            })
-                                            .when(
-                                                !tx.action.as_ref().is_some_and(|act| {
-                                                    matches!(
-                                                        act.state.as_str(),
-                                                        "pending_confirmation"
-                                                            | "confirmed"
-                                                            | "queued"
-                                                            | "running"
-                                                    )
-                                                }) && tx.can_request_local
-                                                    && tx.local_ready,
-                                                |c| {
-                                                    c.child(
-                                                        row()
-                                                            .gap(px(8.))
-                                                            .flex_wrap()
-                                                            .child(self.button(
-                                                                "request-local-tx",
-                                                                "本地转写",
-                                                                Act::Command(
-                                                                    "request_transcription",
-                                                                    json!({
-                                                                        "rid": a.id,
-                                                                        "capture": a.capture,
-                                                                        "keep_audio": false
-                                                                    }),
-                                                                ),
-                                                                true,
-                                                            ))
-                                                            .child(self.button(
-                                                                "open-tx-settings",
-                                                                "转写设置",
-                                                                Act::Ai(AiAction::Tab(
-                                                                    AiTab::Transcription,
-                                                                )),
-                                                                false,
-                                                            )),
-                                                    )
-                                                },
-                                            )
-                                            .when(
-                                                tx.action.is_none()
-                                                    && tx.can_request_local
-                                                    && !tx.local_ready,
-                                                |c| {
-                                                    c.child(row().gap(px(8.)).flex_wrap().child(
-                                                        self.button(
-                                                            "configure-local-tx",
-                                                            "配置本地转写",
-                                                            Act::Ai(AiAction::Tab(
-                                                                AiTab::Transcription,
-                                                            )),
-                                                            true,
-                                                        ),
-                                                    ))
-                                                },
-                                            )
-                                            .when(!tx.reason.is_empty(), |c| {
-                                                c.child(
-                                                    type_size(12., p.muted)
-                                                        .child(tx.reason.clone()),
-                                                )
-                                            }),
-                                    )
                                 },
                             )
                             .when(a.action == "login" && a.transcription.is_none(), |e| {
@@ -1718,7 +2111,10 @@ impl Ui<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Playback, clean_x_block_text, time_jump_url};
+    use super::{
+        Article, Playback, TranscriptionSummary, clean_x_block_text, format_duration,
+        should_show_video_status_strip, time_jump_url,
+    };
 
     #[test]
     fn clean_x_block_text_strips_standalone_and_prefixed_url_headers() {
@@ -1762,5 +2158,75 @@ mod tests {
             time_jump_url(&pb, 42_500, &[]).as_deref(),
             Some("https://www.youtube.com/watch?v=abc123&t=42#section")
         );
+    }
+
+    #[test]
+    fn format_duration_handles_minutes_hours_estimated_and_invalid_values() {
+        assert_eq!(format_duration(742.0, false), "12:22");
+        assert_eq!(format_duration(742.0, true), "≈ 12:22");
+        assert_eq!(format_duration(3725.0, false), "1:02:05");
+        assert_eq!(format_duration(65.4, true), "≈ 01:05");
+        assert_eq!(format_duration(0.0, false), "");
+        assert_eq!(format_duration(-5.0, false), "");
+        assert_eq!(format_duration(f64::NAN, true), "");
+    }
+
+    #[test]
+    fn video_status_strip_remains_visible_on_ready_and_saved_videos() {
+        let base_json = serde_json::json!({
+            "id": "v1",
+            "title": "Sample Video",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "platform": "youtube",
+            "capture": "c1",
+            "read": false,
+            "pinned": false,
+            "status": "ready",
+            "action": "",
+            "message": "",
+            "label": "已保存",
+            "readable": true,
+            "overview": "",
+            "points": [],
+            "summary": [],
+            "summary_clipped": false,
+            "docs": [{"id": "d1", "kind": "paragraph", "text": "intro", "pos": 0, "ms": null, "translated": null}],
+            "next": null,
+            "total": 1,
+            "focus": null,
+            "version_note": null,
+            "bookmark": null,
+            "versions": [],
+            "images": [],
+            "unplaced": [],
+            "topics": [],
+            "tags": [],
+            "notes": [],
+            "threads": [],
+            "chat": null
+        });
+        let mut ready_video: Article = serde_json::from_value(base_json).unwrap();
+        assert!(!should_show_video_status_strip(&ready_video));
+
+        ready_video.transcription = Some(TranscriptionSummary {
+            state: "awaiting_authorization".into(),
+            can_start_local: true,
+            ..Default::default()
+        });
+        assert!(should_show_video_status_strip(&ready_video));
+
+        ready_video.status = "saved".into();
+        ready_video.transcription = None;
+        ready_video.needs_reparse = true;
+        assert!(should_show_video_status_strip(&ready_video));
+
+        ready_video.needs_reparse = false;
+        ready_video.transcription = Some(TranscriptionSummary {
+            state: "completed".into(),
+            can_start_local: false,
+            can_request_local: false,
+            ..Default::default()
+        });
+        assert!(!should_show_video_status_strip(&ready_video));
     }
 }

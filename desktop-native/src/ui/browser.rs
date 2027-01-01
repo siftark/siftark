@@ -1,6 +1,28 @@
 //! The Native Messaging host writes without a window. GPUI only reads receipts and handles setup.
 use super::*;
 
+fn browser_item_type_label(item: &BrowserItem) -> &'static str {
+    if item.waiting {
+        return "待补正文";
+    }
+    match item.label.as_str() {
+        "视频" => "视频",
+        "网页正文" => "网页正文",
+        "选段" => "选段",
+        "链接" | "仅链接" | "文件链接" => "链接",
+        "帖子" | "已收原帖" | "已补原件" => "帖子",
+        "图文" | "已收图文" => "图文",
+        "正文" | "已收正文" => match item.source_kind.as_str() {
+            "video" | "youtube" => "视频",
+            "x" => "帖子",
+            _ => "网页正文",
+        },
+        _ if item.bookmark || item.source_kind == "x" => "帖子",
+        _ if matches!(item.source_kind.as_str(), "video" | "youtube") => "视频",
+        _ => "网页正文",
+    }
+}
+
 impl Ui<'_, '_> {
     fn connect_browser(&self, inbox: &BrowserInbox) -> Div {
         let p = self.p;
@@ -309,12 +331,67 @@ impl Ui<'_, '_> {
                 .child(
                     type_size(12.5, if item.waiting { p.amber } else { p.muted })
                         .flex_shrink_0()
-                        .child(item.label.clone()),
+                        .child(browser_item_type_label(item)),
                 )
                 .child(glyph("chevron-right", 14., p.hint))
             }))
             .child(self.pages(&inbox.list, |page| {
                 Route::Browser(section, page, client.clone())
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowserItem, Target, browser_item_type_label};
+
+    fn item(label: &str, source_kind: &str, bookmark: bool, waiting: bool) -> BrowserItem {
+        BrowserItem {
+            target: Target::latest("r1"),
+            title: "t".into(),
+            host: "example.org".into(),
+            source_kind: source_kind.into(),
+            avatar: None,
+            label: label.into(),
+            bookmark,
+            waiting,
+            date: "2027-01-01".into(),
+        }
+    }
+
+    #[test]
+    fn browser_item_type_label_normalizes_canonical_and_legacy_labels() {
+        assert_eq!(
+            browser_item_type_label(&item("视频", "youtube", false, false)),
+            "视频"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("正文", "video", false, false)),
+            "视频"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("已收正文", "web", false, false)),
+            "网页正文"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("选段", "web", false, false)),
+            "选段"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("仅链接", "web", false, false)),
+            "链接"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("已收原帖", "x", true, false)),
+            "帖子"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("已收图文", "x", true, false)),
+            "图文"
+        );
+        assert_eq!(
+            browser_item_type_label(&item("待补正文", "x", true, true)),
+            "待补正文"
+        );
     }
 }

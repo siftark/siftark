@@ -126,6 +126,7 @@ class TestWithSubtitleFullChain:
         assert [a["kind"] for a in manifest["artifacts"]] == [
             "subtitle_raw",
             "transcript_readable",
+            "video_metadata",
         ]
 
         # catalog 三表 + resources 回填
@@ -138,7 +139,11 @@ class TestWithSubtitleFullChain:
         assert cap["access_state"] == "public"
         assert cap["dir"] == f"objects/{rid}/captures/{cid}"
         assert cap["resolved_page_url"] == WATCH_URL
-        assert _artifact_names(conn, cid) == {"subtitle.raw.vtt", "transcript.readable.md"}
+        assert _artifact_names(conn, cid) == {
+            "subtitle.raw.vtt",
+            "transcript.readable.md",
+            "video-metadata.json",
+        }
         res = conn.execute("SELECT * FROM resources WHERE resource_id=?", (rid,)).fetchone()
         assert res["title"] == "本地优先收藏库设计谈（YouTube 期）"
         assert res["author"] == "示例科技频道"
@@ -196,6 +201,7 @@ class TestWithSubtitleFullChain:
         assert _artifact_names(conn, outcome.capture_id) == {
             "subtitle.raw.json3",
             "transcript.readable.md",
+            "video-metadata.json",
         }
         docs = conn.execute(
             "SELECT start_ms, end_ms, text FROM documents WHERE capture_id=? ORDER BY ord",
@@ -281,11 +287,11 @@ class TestNoSubtitleAwaitingDeepRead:
             "complete": False,
             "missing": ["subtitle"],
         }
-        assert manifest["artifacts"] == []
+        assert [a["kind"] for a in manifest["artifacts"]] == ["video_metadata"]
 
-        # catalog：captures 行登记 + resources 回填 + artifacts/documents 零行
+        # catalog：captures 行登记 + resources 回填 + 仅 video_metadata artifact、零 documents 行
         assert _count(conn, "captures") == 1
-        assert _count(conn, "artifacts") == 0
+        assert _count(conn, "artifacts") == 1
         assert _count(conn, "documents") == 0
         cap = _capture(conn, outcome.capture_id)
         assert cap["coverage_mode"] == "metadata_only"
@@ -335,7 +341,7 @@ class TestUnavailableAndFailures:
             ("network_error", JobState.RETRYABLE_FAILURE, "network_error"),
             ("rate_limited", JobState.RETRYABLE_FAILURE, "rate_limited"),
             ("ytdlp_failed", JobState.RETRYABLE_FAILURE, "internal_error"),
-            ("ytdlp_missing", JobState.UNAVAILABLE, "internal_error"),
+            ("ytdlp_missing", JobState.UNAVAILABLE, "ytdlp_missing"),
             ("bot_check", JobState.NEEDS_CLIENT, "needs_client"),
             ("ytdlp_env_broken", JobState.UNAVAILABLE, "internal_error"),
         ],

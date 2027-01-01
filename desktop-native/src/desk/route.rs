@@ -289,6 +289,10 @@ pub enum Act {
     RemoveResource(String),
     RestoreResource(String),
     ToggleActionKeepAudio(String),
+    StartLocalTranscription(String, Option<String>),
+    ReparseVideo(String),
+    SetActivityFilter(ActivityFilter),
+    ToggleVideoDescription(String),
     SetUsagePrefs {
         currency: Option<String>,
         timezone: Option<String>,

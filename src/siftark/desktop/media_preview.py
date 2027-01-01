@@ -25,12 +25,17 @@ _MAX_AVATAR_DIM = 512
 _MAX_CACHE_ENTRIES = 512
 _THUMB_MAX_EDGE = 720
 _THUMB_QUALITY = 82
+_MIN_CARD_EDGE = 96
+_MAX_CARD_ASPECT = 3.5
+_MIN_SCRAPED_BYTES = 4096
+_SCRAPED_ADAPTERS = frozenset({"browser_page", "browser_clip"})
 _UNSET = object()
 
 _cache_lock = threading.Lock()
 _avatar_cache: OrderedDict[tuple[str, str], tuple[int, int, str | None]] = OrderedDict()
 _contain_cache: OrderedDict[tuple[str, int, int, str], bool] = OrderedDict()
 _thumb_cache: OrderedDict[tuple[str, str, int, int], str | None] = OrderedDict()
+_admit_dim_cache: OrderedDict[tuple[str, int, int, str, bool], bool] = OrderedDict()
 
 
 def clear_avatar_cache() -> None:
@@ -45,6 +50,7 @@ def clear_media_caches() -> None:
         _avatar_cache.clear()
         _contain_cache.clear()
         _thumb_cache.clear()
+        _admit_dim_cache.clear()
 
 
 def _verify_avatar_file(
@@ -312,6 +318,41 @@ def _ensure_card_thumbnail(src: Path, root: Path) -> str:
         return str(src)
 
 
+def _passes_card_filter(path: Path, kind: str, *, is_scraped: bool) -> bool:
+    """Reject tiny/extreme-aspect sticker strips on non-cover images while keeping covers."""
+    if kind == "video_cover":
+        return True
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if is_scraped and st.st_size < _MIN_SCRAPED_BYTES:
+        return False
+    cache_key = (str(path), st.st_mtime_ns, st.st_size, kind, is_scraped)
+    with _cache_lock:
+        cached = _admit_dim_cache.get(cache_key)
+        if cached is not None:
+            _admit_dim_cache.move_to_end(cache_key)
+            return cached
+    ok = False
+    try:
+        from PIL import Image
+
+        with Image.open(path) as img:
+            w, h = img.size
+            if w >= _MIN_CARD_EDGE and h >= _MIN_CARD_EDGE:
+                ratio = max(w / h, h / w)
+                ok = ratio <= _MAX_CARD_ASPECT
+    except Exception:  # noqa: BLE001 — unreadable or malformed image excluded from card media
+        ok = False
+    with _cache_lock:
+        _admit_dim_cache[cache_key] = ok
+        _admit_dim_cache.move_to_end(cache_key)
+        while len(_admit_dim_cache) > _MAX_CACHE_ENTRIES:
+            _admit_dim_cache.popitem(last=False)
+    return ok
+
+
 def resolve_card_media(
     db: sqlite3.Connection,
     root: Path,
@@ -320,12 +361,34 @@ def resolve_card_media(
     *,
     sample: bool = False,
     use_thumb: bool = True,
+    is_video: bool = False,
+    adapter: str | None = None,
 ) -> tuple[str | None, bool, int]:
     """Return (thumbnail_path, use_contain, image_count) from admitted capture images only."""
     if not cid:
         return None, False, 0
-    pictures = capture_display_images(db, root, rid, cid)
-    valid = [img for img in pictures if not img.is_svg and img.abs_path.is_file()]
+    if adapter is None:
+        row = db.execute(
+            "SELECT c.adapter, r.content_type FROM captures c "
+            "JOIN resources r ON r.resource_id=c.resource_id WHERE c.capture_id=?",
+            (cid,),
+        ).fetchone()
+        if row is not None:
+            adapter = row["adapter"] or ""
+            if not is_video and row["content_type"] == "video":
+                is_video = True
+    is_scraped = (adapter or "") in _SCRAPED_ADAPTERS
+    pictures = sorted(
+        capture_display_images(db, root, rid, cid),
+        key=lambda img: 0 if img.kind == "video_cover" else 1,
+    )
+    valid = [
+        img
+        for img in pictures
+        if not img.is_svg
+        and img.abs_path.is_file()
+        and _passes_card_filter(img.abs_path, img.kind, is_scraped=is_scraped)
+    ]
     if not valid:
         return None, False, 0
     first = valid[0]

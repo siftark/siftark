@@ -296,9 +296,9 @@ test("CMCP-BUG-07: concurrent batches preserve active batch.id and manual saves 
   assert.equal(local.batch.id, b1Id);
   assert.equal(local.batchQueue.length, 1);
 
-  // Manual duplicate link enqueue does not bloat the queue.
+  // Manual duplicate link enqueue does not bloat the queue and honestly reports already_queued.
   const dup = await enqueue([{mode: "link", url: "https://example.org/b1-1"}]);
-  assert.equal(dup.status, "exists");
+  assert.equal(dup.status, "already_queued");
   assert.equal(local.queue.length, 3);
 
   // Completing b1 promotes b2 cleanly.
@@ -703,7 +703,7 @@ test("Codex #5: dedup compares full v3 body and v2 notes/tags without dropping e
   };
   assert.equal((await enqueue([v3a])).status, "queued");
   await drain(false);
-  assert.equal((await enqueue([v3a])).status, "exists");
+  assert.equal((await enqueue([v3a])).status, "already_queued");
   assert.equal((await enqueue([v3b])).status, "queued");
   assert.equal(local.queue.length, 2);
 
@@ -720,7 +720,7 @@ test("Codex #5: dedup compares full v3 body and v2 notes/tags without dropping e
   const v2EditedTags = {mode: "post_rich", snapshot: baseSnap, note: "First note", tags: ["a", "c"]};
   assert.equal((await enqueue([v2a])).status, "queued");
   await drain(false);
-  assert.equal((await enqueue([v2SameReorderedTags])).status, "exists");
+  assert.equal((await enqueue([v2SameReorderedTags])).status, "already_queued");
   assert.equal((await enqueue([v2EditedNote])).status, "queued");
   assert.equal((await enqueue([v2EditedTags])).status, "queued");
   assert.equal(local.queue.length, 5);

@@ -52,12 +52,14 @@ class JobRunner:
     def __init__(self) -> None:
         self._q: queue.Queue[_TASK] = queue.Queue()
         self._fast_q: queue.Queue[_TASK] = queue.Queue()
+        self._capture_q: queue.Queue[_TASK] = queue.Queue()
         self._subs: list[queue.Queue[dict[str, Any]]] = []
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._fast_thread: threading.Thread | None = None
+        self._capture_thread: threading.Thread | None = None
         self._stop = threading.Event()
-        # R02-T19：暂停投递 + 在跑计数（备份写入协调；两泳道共享）
+        # R02-T19：暂停投递 + 在跑计数（备份写入协调；三泳道共享）
         self._pause_cond = threading.Condition()
         self._paused = False
         self._active = 0
@@ -66,7 +68,11 @@ class JobRunner:
     def start(self) -> None:
         """幂等启动（重复调用不建第二个线程）。"""
         with self._lock:
-            if self._thread is not None and self._fast_thread is not None:
+            if (
+                self._thread is not None
+                and self._fast_thread is not None
+                and self._capture_thread is not None
+            ):
                 return
             self._stop.clear()
             if self._thread is None:
@@ -79,16 +85,22 @@ class JobRunner:
                     target=self._fast_loop, name="clip-job-runner-fast", daemon=True
                 )
                 self._fast_thread.start()
+            if self._capture_thread is None:
+                self._capture_thread = threading.Thread(
+                    target=self._capture_loop, name="clip-job-runner-capture", daemon=True
+                )
+                self._capture_thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         self._q.put((None, {}))  # 哨兵：唤醒阻塞在 get 的线程
         self._fast_q.put((None, {}))
+        self._capture_q.put((None, {}))
         # R02-T19：也唤醒暂停等待中的 worker（stop 优先于 paused）
         with self._pause_cond:
             self._pause_cond.notify_all()
         with self._lock:
-            threads = (self._thread, self._fast_thread)
+            threads = (self._thread, self._fast_thread, self._capture_thread)
         deadline = time.monotonic() + max(0.0, timeout)
         for thread in threads:
             if thread is not None:
@@ -97,6 +109,7 @@ class JobRunner:
         with self._lock:
             self._thread = None
             self._fast_thread = None
+            self._capture_thread = None
 
     def submit(self, fn: Callable[[], dict[str, Any] | None], *, event: dict[str, Any]) -> None:
         """投递任务：fn() 的返回 dict 合并进 event 后广播；异常广播 ok=False。
@@ -111,6 +124,12 @@ class JobRunner:
     ) -> None:
         """Submit fast local index work onto the dedicated non-blocking lane."""
         self._enqueue(self._fast_q, fn, event=event)
+
+    def submit_capture(
+        self, fn: Callable[[], dict[str, Any] | None], *, event: dict[str, Any]
+    ) -> None:
+        """Submit concurrency-1 background video capture work onto its dedicated lane."""
+        self._enqueue(self._capture_q, fn, event=event)
 
     def _enqueue(
         self,
@@ -197,13 +216,16 @@ class JobRunner:
                 self._subs.remove(q)
 
     def pending(self) -> int:
-        return self._q.qsize() + self._fast_q.qsize()
+        return self._q.qsize() + self._fast_q.qsize() + self._capture_q.qsize()
 
     def _loop(self) -> None:
         self._run_loop(self._q, run_after_task=True)
 
     def _fast_loop(self) -> None:
         self._run_loop(self._fast_q, run_after_task=False)
+
+    def _capture_loop(self) -> None:
+        self._run_loop(self._capture_q, run_after_task=True)
 
     def _run_loop(self, target_q: queue.Queue[_TASK], *, run_after_task: bool) -> None:
         while not self._stop.is_set():

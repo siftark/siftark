@@ -56,6 +56,47 @@ pub struct Features {
     pub sample: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityFilter {
+    #[default]
+    Active,
+    Completed,
+    All,
+}
+
+impl ActivityFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct ActivityCounts {
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub completed: usize,
+    #[serde(default)]
+    pub all: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheck {
+    #[serde(default)]
+    pub cursor: String,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub active_tasks_count: usize,
+    #[serde(default)]
+    pub pending_actions_count: usize,
+}
+
 #[derive(Default, Deserialize)]
 pub struct Nav {
     pub theme: ColorScheme,
@@ -73,6 +114,8 @@ pub struct Nav {
     pub chats: Vec<Link>,
     pub model: String,
     pub ai_ready: bool,
+    #[serde(default)]
+    pub active_tasks_count: usize,
     #[serde(default)]
     pub pending_actions_count: usize,
     pub connections: Option<Connections>,
@@ -102,6 +145,8 @@ pub struct Listing<T> {
     pub pages: usize,
     #[serde(default)]
     pub actions: Vec<ActionCard>,
+    #[serde(default)]
+    pub counts: ActivityCounts,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +187,12 @@ pub struct Entry {
     pub read: bool,
     pub pinned: bool,
     pub summary: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub status_label: String,
+    #[serde(default)]
+    pub progress: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +270,20 @@ pub struct Activity {
     pub label: String,
     pub tone: String,
     pub status: String,
+    #[serde(default)]
+    pub stage_step: usize,
+    #[serde(default)]
+    pub stage_total: usize,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub stage_label: String,
+    #[serde(default)]
+    pub action_kind: String,
+    #[serde(default)]
+    pub retry_stage: String,
+    #[serde(default)]
+    pub capture_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -454,6 +519,47 @@ pub struct ActionCandidate {
     pub captured_at: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct VideoChapter {
+    #[serde(default)]
+    pub start_ms: u64,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct VideoMetadata {
+    #[serde(default)]
+    pub duration_s: Option<f64>,
+    #[serde(default)]
+    pub duration_estimated: bool,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub chapters: Vec<VideoChapter>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct StageProgress {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub step: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct TranscriptionSummary {
     pub state: String,
@@ -461,6 +567,12 @@ pub struct TranscriptionSummary {
     pub reason: String,
     #[serde(default)]
     pub can_request_local: bool,
+    #[serde(default)]
+    pub can_start_local: bool,
+    #[serde(default)]
+    pub chunk_done: usize,
+    #[serde(default)]
+    pub chunk_total: usize,
     #[serde(default)]
     pub local_ready: bool,
     #[allow(dead_code)]
@@ -536,6 +648,12 @@ pub struct Article {
     #[serde(default)]
     pub playback: Option<Playback>,
     #[serde(default)]
+    pub video_metadata: Option<VideoMetadata>,
+    #[serde(default)]
+    pub needs_reparse: bool,
+    #[serde(default)]
+    pub stage_progress: Option<StageProgress>,
+    #[serde(default)]
     pub repo_profile: Option<RepoProfile>,
     #[serde(default)]
     pub author_name: Option<String>,
@@ -583,6 +701,17 @@ impl Article {
             capture: self.capture.clone(),
             doc,
         }
+    }
+
+    pub fn is_video_like(&self) -> bool {
+        self.playback.is_some()
+            || self.video_metadata.is_some()
+            || self.transcription.is_some()
+            || self.needs_reparse
+    }
+
+    pub fn has_companion_access(&self) -> bool {
+        self.readable || self.is_video_like()
     }
 }
 
@@ -980,7 +1109,9 @@ pub struct XRef {
 
 #[cfg(test)]
 mod tests {
-    use super::{Article, BrowserInbox, Nav};
+    use super::{
+        Activity, ActivityFilter, Article, BrowserInbox, Entry, Listing, Nav, UpdateCheck,
+    };
 
     #[test]
     fn deserializes_plugin_bookmark_article_and_nav_defaults() {
@@ -1025,6 +1156,10 @@ mod tests {
         assert!(article.action.is_empty());
         assert_eq!(article.source_kind, "preprint");
         assert_eq!(article.comments.len(), 1);
+        assert!(!article.needs_reparse);
+        assert!(article.video_metadata.is_none());
+        assert!(article.stage_progress.is_none());
+        assert!(!article.is_video_like());
 
         let nav: Nav = serde_json::from_str(
             r#"{
@@ -1045,6 +1180,8 @@ mod tests {
         .expect("nav deserializes without optional plugin fields");
         assert!(!nav.features.vault_enabled);
         assert!(nav.source_meta.is_empty());
+        assert_eq!(nav.active_tasks_count, 0);
+        assert_eq!(nav.pending_actions_count, 0);
 
         let inbox: BrowserInbox = serde_json::from_str(
             r#"{
@@ -1060,5 +1197,160 @@ mod tests {
         .expect("browser inbox");
         assert_eq!(inbox.client, "chrome");
         assert_eq!(inbox.clients.len(), 2);
+        assert_eq!(inbox.list.counts.all, 0);
+    }
+
+    #[test]
+    fn deserializes_wave2_video_activity_and_entry_defaults() {
+        let entry: Entry = serde_json::from_str(
+            r#"{
+                "id": "e1",
+                "title": "Sample Video",
+                "host": "video.example.org",
+                "date": "2027-01-01",
+                "kind": "video",
+                "excerpt": "",
+                "read": false,
+                "pinned": false,
+                "summary": false
+            }"#,
+        )
+        .expect("entry defaults");
+        assert!(entry.status.is_empty());
+        assert!(entry.status_label.is_empty());
+        assert!(entry.progress.is_none());
+
+        let activity_list: Listing<Activity> = serde_json::from_str(
+            r#"{
+                "items": [{
+                    "resource_id": "r1",
+                    "title": "Lecture",
+                    "message": "Waiting for local transcription",
+                    "label": "待转写",
+                    "tone": "amber",
+                    "status": "waiting"
+                }],
+                "total": 1,
+                "page": 1,
+                "pages": 1
+            }"#,
+        )
+        .expect("activity defaults");
+        assert_eq!(activity_list.counts.active, 0);
+        assert_eq!(activity_list.counts.completed, 0);
+        assert_eq!(activity_list.counts.all, 0);
+        let item = &activity_list.items[0];
+        assert_eq!(item.stage_step, 0);
+        assert_eq!(item.stage_total, 0);
+        assert!(item.progress.is_none());
+        assert!(item.stage_label.is_empty());
+        assert!(item.action_kind.is_empty());
+        assert!(item.retry_stage.is_empty());
+        assert!(item.capture_id.is_none());
+
+        let retry_stage_item: Activity = serde_json::from_str(
+            r#"{
+                "resource_id": "r2",
+                "title": "Doc",
+                "message": "Index failed",
+                "label": "索引失败",
+                "tone": "red",
+                "status": "failed",
+                "action_kind": "retry_stage",
+                "retry_stage": "index",
+                "capture_id": "c2"
+            }"#,
+        )
+        .expect("activity retry_stage");
+        assert_eq!(retry_stage_item.action_kind, "retry_stage");
+        assert_eq!(retry_stage_item.retry_stage, "index");
+        assert_eq!(retry_stage_item.capture_id.as_deref(), Some("c2"));
+
+        let wave2_article: Article = serde_json::from_str(
+            r#"{
+                "id": "v1",
+                "title": "Systems Talk",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "platform": "youtube",
+                "capture": "c1",
+                "read": false,
+                "pinned": false,
+                "status": "ready",
+                "action": "",
+                "message": "",
+                "label": "已保存",
+                "readable": false,
+                "overview": "",
+                "points": [],
+                "summary": [],
+                "summary_clipped": false,
+                "docs": [],
+                "next": null,
+                "total": 0,
+                "focus": null,
+                "version_note": null,
+                "bookmark": null,
+                "versions": [],
+                "images": [],
+                "unplaced": [],
+                "topics": [],
+                "tags": [],
+                "notes": [],
+                "threads": [],
+                "chat": null,
+                "needs_reparse": false,
+                "video_metadata": {
+                    "duration_s": 742.4,
+                    "duration_estimated": true,
+                    "published_at": "2026-12-20",
+                    "description": "Talk overview",
+                    "chapters": [
+                        {"start_ms": 0, "end_ms": 120000, "title": "Intro"},
+                        {"start_ms": 18446744073709551614, "end_ms": 18446744073709551615, "title": "MaxBound"}
+                    ]
+                },
+                "stage_progress": {
+                    "status": "working",
+                    "label": "正在转写",
+                    "step": 3,
+                    "total": 8,
+                    "progress": 0.375,
+                    "detail": "第 3/8 段"
+                },
+                "transcription": {
+                    "state": "running",
+                    "can_start_local": true,
+                    "chunk_done": 3,
+                    "chunk_total": 8
+                }
+            }"#,
+        )
+        .expect("wave2 article");
+        assert!(wave2_article.is_video_like());
+        assert!(wave2_article.has_companion_access());
+        let vm = wave2_article.video_metadata.unwrap();
+        assert_eq!(vm.chapters.len(), 2);
+        assert_eq!(vm.chapters[1].start_ms, u64::MAX - 1);
+        assert_eq!(vm.chapters[1].end_ms, Some(u64::MAX));
+        assert!(vm.duration_estimated);
+        let sp = wave2_article.stage_progress.unwrap();
+        assert_eq!(sp.step, 3);
+        assert_eq!(sp.total, 8);
+        let tx = wave2_article.transcription.unwrap();
+        assert!(tx.can_start_local);
+        assert_eq!(tx.chunk_done, 3);
+        assert_eq!(tx.chunk_total, 8);
+
+        let update: UpdateCheck = serde_json::from_str(
+            r#"{"cursor": "v2", "changed": true, "active_tasks_count": 2, "pending_actions_count": 1}"#,
+        )
+        .expect("update check");
+        assert!(update.changed);
+        assert_eq!(update.active_tasks_count, 2);
+        assert_eq!(update.pending_actions_count, 1);
+        assert_eq!(ActivityFilter::default(), ActivityFilter::Active);
+        assert_eq!(ActivityFilter::Active.as_str(), "active");
+        assert_eq!(ActivityFilter::Completed.as_str(), "completed");
+        assert_eq!(ActivityFilter::All.as_str(), "all");
     }
 }

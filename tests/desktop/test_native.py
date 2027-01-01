@@ -348,7 +348,10 @@ def test_sample_is_isolated_and_idempotent(tmp_path):
     try:
         w.start()
         assert not w.stages.running()
-        activity = call(w, "activity", page=1)
+        activity_active = call(w, "activity", page=1)
+        assert activity_active["items"] == []
+        assert activity_active["counts"] == {"active": 0, "completed": 8, "all": 8}
+        activity = call(w, "activity", page=1, filter="all")
         assert all(item["status"] == "ready" for item in activity["items"])
         assert sum(item["label"] == "附示例摘要" for item in activity["items"]) == 1
         for op, args in (

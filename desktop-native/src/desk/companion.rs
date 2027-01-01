@@ -26,6 +26,15 @@ fn passage_draft_key(
 }
 
 impl Desk {
+    pub(super) fn chat_needs_poll(chat: &Chat) -> bool {
+        chat.active.as_ref().is_some_and(Run::busy)
+            || chat.messages.iter().any(|m| {
+                m.actions
+                    .iter()
+                    .any(|a| matches!(a.state.as_str(), "confirmed" | "queued" | "running"))
+            })
+    }
+
     pub(super) fn article_scope(id: &str, capture: &str) -> String {
         format!("article/{id}/{capture}")
     }
@@ -237,7 +246,7 @@ impl Desk {
             );
             return;
         };
-        let busy = chat.active.as_ref().is_some_and(Run::busy);
+        let busy = Self::chat_needs_poll(&chat);
         if self.chat_scroll.max_offset().y + self.chat_scroll.offset().y <= px(2.) {
             self.chat_scroll.scroll_to_bottom();
         }
@@ -250,7 +259,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::passage_draft_key;
+    use super::{ActionCard, Chat, Desk, Message, Run, passage_draft_key};
 
     #[test]
     fn passage_draft_key_keeps_active_session_and_falls_back_to_article() {
@@ -263,5 +272,59 @@ mod tests {
             Some("article/art-1/cap-1".into())
         );
         assert_eq!(passage_draft_key(None, "art-1", None), None);
+    }
+
+    #[test]
+    fn companion_chat_polls_for_active_action_states_without_busy_run() {
+        let make_chat = |run_state: Option<&str>, action_state: &str| Chat {
+            scope_detail: String::new(),
+            history_vault: None,
+            history_notes: None,
+            selection: None,
+            recipient: None,
+            id: "s1".into(),
+            label: String::new(),
+            title: String::new(),
+            messages: vec![Message {
+                model_name: None,
+                role: "assistant".into(),
+                text: String::new(),
+                sources: vec![],
+                actions: vec![ActionCard {
+                    action_id: "a1".into(),
+                    state: action_state.into(),
+                    ..Default::default()
+                }],
+                candidates: vec![],
+            }],
+            full: false,
+            active: run_state.map(|s| Run {
+                recovery: None,
+                can_stop: false,
+                run_id: "r1".into(),
+                state: s.into(),
+                label: String::new(),
+                detail: None,
+            }),
+            events: vec![],
+        };
+        assert!(Desk::chat_needs_poll(&make_chat(None, "confirmed")));
+        assert!(Desk::chat_needs_poll(&make_chat(None, "queued")));
+        assert!(Desk::chat_needs_poll(&make_chat(
+            Some("completed"),
+            "running"
+        )));
+        assert!(!Desk::chat_needs_poll(&make_chat(
+            Some("completed"),
+            "completed"
+        )));
+        assert!(!Desk::chat_needs_poll(&make_chat(
+            None,
+            "pending_confirmation"
+        )));
+        assert!(Desk::chat_needs_poll(&make_chat(
+            Some("running"),
+            "pending_confirmation"
+        )));
     }
 }

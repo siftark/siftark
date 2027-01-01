@@ -30,11 +30,12 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from siftark.jobs.queue import FRESH_SUMMARY_PREFIX
 from siftark.jobs.states import JobState
 
-__all__ = ["StageEvent", "register_stage_jobs", "run_due_stages"]
+__all__ = ["StageEvent", "finalize_content_ready", "register_stage_jobs", "run_due_stages"]
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +101,8 @@ def register_stage_jobs(
     resource_id: str,
     capture_id: str,
     kinds: tuple[str, ...] = ("summarize", "index"),
+    *,
+    permissions_json: str = "{}",
 ) -> list[str]:
     """取得正文后登记阶段 job（幂等：同 capture 同 kind 活跃即跳过）。
 
@@ -118,10 +121,11 @@ def register_stage_jobs(
             if active is not None:
                 continue
             job_id = new_ulid()
+            job_perms = permissions_json if kind == "summarize" else "{}"
             conn.execute(
                 "INSERT INTO jobs (job_id, resource_id, capture_id, kind, state, permissions)"
-                " VALUES (?, ?, ?, ?, 'queued', '{}')",
-                (job_id, resource_id, capture_id, kind),
+                " VALUES (?, ?, ?, ?, 'queued', ?)",
+                (job_id, resource_id, capture_id, kind, job_perms),
             )
             created.append(job_id)
     except BaseException:
@@ -130,6 +134,56 @@ def register_stage_jobs(
         raise
     if owns_transaction:
         conn.commit()
+    return created
+
+
+def finalize_content_ready(
+    conn: sqlite3.Connection,
+    library_root: Path | None,
+    resource_id: str,
+    capture_id: str,
+    *,
+    policy: object = None,
+    include_summary: bool = True,
+    summary_permissions_json: str | None = None,
+    include_translation: bool = False,
+    require_content: bool = True,
+) -> list[str]:
+    """Enqueue downstream ``index`` (and optionally ``summarize``) when content is ready.
+
+    Safe inside or outside an active transaction. Cloud summary permissions are
+    enforced honestly by the stage worker (leaving ``summarize`` queued with zero
+    LLM calls when unapproved) rather than silently dropping the stage; callers
+    holding a strict ``cloud_processing=False`` ASR grant pass
+    ``include_summary=False`` (or ``summary_permissions_json='{"cloud_processing":false}'``
+    for local-only loopback summaries) so no cloud summary is ever run.
+    """
+    del policy  # Stage worker evaluates live policy at execution time.
+    if require_content:
+        has_doc = conn.execute(
+            "SELECT 1 FROM documents WHERE capture_id=? AND TRIM(text)<>'' LIMIT 1",
+            (capture_id,),
+        ).fetchone()
+        if has_doc is None:
+            has_art = conn.execute(
+                "SELECT 1 FROM artifacts WHERE capture_id=? "
+                "AND kind IN ('source_text', 'transcript_readable', 'transcript_raw') LIMIT 1",
+                (capture_id,),
+            ).fetchone()
+            if has_art is None:
+                return []
+    kinds: tuple[str, ...] = ("summarize", "index") if include_summary else ("index",)
+    created = register_stage_jobs(
+        conn,
+        resource_id,
+        capture_id,
+        kinds=kinds,
+        permissions_json=summary_permissions_json if summary_permissions_json is not None else "{}",
+    )
+    if include_translation and library_root is not None:
+        from siftark.service.translation import request as request_translation
+
+        request_translation(conn, library_root, capture_id)
     return created
 
 
@@ -252,7 +306,6 @@ def run_due_stages(
     """
     from siftark.jobs.queue import JobQueue, LeaseLostError
     from siftark.policy.gate import PermissionDenied
-    from siftark.service.actions import ActionStatus
 
     events: list[StageEvent] = []
     owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -332,7 +385,7 @@ def run_due_stages(
                         events.append(StageEvent(job_id, kind, capture_id, "superseded"))
                         continue
                 status = result.action_status
-                if status in (ActionStatus.ACCEPTED, ActionStatus.NOOP):
+                if status in ("accepted", "noop"):
                     outcome_obj = result.summary_outcome
                     if outcome_obj is not None and not outcome_obj.ok:
                         # R02-T12 审查修复：内容级失败不得显示为阶段完成——
@@ -354,7 +407,7 @@ def run_due_stages(
                         continue
                     updated = _finish_stage(conn, job_id, JobState.COMPLETED, None, owner=owner)
                     outcome = (
-                        ("completed" if status is ActionStatus.ACCEPTED else "noop")
+                        ("completed" if status == "accepted" else "noop")
                         if updated
                         else "superseded"
                     )

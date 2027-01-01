@@ -86,7 +86,7 @@ from siftark.adapters.youtube.subtitles import (
     to_readable_markdown,
 )
 from siftark.jobs import IllegalTransition, JobNotFound, JobState
-from siftark.jobs.queue import JobQueue
+from siftark.jobs.queue import JobQueue, LeaseLostError, utc_now_iso
 from siftark.jobs.ulid import new_ulid
 from siftark.objects.manifest import ManifestInvalid, manifest_permissions
 from siftark.objects.writer import CaptureIntegrityError, CaptureWriter
@@ -145,7 +145,7 @@ _LANDINGS: dict[str, tuple[JobState, str]] = {
     "bot_check": (JobState.NEEDS_CLIENT, "needs_client"),
     "rate_limited": (JobState.RETRYABLE_FAILURE, "rate_limited"),
     "network_error": (JobState.RETRYABLE_FAILURE, "network_error"),
-    "ytdlp_missing": (JobState.UNAVAILABLE, "internal_error"),
+    "ytdlp_missing": (JobState.UNAVAILABLE, "ytdlp_missing"),
     "ytdlp_env_broken": (JobState.UNAVAILABLE, "internal_error"),
     "ytdlp_failed": (JobState.RETRYABLE_FAILURE, "internal_error"),
     "subtitle_not_found": (JobState.RETRYABLE_FAILURE, "internal_error"),
@@ -163,6 +163,8 @@ def _publish_video_capture(
     author: str | None,
     subtitle_spans: tuple[tuple[int, int, str], ...] = (),
     origin: str | None = None,
+    published_at: str | None = None,
+    expected_owner: str | None = None,
 ) -> None:
     """Write resource manifest with journal rollback so DB failures restore the old manifest."""
     import json
@@ -170,6 +172,7 @@ def _publish_video_capture(
 
     from siftark.objects.layout import reject_symlinked_ancestors
     from siftark.objects.writer import atomic_write_bytes
+    from siftark.service.backup import browser_write_window
     from siftark.service.capture_journal import (
         ARTICLE_PUBLISH_PENDING_DIR,
         capture_publish_lock,
@@ -179,7 +182,7 @@ def _publish_video_capture(
     lib_root = Path(library_root)
     capture_id = manifest["capture_id"]
     resource_id = manifest["resource_id"]
-    with capture_publish_lock(lib_root):
+    with browser_write_window(lib_root, timeout=5.0), capture_publish_lock(lib_root):
         reject_symlinked_ancestors(lib_root, writer.manifest_path)
         old_manifest_bytes = (
             writer.manifest_path.read_bytes() if writer.manifest_path.exists() else None
@@ -210,6 +213,8 @@ def _publish_video_capture(
                 author=author,
                 subtitle_spans=subtitle_spans,
                 origin=origin,
+                published_at=published_at,
+                expected_owner=expected_owner,
             )
         except BaseException:
             import logging
@@ -254,6 +259,22 @@ def _publish_video_capture(
             )
 
 
+def _lease_lost_outcome(
+    job_id: str, resource_id: str, current_state: JobState
+) -> CaptureOutcome:
+    """Return a non-destructive outcome when another worker took over or released the lease."""
+    return CaptureOutcome(
+        job_id=job_id,
+        resource_id=resource_id,
+        capture_id=None,
+        state=current_state,
+        coverage_mode=None,
+        capture_dir=None,
+        error_category=None,
+        next_action="lease_lost",
+    )
+
+
 def _adapter_revision(runner: YtDlpRunner) -> str:
     """runner 报告的 yt-dlp 实际版本 → provenance.adapter_revision。"""
     try:
@@ -282,9 +303,10 @@ def _build_manifest(
     missing: list[str],
     permissions_json: str,
     writer: CaptureWriter,
+    published_at: str | None = None,
 ) -> dict[str, Any]:
-    """§3.2 manifest。published_at=None：上游 upload_date 无时区，不虚构
-    （bilibili 同口径）；access_state 恒 public（零凭证适配器）。"""
+    """§3.2 manifest. Only timezone-aware timestamps enter manifest.published_at."""
+    manifest_pub = published_at if (published_at and "T" in published_at) else None
     return {
         "schema_version": 1,
         "resource_id": resource_id,
@@ -299,7 +321,7 @@ def _build_manifest(
         "content_type": "video",
         "access_state": "public",
         "captured_at": captured_at,
-        "published_at": None,
+        "published_at": manifest_pub,
         "provenance": {
             "adapter": ADAPTER_NAME,
             "adapter_revision": adapter_revision,
@@ -399,6 +421,7 @@ def capture_youtube_video(
     cover_guard: NetworkGuard | None = None,
     cover_transport: httpx.BaseTransport | None = None,
     subtitle_transport: httpx.BaseTransport | None = None,
+    expected_owner: str | None = None,
 ) -> CaptureOutcome:
     """对处于 queued 的 youtube 平台 capture job 执行元信息探测与字幕获取。
 
@@ -418,6 +441,11 @@ def capture_youtube_video(
     job = queue.get(job_id)
     if job is None:
         raise JobNotFound(job_id)
+    if expected_owner is not None and (
+        job.owner != expected_owner
+        or (job.lease_expires_at is not None and job.lease_expires_at < utc_now_iso())
+    ):
+        return _lease_lost_outcome(job_id, job.resource_id, job.state)
     if job.state is JobState.COMPLETED:
         return completed_capture(conn, job, library_root)
     if job.state is not JobState.QUEUED:
@@ -443,18 +471,29 @@ def capture_youtube_video(
     # 单条限制：播放列表 token 不是视频号（identity 层把纯 list URL 解析为
     # 平台 native_id）→ 如实 needs_client，零探测零 capture
     if not is_video_id(native_id):
-        return record_capture_failure(
-            queue,
-            job_id,
-            JobState.NEEDS_CLIENT,
-            "needs_client",
-            resource_id=resource_id,
-            capture_dir=None,
-        )
+        try:
+            return record_capture_failure(
+                queue,
+                job_id,
+                JobState.NEEDS_CLIENT,
+                "needs_client",
+                resource_id=resource_id,
+                capture_dir=None,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else job.state
+            )
 
     video_url = watch_url(native_id)
     archive_submitted_url = submitted_url if submitted_url is not None else video_url
-    queue.transition(job_id, JobState.PROBING)
+    try:
+        queue.transition(job_id, JobState.PROBING, expected_owner=expected_owner)
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(job_id, resource_id, cur.state if cur is not None else job.state)
 
     # ------------------------------------------------------- 元信息探测
     using_default_runner = runner is None
@@ -466,21 +505,40 @@ def capture_youtube_video(
         state, category = _LANDINGS.get(
             exc.reason, (JobState.RETRYABLE_FAILURE, "internal_error")
         )
-        return record_capture_failure(
-            queue, job_id, state, category, resource_id=resource_id, capture_dir=None
-        )
+        try:
+            return record_capture_failure(
+                queue,
+                job_id,
+                state,
+                category,
+                resource_id=resource_id,
+                capture_dir=None,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.PROBING
+            )
 
     meta = parse_dump_json(raw_meta)
     if meta.is_live:
         # 直播/首播没有稳定的可获取字幕轨 → 如实 unavailable（不等待不猜）
-        return record_capture_failure(
-            queue,
-            job_id,
-            JobState.UNAVAILABLE,
-            "upstream_gone",
-            resource_id=resource_id,
-            capture_dir=None,
-        )
+        try:
+            return record_capture_failure(
+                queue,
+                job_id,
+                JobState.UNAVAILABLE,
+                "upstream_gone",
+                resource_id=resource_id,
+                capture_dir=None,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.PROBING
+            )
 
     track = select_subtitle_track(meta.tracks)
     captured_at = capture_timestamp()
@@ -503,6 +561,7 @@ def capture_youtube_video(
             policy=policy,
             cover_guard=cover_guard,
             cover_transport=cover_transport,
+            expected_owner=expected_owner,
         )
 
     direct_subtitle_url = (
@@ -532,6 +591,7 @@ def capture_youtube_video(
         cover_transport=cover_transport,
         direct_subtitle_url=direct_subtitle_url,
         subtitle_transport=subtitle_transport,
+        expected_owner=expected_owner,
     )
 
 
@@ -557,6 +617,7 @@ def _capture_metadata_only(
     policy: Policy | None = None,
     cover_guard: NetworkGuard | None = None,
     cover_transport: httpx.BaseTransport | None = None,
+    expected_owner: str | None = None,
 ) -> CaptureOutcome:
     """无可用字幕轨：metadata_only 资料包（零字幕 artifact，可选封面 + resource 级
     manifest）→ metadata_saved → awaiting_deep_read。
@@ -567,6 +628,22 @@ def _capture_metadata_only(
     capture_id = new_ulid()
     writer = CaptureWriter(library_root, resource_id, capture_id)
     try:
+        from siftark.service.video_metadata import (
+            clean_video_title,
+            normalize_video_metadata,
+            write_video_metadata_artifact,
+        )
+
+        meta_payload = normalize_video_metadata(
+            duration_s=meta.duration_s if meta.duration_s > 0 else None,
+            duration_estimated=False,
+            upload_date=meta.upload_date,
+            timestamp=meta.timestamp,
+            description=meta.description,
+            chapters=meta.chapters,
+            library_root=library_root,
+        )
+        write_video_metadata_artifact(writer, meta_payload, library_root=library_root)
         missing = ["subtitle"]
         if policy is not None:
             _cover, cover_err = download_video_cover(
@@ -593,6 +670,7 @@ def _capture_metadata_only(
             missing=missing,
             permissions_json=permissions_json,
             writer=writer,
+            published_at=meta_payload["published_at"],
         )
         _publish_video_capture(
             conn,
@@ -600,22 +678,51 @@ def _capture_metadata_only(
             writer,
             manifest,
             job_id=job_id,
-            title=meta.title,
+            title=clean_video_title(meta.title, platform=ADAPTER_NAME),
             author=meta.uploader,
+            published_at=meta_payload["published_at"],
+            expected_owner=expected_owner,
+        )
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(
+            job_id, resource_id, cur.state if cur is not None else JobState.PROBING
         )
     except ManifestInvalid:
-        return record_capture_failure(
-            queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.PROBING
+            )
     except Exception:  # CaptureIntegrityError / catalog 写失败等：半成品保留不登记
-        return record_capture_failure(
-            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.PROBING
+            )
 
-    queue.transition(job_id, JobState.METADATA_SAVED)
-    final = queue.transition(job_id, JobState.AWAITING_DEEP_READ)
+    try:
+        queue.transition(job_id, JobState.METADATA_SAVED, expected_owner=expected_owner)
+        final = queue.transition(
+            job_id, JobState.AWAITING_DEEP_READ, expected_owner=expected_owner
+        )
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(
+            job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+        )
     return CaptureOutcome(
         job_id=job_id,
         resource_id=resource_id,
@@ -655,8 +762,15 @@ def _capture_with_subtitle(
     cover_transport: httpx.BaseTransport | None = None,
     direct_subtitle_url: str | None = None,
     subtitle_transport: httpx.BaseTransport | None = None,
+    expected_owner: str | None = None,
 ) -> CaptureOutcome:
-    queue.transition(job_id, JobState.METADATA_SAVED)
+    try:
+        queue.transition(job_id, JobState.METADATA_SAVED, expected_owner=expected_owner)
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(
+            job_id, resource_id, cur.state if cur is not None else JobState.PROBING
+        )
     capture_id = new_ulid()
     writer = CaptureWriter(library_root, resource_id, capture_id)
     try:
@@ -698,6 +812,22 @@ def _capture_with_subtitle(
         # 完整性核验（同 bilibili P2-B2 语义）：时长 vs 字幕覆盖。dump-json
         # 缺 duration（直播结束初期等）→ meta.duration_s=0.0 按「时长未知」
         # 如实标注，不猜。missing 非空不阻塞 completed（内容已取得）。
+        from siftark.service.video_metadata import (
+            clean_video_title,
+            normalize_video_metadata,
+            write_video_metadata_artifact,
+        )
+
+        meta_payload = normalize_video_metadata(
+            duration_s=meta.duration_s if meta.duration_s > 0 else None,
+            duration_estimated=False,
+            upload_date=meta.upload_date,
+            timestamp=meta.timestamp,
+            description=meta.description,
+            chapters=meta.chapters,
+            library_root=library_root,
+        )
+        write_video_metadata_artifact(writer, meta_payload, library_root=library_root)
         coverage = check_coverage(
             meta.duration_s if meta.duration_s > 0 else None,
             [(cue.start_ms / 1000, cue.end_ms / 1000) for cue in cues],
@@ -730,6 +860,7 @@ def _capture_with_subtitle(
             missing=missing,
             permissions_json=permissions_json,
             writer=writer,
+            published_at=meta_payload["published_at"],
         )
         _publish_video_capture(
             conn,
@@ -737,42 +868,91 @@ def _capture_with_subtitle(
             writer,
             manifest,
             job_id=job_id,
-            title=meta.title,
+            title=clean_video_title(meta.title, platform=ADAPTER_NAME),
             author=meta.uploader,
             subtitle_spans=tuple((cue.start_ms, cue.end_ms, cue.text) for cue in cues),
             origin=ORIGIN_BY_SUBTITLE_KIND[track_kind],
+            published_at=meta_payload["published_at"],
+            expected_owner=expected_owner,
+        )
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(
+            job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
         )
     except NetworkForbidden:
-        return record_capture_failure(
-            queue, job_id, JobState.UNAVAILABLE, "policy_refused",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.UNAVAILABLE, "policy_refused",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+            )
     except YtDlpCallError as exc:
         state, category = _LANDINGS.get(
             exc.reason, (JobState.RETRYABLE_FAILURE, "internal_error")
         )
-        return record_capture_failure(
-            queue, job_id, state, category, resource_id=resource_id, capture_dir=writer.capture_dir
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, state, category,
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+            )
     except (SubtitleFormatError, CaptureIntegrityError):
-        return record_capture_failure(
-            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+            )
     except ManifestInvalid:
-        return record_capture_failure(
-            queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+            )
     except Exception:
         # 未预期异常（磁盘写失败等）：旁路态如实上报；半成品保留不登记
-        return record_capture_failure(
-            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
-            resource_id=resource_id, capture_dir=writer.capture_dir,
-        )
+        try:
+            return record_capture_failure(
+                queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+                resource_id=resource_id, capture_dir=writer.capture_dir,
+                expected_owner=expected_owner,
+            )
+        except LeaseLostError:
+            cur = queue.get(job_id)
+            return _lease_lost_outcome(
+                job_id, resource_id, cur.state if cur is not None else JobState.METADATA_SAVED
+            )
 
-    queue.transition(job_id, JobState.CONTENT_SAVED)
-    final = queue.transition(job_id, JobState.COMPLETED)
+    try:
+        queue.transition(job_id, JobState.CONTENT_SAVED, expected_owner=expected_owner)
+        final = queue.transition(job_id, JobState.COMPLETED, expected_owner=expected_owner)
+    except LeaseLostError:
+        cur = queue.get(job_id)
+        return _lease_lost_outcome(
+            job_id, resource_id, cur.state if cur is not None else JobState.CONTENT_SAVED
+        )
     return CaptureOutcome(
         job_id=job_id,
         resource_id=resource_id,

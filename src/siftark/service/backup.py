@@ -1156,13 +1156,13 @@ def snapshot_library(
             counts_conn.close()
 
         # 4) manifest 原子落盘（此前任何失败都没有 manifest = 没有成功标记）
+        # Do not persist the real host library_root path in new backup manifests.
         manifest = {
             "manifest_version": MANIFEST_VERSION,
             "schema_version": _user_version_of(dest_catalog),
             "app_revision": app_revision,
             "backup_id": bid,
             "created_at": _utcnow(),
-            "library_root": str(root),
             "counts": counts,
             "files": dict(sorted(files.items())),
             "unavailable_cache_media": unavailable_cache_media,

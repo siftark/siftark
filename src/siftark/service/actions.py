@@ -76,6 +76,7 @@ __all__ = [
     "refetch",
     "regenerate_summary",
     "retry",
+    "retry_stage",
 ]
 
 
@@ -323,6 +324,7 @@ def retry(
     resource_id: str,
     *,
     executor: FetchExecutor | None = None,
+    library_root: str | Path | None = None,
 ) -> ActionResult:
     """对资源最新非 duplicate job 的失败重试（契约 §2.4）。
 
@@ -377,6 +379,15 @@ def retry(
         queue.retry(latest.job_id)  # retryable_failure → queued（attempts 记账在失败时）
         if executor is not None:
             outcome = executor(conn, queue, latest.job_id, resource_id)
+            if outcome.state is JobState.COMPLETED and outcome.capture_id:
+                from siftark.service.stages import finalize_content_ready
+
+                finalize_content_ready(
+                    conn,
+                    Path(library_root) if library_root is not None else None,
+                    resource_id,
+                    outcome.capture_id,
+                )
             job = queue.get(latest.job_id) or latest
             executed = _envelope_after_execution(resource_id, latest.job_id, outcome, job)
             return replace(executed, next_action=f"{note}；{executed.next_action}")
@@ -459,6 +470,7 @@ def refetch(
     resource_id: str,
     *,
     executor: FetchExecutor | None = None,
+    library_root: str | Path | None = None,
 ) -> ActionResult:
     """同资源创建新 capture 的显式重抓（绕过「重复提交即返回」）。
 
@@ -488,6 +500,15 @@ def refetch(
     job_id = queue.new_job(resource_id, permissions_json=None)
     if executor is not None:
         outcome = executor(conn, queue, job_id, resource_id)
+        if outcome.state is JobState.COMPLETED and outcome.capture_id:
+            from siftark.service.stages import finalize_content_ready
+
+            finalize_content_ready(
+                conn,
+                Path(library_root) if library_root is not None else None,
+                resource_id,
+                outcome.capture_id,
+            )
         job = queue.get(job_id)
         assert job is not None  # new_job 刚插入
         return _envelope_after_execution(resource_id, job_id, outcome, job)
@@ -775,3 +796,150 @@ def regenerate_summary(
         next_action=_summary_next_action(outcome),
         summary_outcome=outcome,
     )
+
+
+_RETRYABLE_STAGES = frozenset({"index", "summarize", "translate", "capture", "asr"})
+
+
+def retry_stage(
+    service: Any,
+    resource_id: str,
+    stage: str,
+    capture_id: str | None = None,
+) -> dict[str, Any]:
+    """Retry a single processing stage without triggering unrelated capture refetch."""
+    kind = (stage or "").strip().lower()
+    if kind not in _RETRYABLE_STAGES:
+        return {
+            "ok": False,
+            "status": "invalid_stage",
+            "stage": kind,
+            "resource_id": resource_id,
+            "message": "不支持重试此阶段。",
+        }
+    if kind == "capture":
+        res = service.retry_resource(resource_id)
+        return {
+            "ok": res.ok,
+            "status": res.action_status.value,
+            "stage": "capture",
+            "resource_id": resource_id,
+            "capture_id": res.capture_id,
+            "job_id": res.job_id,
+            "job_state": res.job_state,
+            "message": res.message,
+        }
+    if kind == "asr":
+        return {
+            "ok": False,
+            "status": "requires_authorization",
+            "stage": "asr",
+            "resource_id": resource_id,
+            "capture_id": capture_id,
+            "message": "本地转写需要重新点击确认。",
+        }
+
+    with service.catalog_connection() as conn:
+        if capture_id is not None:
+            cap_row = conn.execute(
+                "SELECT capture_id FROM captures WHERE resource_id=? AND capture_id=?",
+                (resource_id, capture_id),
+            ).fetchone()
+        else:
+            cap_row = conn.execute(
+                "SELECT capture_id FROM captures WHERE resource_id=? "
+                "ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
+                (resource_id,),
+            ).fetchone()
+        if cap_row is None:
+            return {
+                "ok": False,
+                "status": "unknown_capture",
+                "stage": kind,
+                "resource_id": resource_id,
+                "message": "未找到对应的采集版本。",
+            }
+        target_cid = str(cap_row[0])
+
+        if kind == "translate":
+            from siftark.service.translation import request as request_translation
+
+            tr_res = request_translation(
+                conn, service.cfg.library_root, target_cid, force_retranslate=True
+            )
+            return {
+                "ok": bool(tr_res.get("queued") or tr_res.get("ok")),
+                "status": "queued" if tr_res.get("queued") else "noop",
+                "stage": "translate",
+                "resource_id": resource_id,
+                "capture_id": target_cid,
+                "message": str(tr_res.get("message") or "已加入翻译队列。"),
+            }
+
+        from siftark.policy import PolicyEngine
+
+        queue = JobQueue(conn, PolicyEngine(service.policy))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            active = conn.execute(
+                "SELECT job_id, state FROM jobs WHERE capture_id=? AND kind=? "
+                "AND state IN ('queued','probing','metadata_saved','content_saved','processing') "
+                "ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                (target_cid, kind),
+            ).fetchone()
+            if active is not None:
+                conn.commit()
+                return {
+                    "ok": True,
+                    "status": "already_queued",
+                    "stage": kind,
+                    "resource_id": resource_id,
+                    "capture_id": target_cid,
+                    "job_id": str(active[0]),
+                    "job_state": str(active[1]),
+                    "message": "该阶段任务已在队列中，请稍候。",
+                }
+            latest = conn.execute(
+                "SELECT job_id, state, attempts, max_attempts, permissions FROM jobs "
+                "WHERE capture_id=? AND kind=? ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                (target_cid, kind),
+            ).fetchone()
+            if (
+                latest is not None
+                and str(latest[1]) == JobState.RETRYABLE_FAILURE.value
+                and int(latest[2] or 0) < int(latest[3] or 3)
+            ):
+                jid = str(latest[0])
+                conn.execute(
+                    "UPDATE jobs SET state='queued', owner=NULL, lease_expires_at=NULL, "
+                    "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?",
+                    (jid,),
+                )
+            else:
+                preserved_perms = (
+                    str(latest[4])
+                    if kind == "summarize" and latest is not None and latest[4]
+                    else "{}"
+                )
+                jid = queue.enqueue_kind_in_tx(
+                    resource_id,
+                    capture_id=target_cid,
+                    kind=kind,
+                    permissions_json=preserved_perms,
+                    state=JobState.QUEUED,
+                )
+            conn.commit()
+            return {
+                "ok": True,
+                "status": "queued",
+                "stage": kind,
+                "resource_id": resource_id,
+                "capture_id": target_cid,
+                "job_id": jid,
+                "job_state": "queued",
+                "message": f"已将 {kind} 阶段重新加入队列。",
+            }
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise

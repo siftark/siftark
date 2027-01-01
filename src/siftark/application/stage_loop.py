@@ -1,9 +1,12 @@
-"""Desktop stage pump: durable claims, decoupled fast index & slow AI lanes."""
+"""Desktop stage pump: durable claims, decoupled index, capture & slow AI lanes."""
 
 from __future__ import annotations
 
 import logging
+import os
+import socket
 import threading
+import uuid
 from typing import Any
 
 from siftark.application.experience import ai_wait_reason
@@ -16,6 +19,7 @@ _INDEX_KINDS: tuple[str, ...] = ("index",)
 _AI_IDLE_POLL_S = 30.0
 _AI_BUSY_POLL_S = 3.0
 _INDEX_IDLE_POLL_S = 2.0
+_CAPTURE_IDLE_POLL_S = 1.5
 
 
 class DesktopStages:
@@ -25,6 +29,7 @@ class DesktopStages:
         self.index_worker = StageWorker(service, kinds=_INDEX_KINDS, on_event=self._event)
         self._wake = threading.Event()
         self._index_wake = threading.Event()
+        self._capture_wake = threading.Event()
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._pending = False
@@ -33,13 +38,18 @@ class DesktopStages:
         self._index_pending = False
         self._index_rescan = False
         self._index_poll_interval = _INDEX_IDLE_POLL_S
+        self._capture_pending = False
+        self._capture_rescan = False
+        self._capture_owner = f"{socket.gethostname()}:{os.getpid()}:cap:{uuid.uuid4().hex[:8]}"
         self._thread: threading.Thread | None = None
         self._index_thread: threading.Thread | None = None
+        self._capture_thread: threading.Thread | None = None
 
     def running(self) -> bool:
         alive = bool(
             (self._thread and self._thread.is_alive())
             or (self._index_thread and self._index_thread.is_alive())
+            or (self._capture_thread and self._capture_thread.is_alive())
         )
         return bool(alive and not self._stop.is_set())
 
@@ -56,8 +66,12 @@ class DesktopStages:
             self._index_thread = threading.Thread(
                 target=self._index_loop, name="clip-desktop-stages-index", daemon=True
             )
+            self._capture_thread = threading.Thread(
+                target=self._capture_loop, name="clip-desktop-stages-capture", daemon=True
+            )
             self._thread.start()
             self._index_thread.start()
+            self._capture_thread.start()
         self.kick()
 
     def kick(self) -> None:
@@ -70,6 +84,10 @@ class DesktopStages:
                 self._index_rescan = True
             else:
                 self._index_wake.set()
+            if self._capture_pending:
+                self._capture_rescan = True
+            else:
+                self._capture_wake.set()
 
     def kick_index(self) -> None:
         """Wake only the fast local index lane."""
@@ -79,16 +97,27 @@ class DesktopStages:
             else:
                 self._index_wake.set()
 
+    def kick_capture(self) -> None:
+        """Wake only the concurrency-1 background video capture lane."""
+        with self._lock:
+            if self._capture_pending:
+                self._capture_rescan = True
+            else:
+                self._capture_wake.set()
+
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
         self._index_wake.set()
+        self._capture_wake.set()
         self.worker.stop()
         self.index_worker.stop()
         if self._thread:
             self._thread.join(2)
         if self._index_thread:
             self._index_thread.join(2)
+        if self._capture_thread:
+            self._capture_thread.join(2)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -106,7 +135,7 @@ class DesktopStages:
             if pending:
                 continue
             # All asset writes run inside JobRunner's active-task accounting.
-            # pause_and_drain covers both AI and index lanes.
+            # pause_and_drain covers AI, index, and capture lanes.
             self.runner.submit(self._scan, event={"type": "stage_scan"})
 
     def _index_loop(self) -> None:
@@ -125,6 +154,54 @@ class DesktopStages:
             if pending:
                 continue
             self.runner.submit_index(self._scan_index, event={"type": "stage_scan"})
+
+    def _capture_loop(self) -> None:
+        while not self._stop.is_set():
+            self._capture_wake.wait(_CAPTURE_IDLE_POLL_S)
+            if self._stop.is_set():
+                break
+            with self._lock:
+                if self._capture_pending:
+                    pending = True
+                    self._capture_wake.clear()
+                else:
+                    pending = False
+                    self._capture_wake.clear()
+                    self._capture_pending = True
+            if pending:
+                continue
+            submit_cap = getattr(self.runner, "submit_capture", self.runner.submit)
+            submit_cap(self._scan_capture, event={"type": "stage_scan"})
+
+    def _scan_capture(self) -> None:
+        ran = None
+        try:
+            from siftark.service.video_intake import list_bg_capture_job_ids, run_bg_capture_job
+
+            with self.service.catalog_connection() as conn:
+                ids = list_bg_capture_job_ids(conn, limit=1)
+            if not ids:
+                return
+            ran = run_bg_capture_job(self.service, owner=self._capture_owner)
+            if ran is not None:
+                self.runner.broadcast(
+                    {
+                        "type": "stage",
+                        "resource_id": ran.get("resource_id"),
+                        "kind": "capture",
+                        "outcome": ran.get("state"),
+                    }
+                )
+                if ran.get("state") == "completed":
+                    self.kick()
+        except Exception as exc:  # no values/content in diagnostics
+            log.warning("desktop capture stage scan failed (%s)", type(exc).__name__)
+        finally:
+            with self._lock:
+                self._capture_pending = False
+                if ran is not None or self._capture_rescan:
+                    self._capture_rescan = False
+                    self._capture_wake.set()
 
     def _recover_pending_acquisitions(self) -> None:
         from siftark.agent.acquisition import recover_acquisition_checks

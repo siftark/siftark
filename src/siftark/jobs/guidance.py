@@ -39,6 +39,8 @@ def next_action_text(
     if s is JobState.PARTIAL:
         return f"部分取得：{category or '未知类别'}"
     if s is JobState.UNAVAILABLE:
+        if category == "ytdlp_missing":
+            return "未找到 yt-dlp 工具：请安装 yt-dlp（如 brew install yt-dlp）或检查运行环境后重试"
         return f"当前不可取得：{category or '未知类别'}"
     if s is JobState.CANCELLED:
         return "已取消"

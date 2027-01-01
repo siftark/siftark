@@ -687,6 +687,32 @@ impl Desk {
                     self.action_keep_audio.insert(aid);
                 }
             }
+            Act::StartLocalTranscription(rid, capture) => {
+                self.change(
+                    "start_local_transcription",
+                    json!({"rid": rid, "capture": capture}),
+                );
+            }
+            Act::ReparseVideo(rid) => {
+                self.change("reparse_video", json!({"rid": rid}));
+            }
+            Act::SetActivityFilter(filter) => {
+                if self.activity_filter != filter {
+                    self.activity_filter = filter;
+                    if matches!(self.route, Route::Activity(_)) {
+                        self.route = Route::Activity(1);
+                        self.scroll = ScrollHandle::new();
+                        self.load();
+                    }
+                }
+            }
+            Act::ToggleVideoDescription(key) => {
+                if self.video_desc_expanded_for.as_deref() == Some(key.as_str()) {
+                    self.video_desc_expanded_for = None;
+                } else {
+                    self.video_desc_expanded_for = Some(key);
+                }
+            }
             Act::SetUsagePrefs { currency, timezone } => {
                 if let Some(c) = currency {
                     let cleared = clear_price_draft_on_currency_change(&mut self.editing_price, &c);

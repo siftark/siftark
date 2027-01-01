@@ -240,7 +240,7 @@ class JobQueue:
         """
         platform, native_id, part_id = identity.identity.dedup_key()
         permissions_json = self._default_permissions_json()
-        sql_find_resource = "SELECT resource_id, save_intent FROM resources WHERE platform=? AND native_id=? AND part_id IS ?"  # noqa: E501
+        sql_find_resource = "SELECT resource_id, content_type, save_intent FROM resources WHERE platform=? AND native_id=? AND part_id IS ?"  # noqa: E501
         sql_insert_resource = "INSERT INTO resources (resource_id, platform, native_id, part_id, content_type, save_intent) VALUES (?, ?, ?, ?, 'unknown', ?)"  # noqa: E501
         with _transaction(self._conn, write=True):
             existing = self._conn.execute(
@@ -268,7 +268,7 @@ class JobQueue:
                         "UPDATE resources SET save_intent=? WHERE resource_id=?",
                         (save_intent, resource_id),
                     )
-                from siftark.plugins import get_platform_plugin
+                from siftark.plugins import get_platform_plugin, iter_platform_plugins
 
                 plugin = get_platform_plugin(platform)
                 is_stub = (
@@ -281,7 +281,42 @@ class JobQueue:
                     ).fetchone()
                     is not None
                 )
-                if is_stub:
+                video_plats = frozenset({"youtube"}) | frozenset(
+                    p.id for p in iter_platform_plugins() if p.is_video
+                )
+                res_is_video = existing["content_type"] == "video" or (
+                    existing["content_type"] in (None, "", "unknown", "article")
+                    and platform in video_plats
+                )
+                is_legacy_video_upgrade = False
+                if not is_stub and res_is_video:
+                    has_cap = (
+                        self._conn.execute(
+                            "SELECT 1 FROM captures WHERE resource_id=? LIMIT 1",
+                            (resource_id,),
+                        ).fetchone()
+                        is not None
+                    )
+                    has_std = (
+                        self._conn.execute(
+                            "SELECT 1 FROM captures WHERE resource_id=? "
+                            "AND coalesce(adapter,'') NOT IN ('browser_page','browser_clip') "
+                            "LIMIT 1",
+                            (resource_id,),
+                        ).fetchone()
+                        is not None
+                    )
+                    has_active = (
+                        self._conn.execute(
+                            "SELECT 1 FROM jobs WHERE resource_id=? AND kind='capture' "
+                            "AND state IN ('queued','probing','metadata_saved','content_saved','processing') "  # noqa: E501
+                            "LIMIT 1",
+                            (resource_id,),
+                        ).fetchone()
+                        is not None
+                    )
+                    is_legacy_video_upgrade = has_cap and not has_std and not has_active
+                if is_stub or is_legacy_video_upgrade:
                     job_id = self._insert_job(resource_id, JobState.QUEUED, permissions_json)
                     result = SubmitResult(
                         job_id=job_id,
@@ -536,6 +571,7 @@ class JobQueue:
         to_state: JobState | str,
         *,
         error_category: str | None = None,
+        expected_owner: str | None = None,
     ) -> JobRow:
         """按白名单转移状态（updated_at 刷新），返回转移后的 JobRow。
 
@@ -546,6 +582,9 @@ class JobQueue:
         - 目标 retryable_failure：attempts+1；若加一后 attempts ≥
           max_attempts，自动改落 unavailable（「自动重试 ≤ max_attempts」，
           attempts 仍+1 保证记账完整），返回的 JobRow.state 即最终落点。
+        - ``expected_owner`` 非 None 时严格校验 ``owner == expected_owner``
+          （含拒绝已释放的 ``owner IS NULL``）且租约非空未过期，否则抛
+          :class:`LeaseLostError` 且不做任何写入。
         """
         target = JobState(to_state) if not isinstance(to_state, JobState) else to_state
         if error_category is not None:
@@ -553,6 +592,14 @@ class JobQueue:
         sql = "UPDATE jobs SET state=?, last_error=?, attempts=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=?"  # noqa: E501
         with _transaction(self._conn, write=True):
             job = self._require(job_id)
+            if expected_owner is not None:
+                now_iso = utc_now_iso()
+                if (
+                    job.owner != expected_owner
+                    or not job.lease_expires_at
+                    or job.lease_expires_at < now_iso
+                ):
+                    raise LeaseLostError(f"job {job_id} lease lost before transition")
             new_attempts = job.attempts
             if target is JobState.RETRYABLE_FAILURE:
                 new_attempts += 1

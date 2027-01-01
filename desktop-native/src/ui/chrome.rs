@@ -197,7 +197,7 @@ impl Ui<'_, '_> {
                         "activity",
                         "activity",
                         "整理进度",
-                        (nav.pending_actions_count > 0).then_some(nav.pending_actions_count),
+                        (nav.active_tasks_count > 0).then_some(nav.active_tasks_count),
                         Route::Activity(1),
                     ))
                     .when(nav.pending_actions_count > 0, |e| {

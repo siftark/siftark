@@ -64,7 +64,7 @@ def test_inbox_routes_to_actual_capture_and_excludes_removed(tmp_path, monkeypat
             "文件链接",
             "选段",
             "待补正文",
-            "正文",
+            "网页正文",
         }
         [bookmark] = call(section="bookmarks")["list"]["items"]
         assert bookmark["waiting"] and "@owner" in bookmark["title"]
@@ -81,7 +81,7 @@ def test_inbox_routes_to_actual_capture_and_excludes_removed(tmp_path, monkeypat
         assert call()["counts"] == {"all": 4, "bookmarks": 1, "waiting": 0}
         [filled] = call(section="bookmarks")["list"]["items"]
         assert filled["target"]["capture"] != bookmark["target"]["capture"]
-        assert filled["label"] == "正文"
+        assert filled["label"] == "网页正文"
         with closing(connect(cfg.catalog_path)) as db:
             organize.soft_remove(db, filled["target"]["id"])
         assert call(page=2)["counts"] == {"all": 3, "bookmarks": 0, "waiting": 0}
@@ -281,7 +281,7 @@ def test_readable_browser_article_stays_selected_after_newer_link(tmp_path):
         assert inbox["counts"] == {"all": 1, "bookmarks": 0, "waiting": 0}
         [article] = inbox["list"]["items"]
         assert article["target"]["capture"] == source["capture_id"]
-        assert article["label"] == "正文"
+        assert article["label"] == "网页正文"
     finally:
         workspace.close()
 
