@@ -286,6 +286,13 @@ def _cargo_release_env() -> dict[str, str]:
     return env
 
 
+def _is_third_party_runtime_lib(rel: str) -> bool:
+    """Return True for bundled stdlib/third-party runtime files (excluding first-party siftark)."""
+    if not rel.startswith("Contents/Resources/runtime/lib/"):
+        return False
+    return "/site-packages/siftark/" not in rel and "/site-packages/siftark-" not in rel
+
+
 def _assert_no_host_path_leaks(root: Path) -> None:
     """Fail the build if any staged bundle file leaks the build-machine home path or username."""
     home = Path.home().resolve()
@@ -293,15 +300,19 @@ def _assert_no_host_path_leaks(root: Path) -> None:
     home_bytes = str(home).encode("utf-8")
     user_path_bytes = f"/Users/{user}".encode()
     generic_users = {"runner", "admin", "user", "root", "build", "ci", "macos", "ubuntu"}
-    check_bare_user = len(user) >= 4 and user.lower() not in generic_users
+    is_generic_ci_user = user.lower() in generic_users
+    check_bare_user = len(user) >= 4 and not is_generic_ci_user
     bare_user_bytes = user.encode("utf-8") if check_bare_user else b""
 
     leaks: list[str] = []
     for path in sorted(root.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
-        data = path.read_bytes()
         rel = path.relative_to(root).as_posix()
+        # Upstream PyPI wheels compiled on hosted runners legitimately contain /Users/runner.
+        if is_generic_ci_user and _is_third_party_runtime_lib(rel):
+            continue
+        data = path.read_bytes()
         home_hits = data.count(home_bytes) + data.count(user_path_bytes)
         bare_hits = data.count(bare_user_bytes) if bare_user_bytes else 0
         if home_hits or bare_hits:

@@ -187,3 +187,28 @@ def test_build_native_rejects_abbreviated_flags(tmp_path: Path) -> None:
     )
     assert proc.returncode == 2
     assert "unrecognized arguments" in proc.stderr
+
+
+def test_assert_no_host_path_leaks_skips_third_party_wheels_on_generic_ci_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_build_native()
+    runner_home = Path("/") / "Users" / "runner"
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: runner_home))
+
+    bundle = tmp_path / "Siftark.app"
+    wheel_so = (
+        bundle / "Contents/Resources/runtime/lib/python3.12/site-packages/PIL/_imaging.so"
+    )
+    wheel_so.parent.mkdir(parents=True)
+    wheel_so.write_bytes(str(runner_home).encode("utf-8"))
+    # Third-party wheel compiled on a hosted runner must not fail on generic CI users.
+    mod._assert_no_host_path_leaks(bundle)
+
+    first_party = (
+        bundle / "Contents/Resources/runtime/lib/python3.12/site-packages/siftark/cli.py"
+    )
+    first_party.parent.mkdir(parents=True)
+    first_party.write_bytes(str(runner_home).encode("utf-8"))
+    with pytest.raises(RuntimeError, match="siftark/cli.py"):
+        mod._assert_no_host_path_leaks(bundle)
