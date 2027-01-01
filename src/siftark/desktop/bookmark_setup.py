@@ -70,8 +70,18 @@ def safe_plugin_browser_clients() -> list[BrowserClientSpec]:
     """Return validated plugin browser specs, skipping colliding or unsafe entries."""
     out: list[BrowserClientSpec] = []
     seen = set(_CORE_BROWSER_IDS)
+    seen_names = {spec.display_name.strip().casefold() for spec in CORE_BROWSERS}
     for plugin_spec in iter_browser_clients():
-        if not is_valid_plugin_browser_spec(plugin_spec) or plugin_spec.id in seen:
+        name_key = (
+            plugin_spec.display_name.strip().casefold()
+            if isinstance(plugin_spec.display_name, str)
+            else ""
+        )
+        if (
+            not is_valid_plugin_browser_spec(plugin_spec)
+            or plugin_spec.id in seen
+            or name_key in seen_names
+        ):
             warnings.warn(
                 f"Ignoring invalid or colliding plugin browser spec: {plugin_spec.id!r}",
                 UserWarning,
@@ -79,6 +89,7 @@ def safe_plugin_browser_clients() -> list[BrowserClientSpec]:
             )
             continue
         seen.add(plugin_spec.id)
+        seen_names.add(name_key)
         out.append(plugin_spec)
     return out
 

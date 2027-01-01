@@ -3,7 +3,17 @@
 set -eu
 unset CLIP_NATIVE_SAMPLE CLIP_NATIVE_SAMPLE_ROOT PYTHONPATH PYTHONHOME
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-resources=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+base="${0##*/}"
+self="$0"
+while [ -L "$self" ]; do
+    dir=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)
+    link=$(readlink -- "$self")
+    case "$link" in
+        /*) self="$link" ;;
+        *) self="$dir/$link" ;;
+    esac
+done
+resources=$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd)
 append_path() {
     [ -d "$1" ] || return 0
     case ":${PATH:-}:" in
@@ -43,7 +53,6 @@ if [ "$#" -ge 1 ]; then
     done
 fi
 set -- "$origin"
-base="${0##*/}"
 case "$base" in
     host) ;;
     *-host) set -- "--client" "${base%-host}" "$@" ;;

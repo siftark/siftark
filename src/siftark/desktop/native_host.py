@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from siftark.catalog import MIGRATIONS, current_version
-from siftark.desktop.bookmark_setup import Client, exchange
+from siftark.desktop.bookmark_setup import Client, browser_clients, exchange
 from siftark.identity import IdentityError
 from siftark.policy import PolicyLoadError, load_policy
 from siftark.service.backup import BackupWindowTimeout
@@ -64,7 +65,87 @@ def active_origin() -> str:
     return f"chrome-extension://{load_user_config().extension_id}/"
 
 
-def _handle(payload: bytes, cfg: LibraryConfig, client: Client) -> str:
+# macOS app bundle stems whose canonical Chromium client ID differs from display/bundle name.
+_MACOS_APP_BUNDLE_ALIASES: dict[str, str] = {
+    "google chrome": "chrome",
+    "brave browser": "brave",
+    "microsoft edge": "edge",
+}
+
+
+def _parent_executable_path() -> str | None:
+    """Return the spawning parent process executable path on macOS via libSystem."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        buf = ctypes.create_string_buffer(4096)
+        length = lib.proc_pidpath(os.getppid(), buf, len(buf))
+    except (AttributeError, OSError):
+        return None
+    if not length or length <= 0:
+        return None
+    return buf.value.decode("utf-8", errors="replace") or None
+
+
+def _outer_app_stem(exe_path: str) -> str | None:
+    """Extract the outer macOS ``.app`` bundle stem from an executable or nested helper path."""
+    for part in Path(exe_path).parts:
+        if part.lower().endswith(".app") and len(part) > 4:
+            return part[:-4]
+    return None
+
+
+def _infer_client_from_parent_path(parent_exe: str | None) -> tuple[Client | None, bool]:
+    """Infer Chromium client ID from the spawning macOS bundle path.
+
+    Returns ``(client_id, ambiguous)``. Exact alias/display-name tiers win over
+    directory heuristics, and multiple matches within a tier fail closed as ambiguous.
+    """
+    if not parent_exe:
+        return None, False
+    stem = _outer_app_stem(parent_exe)
+    if not stem:
+        return None, False
+    key = stem.strip().lower()
+    if not key:
+        return None, False
+    specs = browser_clients()
+    aliased = _MACOS_APP_BUNDLE_ALIASES.get(key)
+    if aliased and aliased in specs:
+        return aliased, False
+
+    exact_display = [
+        spec.id for spec in specs.values() if spec.display_name.strip().lower() == key
+    ]
+    if len(exact_display) == 1:
+        return exact_display[0], False
+    if len(exact_display) > 1:
+        return None, True
+
+    dir_matches = [
+        spec.id
+        for spec in specs.values()
+        if key
+        in {
+            Path(spec.app_support_relpath).name.strip().lower(),
+            spec.app_support_relpath.replace("/", " ").replace("-", " ").strip().lower(),
+        }
+    ]
+    if len(dir_matches) == 1:
+        return dir_matches[0], False
+    if len(dir_matches) > 1:
+        return None, True
+    return None, False
+
+
+def _handle(
+    payload: bytes,
+    cfg: LibraryConfig,
+    client: Client,
+    *,
+    allow_setup: bool = True,
+) -> str:
     from siftark.service.browser_clips import Clip, save_clip, save_rich_x_clip
     from siftark.service.browser_pages import save_rich_page_clip
     from siftark.service.browser_records import RichPageClip, RichXClip
@@ -81,6 +162,8 @@ def _handle(payload: bytes, cfg: LibraryConfig, client: Client) -> str:
         setup = isinstance(request, dict) and request.get("op") in (
             "claim_bookmarks", "confirm_bookmarks"
         )
+        if setup and not allow_setup:
+            return "blocked"
         version = request.get("v") if isinstance(request, dict) else None
         if not ping and not setup:
             if version == 3:
@@ -123,8 +206,13 @@ def _expected_origin() -> str:
 
 
 def serve(
-    incoming: BinaryIO, outgoing: BinaryIO, origin: str, cfg: LibraryConfig,
-    *, client: Client = "chrome",
+    incoming: BinaryIO,
+    outgoing: BinaryIO,
+    origin: str,
+    cfg: LibraryConfig,
+    *,
+    client: Client = "chrome",
+    allow_setup: bool = True,
 ) -> None:
     status = "blocked"
     if origin == _expected_origin():
@@ -134,7 +222,7 @@ def serve(
             if 0 < length <= MAX_PACKET:
                 body = incoming.read(length)
                 if len(body) == length:
-                    status = _handle(body, cfg, client)
+                    status = _handle(body, cfg, client, allow_setup=allow_setup)
     # No paths, titles, note content, identifiers or error details leave the host.
     data = json.dumps({"v": 1, "status": status}, separators=(",", ":")).encode()
     outgoing.write(HEADER.pack(len(data)) + data)
@@ -143,19 +231,37 @@ def serve(
 
 def main() -> None:
     logging.disable(logging.CRITICAL)
-    # Only the signed launcher selects the receipt namespace. Never take it from a packet.
+    # Only the signed launcher or parent browser bundle selects the receipt namespace.
+    # Never take it from a packet.
     args = sys.argv[1:]
     client: Client = "chrome"
+    explicit_client = False
     if args[:1] == ["--ego"]:
         client = "ego"
+        explicit_client = True
         args = args[1:]
     elif len(args) >= 2 and args[0] == "--client":
         client = args[1]
+        explicit_client = True
         args = args[2:]
     origin = args[0] if len(args) == 1 else ""
     outgoing = sys.stdout.buffer
     with open(os.devnull, "w") as silent, contextlib.redirect_stdout(silent):
-        serve(sys.stdin.buffer, outgoing, origin, default_config(), client=client)
+        allow_setup = True
+        if not explicit_client:
+            inferred, ambiguous = _infer_client_from_parent_path(_parent_executable_path())
+            if ambiguous:
+                allow_setup = False
+            elif inferred is not None:
+                client = inferred
+        serve(
+            sys.stdin.buffer,
+            outgoing,
+            origin,
+            default_config(),
+            client=client,
+            allow_setup=allow_setup,
+        )
 
 
 if __name__ == "__main__":

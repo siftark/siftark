@@ -212,3 +212,60 @@ def test_assert_no_host_path_leaks_skips_third_party_wheels_on_generic_ci_runner
     first_party.write_bytes(str(runner_home).encode("utf-8"))
     with pytest.raises(RuntimeError, match="siftark/cli.py"):
         mod._assert_no_host_path_leaks(bundle)
+
+
+def test_packaged_siftark_and_browser_host_resolve_symlinks(tmp_path: Path) -> None:
+    fake_resources = tmp_path / "App With Space.app" / "Contents" / "Resources"
+    fake_bin = fake_resources / "bin"
+    fake_browser = fake_resources / "browser"
+    fake_runtime_bin = fake_resources / "runtime" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_browser.mkdir(parents=True)
+    fake_runtime_bin.mkdir(parents=True)
+
+    # Copy both real wrappers and install a stub runtime python3 that prints its resolved argv.
+    siftark_target = fake_bin / "siftark"
+    siftark_target.write_text(
+        (PACKAGING_DIR / "siftark").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    siftark_target.chmod(0o755)
+    host_target = fake_browser / "host"
+    host_target.write_text(
+        (PACKAGING_DIR / "browser-host").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    host_target.chmod(0o755)
+    stub_py = fake_runtime_bin / "python3"
+    stub_py.write_text("#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\"\n", encoding="utf-8")
+    stub_py.chmod(0o755)
+
+    # Nested relative symlink chain for the CLI wrapper (distinct name to satisfy test guard).
+    hop_dir = tmp_path / "hops" / "inner"
+    hop_dir.mkdir(parents=True)
+    hop_link = hop_dir / "siftark-hop"
+    hop_link.symlink_to("../../App With Space.app/Contents/Resources/bin/siftark")
+    entry_link = tmp_path / "local" / "bin" / "siftark-cli"
+    entry_link.parent.mkdir(parents=True)
+    entry_link.symlink_to(hop_link)
+
+    help_proc = subprocess.run(
+        [str(entry_link), "--help"], capture_output=True, text=True, check=False
+    )
+    assert help_proc.returncode == 0
+    assert "Usage: siftark" in help_proc.stdout
+
+    doc_proc = subprocess.run(
+        [str(entry_link), "doctor"], capture_output=True, text=True, check=False
+    )
+    assert doc_proc.returncode == 0
+    assert doc_proc.stdout.splitlines()[0] == str(stub_py)
+
+    # Symlinked browser-host preserves invoked basename (`alt-host` -> `--client alt`).
+    alt_link = tmp_path / "local" / "bin" / "alt-host"
+    alt_link.symlink_to(host_target)
+    host_proc = subprocess.run(
+        [str(alt_link), "chrome-extension://abcdef/"], capture_output=True, text=True, check=False
+    )
+    assert host_proc.returncode == 0
+    lines = host_proc.stdout.splitlines()
+    assert lines[0] == str(stub_py)
+    assert "--client" in lines and lines[lines.index("--client") + 1] == "alt"

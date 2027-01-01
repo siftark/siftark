@@ -309,3 +309,193 @@ def test_capabilities_negotiates_v3_social(cfg):
     assert handle(cfg, frame({"v": 1, "op": "capabilities"})) == "v2"
     assert handle(cfg, frame({"v": 1, "op": "capabilities", "target": "v3"})) == "v3"
     assert handle(cfg, frame({"v": 1, "op": "capabilities", "target": "v3_social"})) == "v3_social"
+
+
+@pytest.mark.parametrize(
+    ("parent_exe", "expected"),
+    [
+        ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "chrome"),
+        ("/Applications/Arc.app/Contents/MacOS/Arc", "arc"),
+        (
+            "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/"
+            "Helpers/Brave Browser Helper.app/Contents/MacOS/Brave Browser Helper",
+            "brave",
+        ),
+        ("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "edge"),
+        ("/Applications/Vivaldi.app/Contents/MacOS/Vivaldi", "vivaldi"),
+        ("/Applications/Chromium.app/Contents/MacOS/Chromium", "chromium"),
+        ("/usr/bin/python3", None),
+        (None, None),
+    ],
+)
+def test_infer_client_from_parent_path_core_browsers(parent_exe, expected):
+    from siftark.desktop.native_host import _infer_client_from_parent_path
+
+    assert _infer_client_from_parent_path(parent_exe) == (expected, False)
+
+
+def test_infer_client_from_parent_path_matches_plugin_browser(monkeypatch):
+    from siftark.desktop import native_host
+    from siftark.plugins import BrowserClientSpec
+
+    custom = BrowserClientSpec(
+        id="custom",
+        display_name="Custom Browser",
+        app_support_relpath="Acme/Custom Browser",
+        launcher_name="custom-host",
+    )
+    chrome = BrowserClientSpec(
+        id="chrome",
+        display_name="Chrome",
+        app_support_relpath="Google/Chrome",
+        launcher_name="host",
+    )
+    monkeypatch.setattr(
+        native_host, "browser_clients", lambda: {"chrome": chrome, "custom": custom}
+    )
+    assert native_host._infer_client_from_parent_path(
+        "/Applications/Custom Browser.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"
+    ) == ("custom", False)
+
+
+def test_infer_client_prefers_exact_display_name_and_blocks_ambiguous_setup(
+    cfg, tmp_path, monkeypatch
+):
+    from siftark.desktop import native_host
+    from siftark.plugins import BrowserClientSpec
+
+    spec_a = BrowserClientSpec(
+        id="orbit_beta",
+        display_name="Orbit Beta",
+        app_support_relpath="Acme/Orbit",
+        launcher_name="host",
+    )
+    spec_b = BrowserClientSpec(
+        id="orbit",
+        display_name="Orbit",
+        app_support_relpath="Orbit/User Data",
+        launcher_name="host",
+    )
+    monkeypatch.setattr(
+        native_host, "browser_clients", lambda: {"orbit_beta": spec_a, "orbit": spec_b}
+    )
+    # Exact display_name "Orbit" must beat spec_a's trailing dir segment "Orbit".
+    assert native_host._infer_client_from_parent_path(
+        "/Applications/Orbit.app/Contents/MacOS/Orbit"
+    ) == ("orbit", False)
+
+    # Ambiguous directory heuristic fails closed and blocks claim_bookmarks.
+    dup_a = BrowserClientSpec(
+        id="dup_a",
+        display_name="Alpha Browser",
+        app_support_relpath="VendorA/Shared",
+        launcher_name="host",
+    )
+    dup_b = BrowserClientSpec(
+        id="dup_b",
+        display_name="Beta Browser",
+        app_support_relpath="VendorB/Shared",
+        launcher_name="host",
+    )
+    monkeypatch.setattr(native_host, "browser_clients", lambda: {"dup_a": dup_a, "dup_b": dup_b})
+    assert native_host._infer_client_from_parent_path(
+        "/Applications/Shared.app/Contents/MacOS/Shared"
+    ) == (None, True)
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    bookmark_setup.prepare("chrome")
+    claim = {"v": 1, "op": "claim_bookmarks", "delivery": str(uuid.uuid4())}
+    outgoing = BytesIO()
+    native_host.serve(BytesIO(frame(claim)), outgoing, ORIGIN, cfg, allow_setup=False)
+    assert response(outgoing.getvalue()) == "blocked"
+    assert bookmark_setup.status("chrome") == "pending"
+
+
+def test_main_uses_inferred_client_unless_explicitly_passed(cfg, monkeypatch):
+    import logging
+
+    from siftark.desktop import native_host
+
+    seen: list[tuple[str, bool]] = []
+
+    def fake_serve(_in, _out, _origin, _cfg, *, client="chrome", allow_setup=True):
+        seen.append((client, allow_setup))
+
+    monkeypatch.setattr(logging, "disable", lambda _level: None)
+    monkeypatch.setattr(native_host, "serve", fake_serve)
+    monkeypatch.setattr(native_host, "default_config", lambda: cfg)
+    monkeypatch.setattr(
+        native_host,
+        "_parent_executable_path",
+        lambda: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    )
+
+    monkeypatch.setattr(sys, "argv", ["native_host", ORIGIN])
+    native_host.main()
+    monkeypatch.setattr(sys, "argv", ["native_host", "--client", "vivaldi", ORIGIN])
+    native_host.main()
+    assert seen == [("brave", True), ("vivaldi", True)]
+
+
+def test_plugin_display_name_collision_with_core_browser_is_rejected(monkeypatch):
+    from siftark.plugins import BrowserClientSpec
+
+    colliding = BrowserClientSpec(
+        id="brave_beta",
+        display_name="Brave",
+        app_support_relpath="BraveSoftware/Brave-Beta",
+        launcher_name="host",
+    )
+    monkeypatch.setattr(bookmark_setup, "iter_browser_clients", lambda: (colliding,))
+    with pytest.warns(UserWarning, match="brave_beta"):
+        assert bookmark_setup.safe_plugin_browser_clients() == []
+    assert "brave_beta" not in bookmark_setup.browser_clients()
+
+
+def test_main_blocks_ambiguous_setup_and_allows_ping(cfg, tmp_path, monkeypatch):
+    import logging
+
+    from siftark.desktop import native_host
+    from siftark.plugins import BrowserClientSpec
+
+    dup_a = BrowserClientSpec(
+        id="dup_a",
+        display_name="Alpha Browser",
+        app_support_relpath="VendorA/Shared",
+        launcher_name="host",
+    )
+    dup_b = BrowserClientSpec(
+        id="dup_b",
+        display_name="Beta Browser",
+        app_support_relpath="VendorB/Shared",
+        launcher_name="host",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    bookmark_setup.prepare("chrome")
+    monkeypatch.setattr(logging, "disable", lambda _level: None)
+    monkeypatch.setattr(native_host, "browser_clients", lambda: {"dup_a": dup_a, "dup_b": dup_b})
+    monkeypatch.setattr(native_host, "default_config", lambda: cfg)
+    monkeypatch.setattr(
+        native_host,
+        "_parent_executable_path",
+        lambda: "/Applications/Shared.app/Contents/MacOS/Shared",
+    )
+    monkeypatch.setattr(sys, "argv", ["native_host", ORIGIN])
+
+    delivery = str(uuid.uuid4())
+    for packet, expected in (
+        ({"v": 1, "op": "claim_bookmarks", "delivery": delivery}, "blocked"),
+        ({"v": 1, "op": "confirm_bookmarks", "delivery": delivery}, "blocked"),
+        (PING, "ready"),
+    ):
+        class _FakeStdStream:
+            def __init__(self, data: bytes = b""):
+                self.buffer = BytesIO(data)
+
+        fake_in = _FakeStdStream(frame(packet))
+        fake_out = _FakeStdStream()
+        monkeypatch.setattr(sys, "stdin", fake_in)
+        monkeypatch.setattr(sys, "stdout", fake_out)
+        native_host.main()
+        assert response(fake_out.buffer.getvalue()) == expected
+    assert bookmark_setup.status("chrome") == "pending"

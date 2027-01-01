@@ -3,7 +3,16 @@
 set -eu
 unset PYTHONHOME PYTHONPATH CLIP_NATIVE_SAMPLE CLIP_NATIVE_SAMPLE_ROOT
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-resources=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+self="$0"
+while [ -L "$self" ]; do
+    dir=$(CDPATH='' cd -P -- "$(dirname -- "$self")" && pwd)
+    link=$(readlink -- "$self")
+    case "$link" in
+        /*) self="$link" ;;
+        *) self="$dir/$link" ;;
+    esac
+done
+resources=$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd)
 if [ -z "${FASTEMBED_CACHE_PATH:-}" ] && [ -d "$resources/embeddings" ]; then
     export FASTEMBED_CACHE_PATH="$resources/embeddings"
 fi
