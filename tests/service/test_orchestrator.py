@@ -474,3 +474,277 @@ def test_next_action_text_distinguishes_failure_kinds():
     assert next_action_text(JobState.QUEUED) == "处理中"
     assert next_action_text(JobState.PROCESSING) == "处理中"
     assert next_action_text(JobState.CANCELLED) == "已取消"
+
+
+# ---------------------------------------------------------------------------
+# Deterministic-first acquisition escalation
+# ---------------------------------------------------------------------------
+
+
+def _enable_local_llm_policy(service):
+    import copy
+
+    from siftark.policy import Policy
+    from siftark.policy.default import DEFAULT_POLICY_DICT
+
+    data = copy.deepcopy(DEFAULT_POLICY_DICT)
+    data["permissions_default"]["cloud_processing"] = False
+    data["llm"] = {
+        "provider": "openai",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5:7b",
+        "key_ref": "",
+        "allow_local_http": True,
+    }
+    service.policy = Policy.from_dict(data)
+
+
+def test_deterministic_first_clean_capture_skips_acquisition_agent(
+    service, make_transport, cfg, monkeypatch
+):
+    _enable_local_llm_policy(service)
+    clean_html = (
+        "<html><head><title>Clean Article</title></head><body><article>"
+        "<h1>Clean Deterministic Article</h1>"
+        + "<p>This is a complete local-first article paragraph with plenty of readable content "
+        "and zero unreachable external images or missing fragments.</p>" * 4
+        + "</article></body></html>"
+    )
+    service.transport = make_transport(clean_html, page_url=ARTICLE_URL)
+    called = []
+    monkeypatch.setattr(
+        "siftark.agent.acquisition.acquire_with_agent",
+        lambda *a, **k: called.append(1),
+    )
+    result = service.capture_url(ARTICLE_URL)
+    assert result.state == "completed"
+    assert called == []
+    conn = sqlite3.connect(cfg.catalog_path)
+    try:
+        cost_calls = conn.execute(
+            "SELECT cost_calls FROM jobs WHERE job_id=?", (result.job_id,)
+        ).fetchone()[0]
+        stage_kinds = {
+            r[0]
+            for r in conn.execute(
+                "SELECT kind FROM jobs WHERE resource_id=? AND kind!='capture'",
+                (result.resource_id,),
+            ).fetchall()
+        }
+    finally:
+        conn.close()
+    assert cost_calls == 0
+    assert {"summarize", "index"}.issubset(stage_kinds)
+
+
+def test_deterministic_first_thin_capture_escalates_once_and_partial_blocks_summary(
+    service, make_transport, cfg, monkeypatch
+):
+    from pydantic_ai.messages import ModelResponse, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from siftark.agent.acquisition import acquire_with_agent as real_acquire
+
+    _enable_local_llm_policy(service)
+    thin_html = (
+        "<html><head><title>Short</title></head><body><article><p>"
+        "Short deterministic article stub long enough to pass basic validation yet too thin "
+        "to trust without checking."
+        "</p></article></body></html>"
+    )
+    fetches = {"count": 0}
+    base_transport = make_transport(thin_html, page_url="https://blog.example.com/thin")
+
+    def counting_handler(request: httpx.Request) -> httpx.Response:
+        fetches["count"] += 1
+        return base_transport.handle_request(request)
+
+    service.transport = httpx.MockTransport(counting_handler)
+    escalated = []
+
+    def fake_agent(svc, conn, fetch, **kwargs):
+        escalated.append(kwargs["platform"])
+        return real_acquire(
+            svc,
+            conn,
+            fetch,
+            model=FunctionModel(
+                lambda messages, info: ModelResponse(
+                    parts=[ToolCallPart(info.output_tools[0].name, {"status": "partial"})]
+                )
+            ),
+            **kwargs,
+        )
+
+    monkeypatch.setattr("siftark.agent.acquisition.acquire_with_agent", fake_agent)
+    result = service.capture_url("https://blog.example.com/thin")
+    assert result.state == "completed"
+    assert escalated == ["web"]
+    assert fetches["count"] == 1  # No duplicate HTTP fetch on escalation.
+    assert result.acquisition_ready is False
+    conn = sqlite3.connect(cfg.catalog_path)
+    try:
+        summarize_count = conn.execute(
+            "SELECT count(*) FROM jobs WHERE resource_id=? AND kind='summarize'",
+            (result.resource_id,),
+        ).fetchone()[0]
+        coverage_complete = conn.execute(
+            "SELECT coverage_complete FROM captures WHERE resource_id=?",
+            (result.resource_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert summarize_count == 0
+    assert coverage_complete == 0
+
+
+def test_deterministic_first_blocked_capture_skips_acquisition_agent(
+    service, make_transport, load_fixture, monkeypatch
+):
+    _enable_local_llm_policy(service)
+    service.transport = make_transport(load_fixture("captcha.html"), page_url=CAPTCHA_URL)
+    called = []
+    monkeypatch.setattr(
+        "siftark.agent.acquisition.acquire_with_agent",
+        lambda *a, **k: called.append(1),
+    )
+    result = service.capture_url(CAPTCHA_URL)
+    assert result.state == "retryable_failure"
+    assert called == []
+    conn = sqlite3.connect(service.cfg.catalog_path)
+    try:
+        key = conn.execute(
+            "SELECT idempotency_key FROM jobs WHERE job_id=?", (result.job_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert key == f"acquisition-checked:{result.job_id}"
+
+
+def test_deterministic_first_crash_window_leaves_recoverable_pending_marker(
+    service, make_transport, cfg, monkeypatch
+):
+    from siftark.agent.acquisition import AcquisitionTools, recover_acquisition_checks
+
+    clean_html = (
+        "<html><head><title>Crash Window</title></head><body><article>"
+        "<h1>Crash Recovery Article</h1>"
+        + "<p>This is a complete deterministic article paragraph with plenty of readable content "
+        "and zero unreachable external images or missing fragments.</p>" * 4
+        + "</article></body></html>"
+    )
+    service.transport = make_transport(clean_html, page_url=ARTICLE_URL)
+
+    # Simulate process crash immediately after fetch_current_link() commits completed.
+    def crash_on_inspect(self):
+        raise RuntimeError("simulated crash after capture commit")
+
+    monkeypatch.setattr(AcquisitionTools, "inspect", crash_on_inspect)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        service.capture_url(ARTICLE_URL)
+
+    monkeypatch.undo()
+    conn = sqlite3.connect(cfg.catalog_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        job_row = conn.execute(
+            "SELECT job_id, state, idempotency_key FROM jobs WHERE kind='capture'"
+        ).fetchone()
+        assert job_row["state"] == "completed"
+        assert (job_row["idempotency_key"] or "").startswith("acquisition-pending:")
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM jobs WHERE kind IN ('summarize', 'index')"
+            ).fetchone()[0]
+            == 0
+        )
+        # Mark dead PID and run recovery (no duplicate fetch, no model call).
+        import socket
+
+        dead_key = (
+            f"acquisition-pending:{socket.gethostname()}:99999999:{job_row['job_id']}"
+        )
+        conn.execute(
+            "UPDATE jobs SET idempotency_key=? WHERE job_id=?",
+            (dead_key, job_row["job_id"]),
+        )
+        conn.commit()
+        assert recover_acquisition_checks(service, conn) == 1
+        after_key = conn.execute(
+            "SELECT idempotency_key FROM jobs WHERE job_id=?", (job_row["job_id"],)
+        ).fetchone()[0]
+        assert after_key == f"acquisition-checked:{job_row['job_id']}"
+        stage_kinds = {
+            r[0]
+            for r in conn.execute(
+                "SELECT kind FROM jobs WHERE kind IN ('summarize', 'index')"
+            ).fetchall()
+        }
+        assert stage_kinds == {"summarize", "index"}
+    finally:
+        conn.close()
+
+
+def test_capture_url_holds_active_check_across_fetch_before_agent(
+    service, make_transport, cfg, monkeypatch
+):
+    from siftark.agent.acquisition import (
+        AcquisitionTools,
+        finish_acquisition,
+        recover_acquisition_checks,
+    )
+
+    short_html = (
+        "<html><head><title>Short Article</title></head><body><article>"
+        "<h1>Brief</h1><p>This short complete article body exceeds the fifty character "
+        "minimum threshold while staying below the deterministic threshold.</p>"
+        "</article></body></html>"
+    )
+    service.transport = make_transport(short_html, page_url=ARTICLE_URL)
+    seen_during_inspect: dict[str, int] = {}
+    orig_inspect = AcquisitionTools.inspect
+
+    def spy_inspect(self):
+        # Simulate same-process background recovery running right after fetch commits
+        # completed and before acquire_with_agent() enters its own guard.
+        other_conn = sqlite3.connect(cfg.catalog_path)
+        other_conn.row_factory = sqlite3.Row
+        try:
+            seen_during_inspect["recovered"] = recover_acquisition_checks(service, other_conn)
+            seen_during_inspect["summarize_before_agent"] = other_conn.execute(
+                "SELECT count(*) FROM jobs WHERE kind='summarize'"
+            ).fetchone()[0]
+            seen_during_inspect["wrong_owner"] = int(
+                finish_acquisition(
+                    service,
+                    other_conn,
+                    self.resource_id,
+                    self.job_id,
+                    {"ready": True, "blocks": 1, "type": "article"},
+                    expected_key="acquisition-pending:other:1:wrong",
+                )
+            )
+            seen_during_inspect["active_blocked"] = int(
+                finish_acquisition(
+                    service,
+                    other_conn,
+                    self.resource_id,
+                    self.job_id,
+                    {"ready": True, "blocks": 1, "type": "article"},
+                    require_inactive=True,
+                )
+            )
+        finally:
+            other_conn.close()
+        return orig_inspect(self)
+
+    monkeypatch.setattr(AcquisitionTools, "inspect", spy_inspect)
+    result = service.capture_url(ARTICLE_URL)
+    assert result.state == "completed"
+
+    assert seen_during_inspect == {
+        "recovered": 0,
+        "summarize_before_agent": 0,
+        "wrong_owner": 0,
+        "active_blocked": 0,
+    }

@@ -56,6 +56,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -70,6 +71,8 @@ from siftark.adapters.video_completeness import check as check_coverage
 from siftark.adapters.video_cover import download_video_cover
 from siftark.adapters.youtube.extract import (
     YtProbe,
+    _is_safe_subtitle_url,
+    extract_subtitle_url,
     is_video_id,
     parse_dump_json,
     select_subtitle_track,
@@ -88,7 +91,14 @@ from siftark.jobs.ulid import new_ulid
 from siftark.objects.manifest import ManifestInvalid, manifest_permissions
 from siftark.objects.writer import CaptureIntegrityError, CaptureWriter
 from siftark.policy.engine import Policy
-from siftark.policy.network import NetworkGuard
+from siftark.policy.network import (
+    FETCH_EXTERNAL,
+    NetworkForbidden,
+    NetworkGuard,
+    ResponseTooLarge,
+    make_pinned_client,
+    read_bounded_bytes,
+)
 
 __all__ = [
     "ADAPTER_NAME",
@@ -311,6 +321,72 @@ def _build_manifest(
 # ---------------------------------------------------------------------------
 
 
+_MAX_SUBTITLE_BYTES = 8 * 1024 * 1024
+_SUBTITLE_REDIRECTS = 3
+
+
+def _download_subtitle_direct(
+    url: str,
+    *,
+    guard: NetworkGuard,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[str, str] | None:
+    """Safely fetch a ``dump_json`` subtitle URL via pinned HTTPS without spawning yt-dlp."""
+    headers = {"Accept-Encoding": "identity"}
+
+    def _guard_hook(request: httpx.Request) -> None:
+        guard.check_url(str(request.url), FETCH_EXTERNAL)
+
+    client = (
+        make_pinned_client(guard, timeout=30.0, headers=headers, follow_redirects=False)
+        if transport is None
+        else httpx.Client(
+            transport=transport,
+            trust_env=False,
+            timeout=30.0,
+            headers=headers,
+            follow_redirects=False,
+            event_hooks={"request": [_guard_hook]},
+        )
+    )
+    current = url
+    try:
+        with client:
+            for hop in range(_SUBTITLE_REDIRECTS + 1):
+                guard.check_url(current, FETCH_EXTERNAL)
+                if _is_safe_subtitle_url(current) is None:
+                    return None
+                with client.stream("GET", current, follow_redirects=False) as resp:
+                    if resp.is_redirect:
+                        loc = resp.headers.get("location")
+                        if not loc or hop >= _SUBTITLE_REDIRECTS:
+                            return None
+                        current = urljoin(str(resp.url), loc)
+                        continue
+                    if not 200 <= resp.status_code < 300:
+                        return None
+                    enc = resp.headers.get("content-encoding", "").strip().lower()
+                    if enc not in ("", "identity"):
+                        return None
+                    raw = read_bounded_bytes(resp, _MAX_SUBTITLE_BYTES, label="subtitle")
+                text = raw.decode("utf-8-sig")
+                if text.lstrip()[:6].upper() == "WEBVTT":
+                    return text, "vtt"
+                stripped = text.lstrip()
+                if stripped.startswith("{"):
+                    import json
+
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("events"), list):
+                        return text, "json3"
+                return None
+    except NetworkForbidden:
+        raise
+    except (httpx.HTTPError, ResponseTooLarge, UnicodeDecodeError, ValueError):
+        return None
+    return None
+
+
 def capture_youtube_video(
     conn: sqlite3.Connection,
     queue: JobQueue,
@@ -322,6 +398,7 @@ def capture_youtube_video(
     policy: Policy | None = None,
     cover_guard: NetworkGuard | None = None,
     cover_transport: httpx.BaseTransport | None = None,
+    subtitle_transport: httpx.BaseTransport | None = None,
 ) -> CaptureOutcome:
     """对处于 queued 的 youtube 平台 capture job 执行元信息探测与字幕获取。
 
@@ -380,6 +457,7 @@ def capture_youtube_video(
     queue.transition(job_id, JobState.PROBING)
 
     # ------------------------------------------------------- 元信息探测
+    using_default_runner = runner is None
     try:
         if runner is None:
             runner = YtDlpRunner()
@@ -427,6 +505,11 @@ def capture_youtube_video(
             cover_transport=cover_transport,
         )
 
+    direct_subtitle_url = (
+        extract_subtitle_url(raw_meta, track.lang_key, auto=(track.kind != "manual"))
+        if policy is not None and (using_default_runner or subtitle_transport is not None)
+        else None
+    )
     return _capture_with_subtitle(
         conn,
         queue,
@@ -447,6 +530,8 @@ def capture_youtube_video(
         policy=policy,
         cover_guard=cover_guard,
         cover_transport=cover_transport,
+        direct_subtitle_url=direct_subtitle_url,
+        subtitle_transport=subtitle_transport,
     )
 
 
@@ -568,18 +653,29 @@ def _capture_with_subtitle(
     policy: Policy | None = None,
     cover_guard: NetworkGuard | None = None,
     cover_transport: httpx.BaseTransport | None = None,
+    direct_subtitle_url: str | None = None,
+    subtitle_transport: httpx.BaseTransport | None = None,
 ) -> CaptureOutcome:
     queue.transition(job_id, JobState.METADATA_SAVED)
     capture_id = new_ulid()
     writer = CaptureWriter(library_root, resource_id, capture_id)
     try:
-        # 临时目录承接下载产物；库内文件一律经 CaptureWriter（绕道即违规）
-        with tempfile.TemporaryDirectory(prefix="clip-yt-subtitle-") as tmpdir:
-            dest = Path(tmpdir) / "subtitle"
-            downloaded = runner.download_subtitle(
-                video_url, track_lang, auto=track_auto, dest=dest
+        direct_result: tuple[str, str] | None = None
+        if direct_subtitle_url is not None and policy is not None:
+            guard = cover_guard if cover_guard is not None else NetworkGuard(policy)
+            direct_result = _download_subtitle_direct(
+                direct_subtitle_url, guard=guard, transport=subtitle_transport
             )
-            raw_text, fmt = read_payload(downloaded)
+        if direct_result is not None:
+            raw_text, fmt = direct_result
+        else:
+            # 临时目录承接下载产物；库内文件一律经 CaptureWriter（绕道即违规）
+            with tempfile.TemporaryDirectory(prefix="clip-yt-subtitle-") as tmpdir:
+                dest = Path(tmpdir) / "subtitle"
+                downloaded = runner.download_subtitle(
+                    video_url, track_lang, auto=track_auto, dest=dest
+                )
+                raw_text, fmt = read_payload(downloaded)
         mime = "application/json" if fmt == "json3" else "text/vtt"
         writer.write_artifact(
             kind="subtitle_raw",
@@ -645,6 +741,11 @@ def _capture_with_subtitle(
             author=meta.uploader,
             subtitle_spans=tuple((cue.start_ms, cue.end_ms, cue.text) for cue in cues),
             origin=ORIGIN_BY_SUBTITLE_KIND[track_kind],
+        )
+    except NetworkForbidden:
+        return record_capture_failure(
+            queue, job_id, JobState.UNAVAILABLE, "policy_refused",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
         )
     except YtDlpCallError as exc:
         state, category = _LANDINGS.get(

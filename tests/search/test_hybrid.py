@@ -196,13 +196,13 @@ def test_full_scope_candidates_are_read_once_without_changing_results(corpus, mo
         total_limit=hybrid.MAX_SCOPED_VEC_K,
     )
     calls = []
-    query_vec = hybrid.query_vec
+    query_vec_in_memory = hybrid.query_vec_in_memory
 
     def observed_query(*args, **kwargs):
         calls.append(kwargs["top_k"])
-        return query_vec(*args, **kwargs)
+        return query_vec_in_memory(*args, **kwargs)
 
-    monkeypatch.setattr(hybrid, "query_vec", observed_query)
+    monkeypatch.setattr(hybrid, "query_vec_in_memory", observed_query)
     actual = hybrid.search_hybrid(
         conn, "没有关键词的查询", embedder=provider, scope=SearchScope(), total_limit=None,
     )

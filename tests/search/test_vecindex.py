@@ -352,6 +352,421 @@ class TestIndexAndQuery:
         finally:
             conn2.close()
 
+    def test_index_documents_embeds_before_write_tx_and_keeps_history_on_capture_index(
+        self, tmp_path: Path, provider
+    ):
+        conn = init_db(tmp_path / "catalog.sqlite")
+        try:
+            _seed_docs(conn, extra_capture_id="capTEST0002")
+            assert index_all(conn, provider) == 5
+
+            # Delete one doc from documents; targeted capture_id index must NOT sweep global orphans
+            # or touch historical capture vectors.
+            conn.execute("DELETE FROM documents WHERE doc_id = 'docVEC0001'")
+            conn.commit()
+
+            tx_states: list[bool] = []
+
+            class SpyProvider:
+                def caps(self) -> EmbeddingCaps:
+                    return provider.caps()
+
+                def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                    tx_states.append(conn.in_transaction)
+                    return provider.embed_texts(texts)
+
+            assert index_documents(conn, SpyProvider(), capture_id="capTEST0002") == 1
+            assert tx_states == [False]
+            assert _vec_row_count(conn) == 5  # orphan + historical vectors untouched
+
+            # Failing rebuild must NOT wipe existing vec_docs.
+            class BoomProvider:
+                def caps(self) -> EmbeddingCaps:
+                    return provider.caps()
+
+                def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                    assert conn.in_transaction is False
+                    raise RuntimeError("boom")
+
+            with pytest.raises(RuntimeError, match="boom"):
+                index_all(conn, BoomProvider(), rebuild=True)
+            assert _vec_row_count(conn) == 5
+
+            # Explicit index_all performs the global orphan sweep.
+            assert index_all(conn, provider) == 4
+            assert _vec_row_count(conn) == 4
+        finally:
+            conn.close()
+
+    def test_index_documents_aborts_with_source_changed_on_concurrent_mutation(
+        self, tmp_path: Path
+    ):
+        from siftark.search.vecindex import SourceChanged, record_deleted_doc_ids
+
+        db_path = tmp_path / "catalog.sqlite"
+        conn = init_db(db_path)
+        conn2 = connect(db_path)
+        try:
+            _seed_docs(conn, extra_capture_id="capTEST0002")
+            prov = ScriptedProvider(SCRIPT)
+            assert index_all(conn, prov) == 5
+            record_deleted_doc_ids(conn, "capTEST0001", ["ghost001"])
+            conn.commit()
+
+            class MutatingProvider:
+                def __init__(self, fn):
+                    self._fn = fn
+                    self._done = False
+
+                def caps(self) -> EmbeddingCaps:
+                    return prov.caps()
+
+                def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                    if not self._done:
+                        self._done = True
+                        self._fn()
+                    return prov.embed_texts(texts)
+
+            # Full rebuild=True aborts instead of wiping concurrently indexed docs.
+            def add_concurrent_doc():
+                conn2.execute(
+                    "INSERT INTO documents (doc_id, capture_id, ord, text) "
+                    "VALUES ('docCONC01', 'capTEST0002', 1, '量子力学科普')"
+                )
+                conn2.commit()
+                index_documents(conn2, prov, doc_ids=["docCONC01"])
+
+            with pytest.raises(SourceChanged):
+                index_all(conn, MutatingProvider(add_concurrent_doc), rebuild=True)
+            ids_after_rebuild = {r[0] for r in conn.execute("SELECT doc_id FROM vec_docs")}
+            assert "docCONC01" in ids_after_rebuild
+            assert len(ids_after_rebuild) == 6
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM catalog_meta WHERE key = 'pending_vec_deletes:capTEST0001'"
+                ).fetchone()
+                is not None
+            )
+
+            # Incremental scoped index aborts if target document content changes mid-inference.
+            def edit_target_doc():
+                conn2.execute(
+                    "UPDATE documents SET text = '量子力学并发修改' WHERE doc_id = 'docOTHER01'"
+                )
+                conn2.commit()
+
+            with pytest.raises(SourceChanged):
+                index_documents(
+                    conn,
+                    MutatingProvider(edit_target_doc),
+                    capture_id="capTEST0002",
+                )
+            assert _vec_row_count(conn) == 6
+        finally:
+            conn2.close()
+            conn.close()
+
+    def test_prepare_capture_vectors_drains_recorded_deletes_without_sweeping_others(
+        self, tmp_path: Path, provider
+    ):
+        from siftark.search.vecindex import (
+            _MAX_PENDING_VEC_DELETES,
+            PENDING_VEC_DELETES_PREFIX,
+            index_current_capture,
+            record_deleted_doc_ids,
+        )
+
+        conn = init_db(tmp_path / "catalog.sqlite")
+        try:
+            _seed_docs(conn, extra_capture_id="capTEST0002")
+            assert index_all(conn, provider) == 5
+
+            # Unrecorded orphan from another capture must NOT be swept by capture publish.
+            conn.execute("DELETE FROM documents WHERE doc_id = 'docVEC0001'")
+            # Recorded delete for capTEST0002 that was physically removed IS drained.
+            conn.execute("DELETE FROM documents WHERE doc_id = 'docOTHER01'")
+            conn.execute(
+                "INSERT INTO documents (doc_id, capture_id, ord, text) "
+                "VALUES ('docOTHER02', 'capTEST0002', 0, '量子力学科普')"
+            )
+            # Also record a doc_id that still exists in documents (re-inserted) -> must survive!
+            record_deleted_doc_ids(conn, "capTEST0002", ["docOTHER01", "docVEC0000", "docOTHER01"])
+            conn.commit()
+
+            assert index_current_capture(conn, provider, "capTEST0002") == 1
+            remaining = {r[0] for r in conn.execute("SELECT doc_id FROM vec_docs").fetchall()}
+            assert "docOTHER01" not in remaining
+            assert "docOTHER02" in remaining
+            assert "docVEC0000" in remaining  # re-inserted / live doc protected by PK check
+            assert "docVEC0001" in remaining  # unrelated orphan untouched (no full scan)
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM catalog_meta WHERE key = ?",
+                    (f"{PENDING_VEC_DELETES_PREFIX}capTEST0002",),
+                ).fetchone()
+                is None
+            )
+
+            # Overflow sentinel keeps catalog_meta bounded and triggers one-shot sweep on publish.
+            many_ids = [f"ghost{i:04d}" for i in range(_MAX_PENDING_VEC_DELETES + 5)]
+            record_deleted_doc_ids(conn, "capTEST0002", many_ids)
+            conn.commit()
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM catalog_meta WHERE key = ?",
+                    (f"{PENDING_VEC_DELETES_PREFIX}capTEST0002",),
+                ).fetchone()
+                is None
+            )
+            assert index_current_capture(conn, provider, "capTEST0002") == 1
+            remaining_after_overflow = {
+                r[0] for r in conn.execute("SELECT doc_id FROM vec_docs").fetchall()
+            }
+            assert "docVEC0001" not in remaining_after_overflow
+        finally:
+            conn.close()
+
+
+class TestQueryVecInMemory:
+    def test_recall_at_20_meets_99_5_percent_on_unit_norm_vectors(self, tmp_path: Path):
+        import numpy as np
+
+        from siftark.search.vecindex import query_vec_in_memory
+
+        rng = np.random.default_rng(42)
+        num_docs = 600
+        num_queries = 40
+        # Clustered + bilingual-like unit-norm 1024-d vectors.
+        centers = rng.normal(size=(8, DIM)).astype(np.float32)
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        doc_vecs = np.empty((num_docs, DIM), dtype=np.float32)
+        for i in range(num_docs):
+            c = centers[i % 8]
+            noise = rng.normal(scale=0.35, size=DIM).astype(np.float32)
+            v = c + noise
+            doc_vecs[i] = v / np.linalg.norm(v)
+
+        query_vecs = np.empty((num_queries, DIM), dtype=np.float32)
+        for q in range(num_queries):
+            c = centers[q % 8]
+            noise = rng.normal(scale=0.30, size=DIM).astype(np.float32)
+            v = c + noise
+            query_vecs[q] = v / np.linalg.norm(v)
+
+        mapping = {f"doc-{i}": doc_vecs[i].tolist() for i in range(num_docs)}
+        mapping.update({f"q-{q}": query_vecs[q].tolist() for q in range(num_queries)})
+        prov = ScriptedProvider(mapping)
+
+        conn = init_db(tmp_path / "catalog.sqlite")
+        try:
+            conn.execute("BEGIN")
+            conn.execute(
+                "INSERT INTO resources (resource_id, platform, native_id, part_id, content_type)"
+                " VALUES ('res1', 'web', 'n1', NULL, 'article')"
+            )
+            conn.execute(
+                "INSERT INTO captures (capture_id, resource_id, submitted_url, captured_at,"
+                " access_state, coverage_mode, dir)"
+                " VALUES ('cap1', 'res1', 'https://example.com', '2026-10-04T00:00:00Z',"
+                " 'public', 'full_text', 'articles/1')"
+            )
+            for i in range(num_docs):
+                conn.execute(
+                    "INSERT INTO documents (doc_id, capture_id, ord, text)"
+                    " VALUES (?, 'cap1', ?, ?)",
+                    (f"doc-{i}", i, f"doc-{i}"),
+                )
+            conn.commit()
+            assert index_all(conn, prov) == num_docs
+
+            hits = 0
+            total = 0
+            for q in range(num_queries):
+                exact = query_vec(conn, prov, f"q-{q}", top_k=20)
+                approx = query_vec_in_memory(
+                    conn, prov, f"q-{q}", top_k=20, allow_ephemeral=True
+                )
+                assert len(approx) == 20
+                exact_ids = {d for d, _ in exact}
+                approx_ids = {d for d, _ in approx}
+                hits += len(exact_ids & approx_ids)
+                total += len(exact_ids)
+                # Distance semantics match sqlite-vec L2 closely.
+                exact_dists = dict(exact)
+                for doc_id, dist in approx:
+                    if doc_id in exact_dists:
+                        assert abs(dist - exact_dists[doc_id]) < 1e-3
+            recall = hits / total
+            assert recall >= 0.995, f"Recall@20={recall:.4f} < 0.995"
+        finally:
+            conn.close()
+
+    def test_cache_invalidation_scoped_filter_and_fallbacks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from siftark.search import vecindex
+        from siftark.search.vecindex import query_vec_in_memory
+
+        db_path = tmp_path / "catalog.sqlite"
+        conn = init_db(db_path)
+        conn2 = connect(db_path)
+        raw_conn = sqlite3.connect(db_path)
+        raw_conn.row_factory = sqlite3.Row
+        try:
+            _seed_docs(conn, extra_capture_id="capTEST0002")
+            prov = ScriptedProvider(SCRIPT)
+            assert index_all(conn, prov) == 5
+
+            load_calls = 0
+            orig_load = vecindex._load_in_memory_index
+
+            def counting_load(c, np_mod):
+                nonlocal load_calls
+                load_calls += 1
+                return orig_load(c, np_mod)
+
+            monkeypatch.setattr(vecindex, "_load_in_memory_index", counting_load)
+
+            # Ephemeral connection without _siftark_persistent_ro skips in-memory cache.
+            eph_res = query_vec_in_memory(conn, prov, "量子力学科普", top_k=3)
+            assert load_calls == 0
+            assert eph_res[0][0] == "docVEC0000"
+
+            # First persistent/allowed query populates cache; second reuses without reloading.
+            res1 = query_vec_in_memory(conn, prov, "量子力学科普", top_k=3, allow_ephemeral=True)
+            res2 = query_vec_in_memory(
+                conn, prov, "红烧肉的家常做法", top_k=3, allow_ephemeral=True
+            )
+            assert load_calls == 1
+            assert res1[0][0] == "docVEC0000"
+            assert res2[0][0] == "docVEC0002"
+
+            # Scoped filter strictly isolates captures before top-k selection.
+            scoped = query_vec_in_memory(
+                conn,
+                prov,
+                "量子力学科普",
+                top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            assert [d for d, _ in scoped] == ["docOTHER01"]
+            assert load_calls == 1  # cache hit
+            assert (
+                query_vec_in_memory(
+                    conn, prov, "量子力学科普", top_k=5,
+                    allowed_capture_ids=frozenset(), allow_ephemeral=True,
+                )
+                == []
+            )
+
+            # Same-connection write invalidates via total_changes.
+            conn.execute(
+                "INSERT INTO documents (doc_id, capture_id, ord, text) "
+                "VALUES ('docNEW01', 'capTEST0002', 1, '量子力学科普')"
+            )
+            conn.commit()
+            index_documents(conn, prov, doc_ids=["docNEW01"])
+            scoped_after = query_vec_in_memory(
+                conn,
+                prov,
+                "量子力学科普",
+                top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            assert load_calls == 2
+            assert {d for d, _ in scoped_after} == {"docNEW01", "docOTHER01"}
+
+            # Cross-connection write invalidates conn2 via data_version.
+            before_c2 = query_vec_in_memory(
+                conn2, prov, "量子力学科普", top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            assert load_calls == 3
+            assert {d for d, _ in before_c2} == {"docNEW01", "docOTHER01"}
+            conn.execute(
+                "INSERT INTO documents (doc_id, capture_id, ord, text) "
+                "VALUES ('docNEW02', 'capTEST0002', 2, '量子力学科普')"
+            )
+            conn.commit()
+            index_documents(conn, prov, doc_ids=["docNEW02"])
+            after_c2 = query_vec_in_memory(
+                conn2, prov, "量子力学科普", top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            assert load_calls == 4
+            assert {d for d, _ in after_c2} == {"docNEW01", "docNEW02", "docOTHER01"}
+
+            # Active transaction bypasses cache and falls back cleanly (still scoped!).
+            conn.execute("BEGIN")
+            tx_res = query_vec_in_memory(
+                conn, prov, "量子力学科普", top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            conn.rollback()
+            assert load_calls == 4
+            assert {d for d, _ in tx_res} == {"docNEW01", "docNEW02", "docOTHER01"}
+
+            # Non-weakrefable plain sqlite3.Connection falls back cleanly (still scoped!).
+            raw_res = query_vec_in_memory(
+                raw_conn, prov, "量子力学科普", top_k=5,
+                allowed_capture_ids=frozenset({"capTEST0002"}),
+                allow_ephemeral=True,
+            )
+            assert load_calls == 4
+            assert {d for d, _ in raw_res} == {"docNEW01", "docNEW02", "docOTHER01"}
+        finally:
+            raw_conn.close()
+            conn2.close()
+            conn.close()
+
+    def test_non_finite_and_row_cap_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from siftark.search import vecindex
+        from siftark.search.vecindex import query_vec_in_memory
+
+        conn = init_db(tmp_path / "catalog.sqlite")
+        try:
+            _seed_docs(conn)
+            prov = ScriptedProvider(SCRIPT)
+            assert index_all(conn, prov) == 4
+
+            # Row cap exceeded -> falls back cleanly to query_vec.
+            monkeypatch.setattr(vecindex, "_MAX_IN_MEMORY_VECS", 2)
+            fallback_called: list[int] = []
+            orig_qv = vecindex.query_vec
+
+            def spy_qv(*args, **kwargs):
+                fallback_called.append(1)
+                return orig_qv(*args, **kwargs)
+
+            monkeypatch.setattr(vecindex, "query_vec", spy_qv)
+            res = query_vec_in_memory(conn, prov, "量子力学科普", top_k=2, allow_ephemeral=True)
+            assert len(fallback_called) == 1
+            assert [d for d, _ in res] == ["docVEC0000", "docVEC0001"]
+
+            # Non-finite query vector also falls back cleanly (no NaN crash).
+            monkeypatch.setattr(vecindex, "_MAX_IN_MEMORY_VECS", 125_000)
+
+            class NonFiniteQueryProvider:
+                def caps(self) -> EmbeddingCaps:
+                    return prov.caps()
+
+                def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                    return [[float("nan")] * DIM for _ in texts]
+
+            monkeypatch.setattr(vecindex, "query_vec", lambda *_a, **_kw: [("fallback-ok", 0.0)])
+            assert query_vec_in_memory(
+                conn, NonFiniteQueryProvider(), "q", top_k=2, allow_ephemeral=True
+            ) == [("fallback-ok", 0.0)]
+        finally:
+            conn.close()
+
 
 class TestBatchFlushRule:
     """填充放大切批（live 教训：52 短文混 2 段 ~5.6k 长文整批 SIGKILL）。"""

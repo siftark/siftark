@@ -33,9 +33,11 @@ YouTube/Google 公网域名；本模块绝不接受调用方之外的任意 URL�
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from siftark.adapters.ytdlp_output import find_download
@@ -56,6 +58,10 @@ SUBTITLE_TIMEOUT_S = 120
 
 #: 产物定位兜底扩展名（--sub-format json3/vtt 的首选与回退）
 _SUB_FORMAT_PREF = "json3/vtt"
+
+#: 进程级 yt-dlp --version 缓存（键为 realpath + mtime_ns + size，二进制变更自动失效）
+_VERSION_CACHE_LOCK = threading.Lock()
+_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 class YtDlpCallError(Exception):
@@ -225,8 +231,26 @@ class YtDlpRunner:
         return found
 
     def version(self) -> str:
-        """报告 yt-dlp 实际版本（provenance.adapter_revision 用；实例内缓存）。"""
-        if self._version_cache is None:
-            output = self._run([self.ytdlp_bin, "--version"], timeout_s=30).strip()
-            self._version_cache = output.splitlines()[0] if output else "unknown"
-        return self._version_cache
+        """报告 yt-dlp 实际版本（进程级缓存，按可执行文件路径/mtime/size 失效）。"""
+        cache_key: tuple[str, int, int] | None = None
+        try:
+            resolved = os.path.realpath(self.ytdlp_bin)
+            st = os.stat(resolved)
+            cache_key = (resolved, st.st_mtime_ns, st.st_size)
+        except OSError:
+            cache_key = None
+        if cache_key is not None:
+            with _VERSION_CACHE_LOCK:
+                cached = _VERSION_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+        elif self._version_cache is not None:
+            return self._version_cache
+        output = self._run([self.ytdlp_bin, "--version"], timeout_s=30).strip()
+        ver = output.splitlines()[0] if output else "unknown"
+        if cache_key is not None:
+            with _VERSION_CACHE_LOCK:
+                _VERSION_CACHE[cache_key] = ver
+        else:
+            self._version_cache = ver
+        return ver

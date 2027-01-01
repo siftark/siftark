@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from siftark.catalog.db import _CatalogConnection
 from siftark.contracts.enums import NON_SOURCE_ORIGINS
 from siftark.service.backup import WriteCoordinator
 
@@ -55,7 +56,7 @@ class ReadingIndex:
         self.path = path
         self.coordinator = coordinator
         self._lock = threading.Lock()
-        self._db: sqlite3.Connection | None = None
+        self._db: _CatalogConnection | None = None
         self._file: tuple[int, int] | None = None
         self._version: int | None = None
         self._pool: list[sqlite3.Row] = []
@@ -78,13 +79,19 @@ class ReadingIndex:
             if self._db is None or self._file != identity:
                 if self._db is not None:
                     self._db.close()
-                self._db = sqlite3.connect(
+                db = sqlite3.connect(
                     self.path.resolve().as_uri() + "?mode=ro",
                     uri=True,
                     check_same_thread=False,
                     timeout=30.0,
+                    factory=_CatalogConnection,
                 )
-                self._db.row_factory = sqlite3.Row
+                db._siftark_persistent_ro = True
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA temp_store=MEMORY")
+                db.execute("PRAGMA cache_size=-16384")
+                db.execute("PRAGMA mmap_size=134217728")
+                self._db = db
                 self._version = None
                 self._file = identity
             with self._db as db:

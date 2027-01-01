@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from siftark.application.workspace import Workspace
@@ -93,6 +94,20 @@ def browser_inbox(
                 ORDER BY received DESC, id DESC LIMIT :size OFFSET :offset""",
             {**params, "section": section, "size": PAGE_SIZE, "offset": (page - 1) * PAGE_SIZE},
         ).fetchall()
+        cids = list(dict.fromkeys(row["cid"] for row in rows if row["cid"]))
+        has_image_cids: set[str] = set()
+        avatar_by_cid: dict[str, str] = {}
+        if cids:
+            for art in db.execute(
+                """SELECT capture_id, kind, path FROM artifacts
+                   WHERE capture_id IN (SELECT value FROM json_each(?))
+                     AND kind IN ('image', 'x_avatar')""",
+                (json.dumps(cids),),
+            ):
+                if art["kind"] == "image":
+                    has_image_cids.add(art["capture_id"])
+                elif art["kind"] == "x_avatar":
+                    avatar_by_cid.setdefault(art["capture_id"], art["path"])
         clips = []
         for row in rows:
             url = row["native_id"]
@@ -109,11 +124,7 @@ def browser_inbox(
             elif "x_thread_unverified" in missing_labels:
                 label = "已补原件"
             elif "x_browser_detail" in missing_labels or "x_browser_card" in missing_labels:
-                has_img = db.execute(
-                    "SELECT 1 FROM artifacts WHERE capture_id=? AND kind='image' LIMIT 1",
-                    (row["cid"],),
-                ).fetchone()
-                if has_img:
+                if row["cid"] in has_image_cids:
                     label = "已收图文"
                 else:
                     label = "已收原帖" if "x_browser_detail" in missing_labels else "已收正文"
@@ -134,6 +145,7 @@ def browser_inbox(
                         root=cfg.library_root,
                         rid=row["id"],
                         cid=row["cid"],
+                        avatar_rel_path=avatar_by_cid.get(row["cid"]),
                     )
                     if source_kind == "x"
                     else None,

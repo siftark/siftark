@@ -631,3 +631,66 @@ def test_playlist_action_text_is_actionable_and_credential_free():
     assert "watch?v=" in PLAYLIST_NEEDS_VIDEO_ACTION
     lowered = PLAYLIST_NEEDS_VIDEO_ACTION.casefold()
     assert "cookie" not in lowered and "secrets" not in lowered and "sessdata" not in lowered
+
+
+def test_subtitle_url_reused_directly_and_falls_back_on_error(
+    db, run_capture, submit_yt, fake_runner, load_fixture_text
+):
+    import httpx
+
+    from siftark.policy import NetworkGuard, Policy
+    from siftark.policy.default import DEFAULT_POLICY_DICT
+
+    policy = Policy.from_dict(DEFAULT_POLICY_DICT)
+    guard = NetworkGuard(policy, resolver=lambda _host: ["93.184.216.34"])
+    vtt_text = load_fixture_text("subtitle_sample.vtt")
+    seen_urls: list[str] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        assert request.headers.get("accept-encoding") == "identity"
+        return httpx.Response(200, content=vtt_text.encode("utf-8"))
+
+    r1 = submit_yt()
+    runner1 = fake_runner()
+    o1 = run_capture(
+        r1,
+        runner=runner1,
+        policy=policy,
+        cover_guard=guard,
+        cover_transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        subtitle_transport=httpx.MockTransport(ok_handler),
+    )
+    assert o1.state is JobState.COMPLETED
+    assert runner1.download_calls == []
+    assert seen_urls == ["https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=zh-Hans"]
+
+    # On HTTP 503, falls back cleanly to runner.download_subtitle.
+    r2 = submit_yt("https://www.youtube.com/watch?v=aBcDeFgHiJk")
+    runner2 = fake_runner()
+    o2 = run_capture(
+        r2,
+        runner=runner2,
+        policy=policy,
+        cover_guard=guard,
+        cover_transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        subtitle_transport=httpx.MockTransport(lambda _r: httpx.Response(503)),
+    )
+    assert o2.state is JobState.COMPLETED
+    assert len(runner2.download_calls) == 1
+
+    # Redirect to internal IP is rejected by NetworkGuard (policy_refused).
+    r3 = submit_yt("https://www.youtube.com/watch?v=xYz12345678")
+    runner3 = fake_runner()
+    o3 = run_capture(
+        r3,
+        runner=runner3,
+        policy=policy,
+        cover_guard=guard,
+        cover_transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+        subtitle_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(302, headers={"Location": "http://127.0.0.1/secret.vtt"})
+        ),
+    )
+    assert (o3.state, o3.error_category) == (JobState.UNAVAILABLE, "policy_refused")
+    assert runner3.download_calls == []

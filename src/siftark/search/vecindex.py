@@ -36,10 +36,16 @@ sqlite-vec API 实装说明（读已装包源码
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import threading
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from tempfile import SpooledTemporaryFile
+from typing import Any
 
 from siftark.search.embeddings import EMBEDDING_DIM, EmbeddingProvider, clean_text
 
@@ -57,10 +63,17 @@ __all__ = [
     "load_vec_extension",
     "open_vec",
     "query_vec",
+    "query_vec_in_memory",
+    "record_deleted_doc_ids",
 ]
 
 #: 向量表名（v3 迁移创建的 vec0 虚表）
 VEC_TABLE = "vec_docs"
+PENDING_VEC_DELETES_PREFIX = "pending_vec_deletes:"
+_PENDING_VEC_DELETES_OVERFLOW_KEY = "pending_vec_deletes_overflow"
+_MAX_PENDING_VEC_DELETES = 4096
+_MAX_IN_MEMORY_VECS = 125_000
+_IN_MEMORY_CHUNK_ROWS = 4096
 
 #: v3 建表 DDL（任务卡原文形态；维度 1024 = embeddings.EMBEDDING_DIM，
 #: bge-m3 / Qwen3-Embedding-0.6B / e5-large 同为 1024——换同维度模型零改动，
@@ -224,16 +237,6 @@ def index_documents(
     _ensure_extension(conn)
     _require_dim(provider)
 
-    if rebuild:
-        # vec_docs 与 VEC_TABLE 常量锁步（表名不能绑定参数，用字面 SQL）
-        assert VEC_TABLE == "vec_docs"
-        conn.execute("DELETE FROM vec_docs")
-    else:
-        assert VEC_TABLE == "vec_docs"
-        conn.execute(
-            "DELETE FROM vec_docs WHERE doc_id NOT IN (SELECT doc_id FROM documents)"
-        )
-
     # 选取分支（固定字面量语句 + 占位符；doc_ids 归一：strip/去空/保序去重）
     clean_ids: tuple[str, ...] = ()
     if doc_ids is not None:
@@ -243,7 +246,11 @@ def index_documents(
                 seen.setdefault(raw.strip(), None)
         clean_ids = tuple(seen)
     if doc_ids is not None and not clean_ids:
-        conn.commit()
+        if rebuild:
+            assert VEC_TABLE == "vec_docs"
+            conn.execute("DELETE FROM vec_docs")
+            _clear_all_pending_vec_deletes(conn)
+            conn.commit()
         return 0
     if doc_ids is not None and capture_id is not None:
         id_placeholders = ",".join("?" * len(clean_ids))
@@ -260,12 +267,46 @@ def index_documents(
         sql = "SELECT doc_id, text FROM documents ORDER BY doc_id"
         params = ()
     rows = conn.execute(sql, params).fetchall()
-    count = 0
-    for doc_id, vector in _encoded_rows(provider, rows):
-        _store_vector(conn, doc_id, vector)
-        count += 1
-    conn.commit()
-    return count
+    source_snapshot = [(str(row[0]), str(row[1])) for row in rows]
+
+    # Compute embeddings before opening the write transaction so slow or failed
+    # inference never leaves vec_docs wiped or holds SQLite write locks.
+    with SpooledTemporaryFile(max_size=8 * 1024 * 1024) as packed:
+        ids: list[str] = []
+        for doc_id, vector in _encoded_rows(provider, rows):
+            ids.append(doc_id)
+            packed.write(vector)
+
+        started_tx = False
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            current_snapshot = [
+                (str(row[0]), str(row[1])) for row in conn.execute(sql, params).fetchall()
+            ]
+            if current_snapshot != source_snapshot:
+                raise SourceChanged
+            assert VEC_TABLE == "vec_docs"
+            if rebuild:
+                conn.execute("DELETE FROM vec_docs")
+                _clear_all_pending_vec_deletes(conn)
+            elif capture_id is None and doc_ids is None:
+                # Full orphan sweep only in explicit full-index calls (index_all).
+                conn.execute(
+                    "DELETE FROM vec_docs WHERE NOT EXISTS "
+                    "(SELECT 1 FROM documents d WHERE d.doc_id = vec_docs.doc_id)"
+                )
+                _clear_all_pending_vec_deletes(conn)
+            packed.seek(0)
+            for doc_id in ids:
+                _store_vector(conn, doc_id, packed.read(EMBEDDING_DIM * 4))
+            conn.commit()
+        except BaseException:
+            if started_tx and conn.in_transaction:
+                conn.rollback()
+            raise
+    return len(ids)
 
 
 class SourceChanged(Exception):
@@ -307,11 +348,10 @@ def prepare_capture_vectors(
                 raise RuntimeError("Publishing vectors requires a write transaction")
             if source != conn.execute(sql_docs, (capture_id,)).fetchall():
                 raise SourceChanged
-            # Keep cleanup and replacement atomic. No deletes while inference is pending.
-            conn.execute(
-                "DELETE FROM vec_docs WHERE NOT EXISTS "
-                "(SELECT 1 FROM documents d WHERE d.doc_id = vec_docs.doc_id)"
-            )
+            # Targeted cleanup only: drain recorded deleted IDs for this capture
+            # (PK-checked) and drop superseded derivation vectors. Historical
+            # capture vectors stay intact for include_history=True.
+            _drain_deleted_vectors(conn, capture_id)
             conn.execute(
                 "DELETE FROM vec_docs WHERE doc_id IN (SELECT doc_id FROM documents "
                 "WHERE capture_id=? AND derivation_id IS NOT NULL AND derivation_id NOT IN "
@@ -325,6 +365,101 @@ def prepare_capture_vectors(
             return len(ids)
 
         yield publish
+
+
+def record_deleted_doc_ids(
+    conn: sqlite3.Connection, capture_id: str, doc_ids: Sequence[str]
+) -> None:
+    """Record physically deleted document IDs per capture in catalog_meta (no DDL/vec import)."""
+    cleaned = tuple(dict.fromkeys(d for d in doc_ids if isinstance(d, str) and d))
+    if not cleaned or not _table_exists(conn, "catalog_meta"):
+        return
+    key = f"{PENDING_VEC_DELETES_PREFIX}{capture_id}"
+    row = conn.execute("SELECT value FROM catalog_meta WHERE key = ?", (key,)).fetchone()
+    existing: list[str] = []
+    if row is not None:
+        try:
+            loaded = json.loads(row[0])
+            if isinstance(loaded, list) and all(isinstance(x, str) for x in loaded):
+                existing = loaded
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, '1')",
+                    (_PENDING_VEC_DELETES_OVERFLOW_KEY,),
+                )
+                conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
+                return
+        except (TypeError, ValueError):
+            conn.execute(
+                "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, '1')",
+                (_PENDING_VEC_DELETES_OVERFLOW_KEY,),
+            )
+            conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
+            return
+    merged = list(dict.fromkeys((*existing, *cleaned)))
+    if len(merged) > _MAX_PENDING_VEC_DELETES:
+        conn.execute(
+            "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, '1')",
+            (_PENDING_VEC_DELETES_OVERFLOW_KEY,),
+        )
+        conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES (?, ?)",
+        (key, json.dumps(merged, separators=(",", ":"))),
+    )
+
+
+def _clear_all_pending_vec_deletes(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "catalog_meta"):
+        return
+    conn.execute(
+        "DELETE FROM catalog_meta WHERE key = ? OR key LIKE ?",
+        (_PENDING_VEC_DELETES_OVERFLOW_KEY, f"{PENDING_VEC_DELETES_PREFIX}%"),
+    )
+
+
+def _drain_deleted_vectors(conn: sqlite3.Connection, capture_id: str) -> None:
+    if not _table_exists(conn, "catalog_meta"):
+        return
+    key = f"{PENDING_VEC_DELETES_PREFIX}{capture_id}"
+    overflow = conn.execute(
+        "SELECT 1 FROM catalog_meta WHERE key = ?", (_PENDING_VEC_DELETES_OVERFLOW_KEY,)
+    ).fetchone()
+    if overflow is not None:
+        assert VEC_TABLE == "vec_docs"
+        conn.execute(
+            "DELETE FROM vec_docs WHERE NOT EXISTS "
+            "(SELECT 1 FROM documents d WHERE d.doc_id = vec_docs.doc_id)"
+        )
+        _clear_all_pending_vec_deletes(conn)
+        return
+    row = conn.execute("SELECT value FROM catalog_meta WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return
+    try:
+        pending_ids = json.loads(row[0])
+        if not isinstance(pending_ids, list) or not all(isinstance(x, str) for x in pending_ids):
+            raise ValueError("invalid_pending_list")
+    except (TypeError, ValueError):
+        assert VEC_TABLE == "vec_docs"
+        conn.execute(
+            "DELETE FROM vec_docs WHERE NOT EXISTS "
+            "(SELECT 1 FROM documents d WHERE d.doc_id = vec_docs.doc_id)"
+        )
+        conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
+        return
+    assert VEC_TABLE == "vec_docs"
+    for doc_id in pending_ids:
+        if not doc_id:
+            continue
+        # Verify via PK lookup that the ID wasn't re-inserted before deleting its vector.
+        still_present = conn.execute(
+            "SELECT 1 FROM documents WHERE doc_id = ?", (doc_id,)
+        ).fetchone()
+        if still_present is None:
+            conn.execute("DELETE FROM vec_docs WHERE doc_id = ?", (doc_id,))
+    conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
 
 
 def _store_vector(conn: sqlite3.Connection, doc_id: str, vector: bytes) -> None:
@@ -405,3 +540,289 @@ def query_vec(
         (sqlite_vec.serialize_float32(vector), top_k),
     ).fetchall()
     return [(row["doc_id"], float(row["distance"])) for row in rows]
+
+
+@dataclass(frozen=True)
+class _InMemoryVecIndex:
+    """Compact float16[1024] vec_docs snapshot (no vec0 rescore needed for >=99.8% Recall@20)."""
+
+    doc_ids: tuple[str, ...]
+    unique_capture_ids: tuple[str, ...]
+    doc_capture_idx: Any  # np.ndarray[int32], shape (N,)
+    vectors_f16: Any  # np.ndarray[float16], shape (N, EMBEDDING_DIM)
+    sq_norms: Any  # np.ndarray[float32], shape (N,)
+
+
+_IN_MEMORY_CACHE_LOCK = threading.Lock()
+_IN_MEMORY_CACHE: weakref.WeakKeyDictionary[
+    sqlite3.Connection,
+    tuple[tuple[object, ...], _InMemoryVecIndex],
+] = weakref.WeakKeyDictionary()
+
+
+def _db_identity(conn: sqlite3.Connection) -> tuple[object, ...]:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            db_file = row[2]
+            if not db_file:
+                return ("memory",)
+            try:
+                st = os.stat(db_file)
+            except OSError:
+                return ("path", db_file)
+            return ("file", st.st_dev, st.st_ino)
+    return ("unknown",)
+
+
+def _load_in_memory_index(conn: sqlite3.Connection, np: Any) -> _InMemoryVecIndex | None:
+    """Stream vec_docs joined with documents.capture_id into compact float16 arrays."""
+    _ensure_extension(conn)
+    assert VEC_TABLE == "vec_docs"
+    count = int(conn.execute("SELECT COUNT(*) FROM vec_docs").fetchone()[0])
+    if count > _MAX_IN_MEMORY_VECS:
+        return None
+    if count == 0:
+        return _InMemoryVecIndex(
+            doc_ids=(),
+            unique_capture_ids=(),
+            doc_capture_idx=np.empty(0, dtype=np.int32),
+            vectors_f16=np.empty((0, EMBEDDING_DIM), dtype=np.float16),
+            sq_norms=np.empty(0, dtype=np.float32),
+        )
+    expected_bytes = EMBEDDING_DIM * 4
+    cursor = conn.execute(
+        "SELECT v.doc_id, d.capture_id, v.embedding "
+        "FROM vec_docs v JOIN documents d ON d.doc_id = v.doc_id"
+    )
+    doc_ids: list[str] = []
+    cap_to_idx: dict[str, int] = {}
+    unique_caps: list[str] = []
+    doc_cap_idx = np.empty(count, dtype=np.int32)
+    vectors_f16 = np.empty((count, EMBEDDING_DIM), dtype=np.float16)
+    sq_norms = np.empty(count, dtype=np.float32)
+
+    pos = 0
+    while True:
+        batch = cursor.fetchmany(_IN_MEMORY_CHUNK_ROWS)
+        if not batch:
+            break
+        batch_len = len(batch)
+        if pos + batch_len > count:
+            return None
+        chunk_blobs: list[bytes] = []
+        for offset, row in enumerate(batch):
+            blob = row[2]
+            if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) != expected_bytes:
+                return None
+            chunk_blobs.append(blob if isinstance(blob, bytes) else bytes(blob))
+            doc_ids.append(str(row[0]))
+            cid = str(row[1])
+            cidx = cap_to_idx.get(cid)
+            if cidx is None:
+                cidx = len(unique_caps)
+                cap_to_idx[cid] = cidx
+                unique_caps.append(cid)
+            doc_cap_idx[pos + offset] = cidx
+        chunk = np.frombuffer(b"".join(chunk_blobs), dtype=np.float32).reshape(
+            batch_len, EMBEDDING_DIM
+        )
+        if not np.isfinite(chunk).all():
+            return None
+        chunk_sq = np.einsum("ij,ij->i", chunk, chunk, dtype=np.float32)
+        if not np.isfinite(chunk_sq).all():
+            return None
+        chunk_f16 = chunk.astype(np.float16)
+        if not np.isfinite(chunk_f16).all():
+            return None
+        sq_norms[pos : pos + batch_len] = chunk_sq
+        vectors_f16[pos : pos + batch_len] = chunk_f16
+        pos += batch_len
+
+    if pos == 0:
+        return _InMemoryVecIndex(
+            doc_ids=(),
+            unique_capture_ids=(),
+            doc_capture_idx=np.empty(0, dtype=np.int32),
+            vectors_f16=np.empty((0, EMBEDDING_DIM), dtype=np.float16),
+            sq_norms=np.empty(0, dtype=np.float32),
+        )
+    if pos < count:
+        doc_cap_idx = doc_cap_idx[:pos].copy()
+        vectors_f16 = vectors_f16[:pos].copy()
+        sq_norms = sq_norms[:pos].copy()
+
+    return _InMemoryVecIndex(
+        doc_ids=tuple(doc_ids),
+        unique_capture_ids=tuple(unique_caps),
+        doc_capture_idx=doc_cap_idx,
+        vectors_f16=vectors_f16,
+        sq_norms=sq_norms,
+    )
+
+
+def _fallback_query_vec(
+    conn: sqlite3.Connection,
+    provider: EmbeddingProvider,
+    text: str,
+    *,
+    top_k: int,
+    allowed_capture_ids: frozenset[str] | None,
+) -> list[tuple[str, float]]:
+    if allowed_capture_ids is None:
+        return query_vec(conn, provider, text, top_k=top_k)
+    if not allowed_capture_ids or top_k <= 0:
+        return []
+    max_k = max(2000, top_k)
+    k = min(max_k, max(top_k * 4, top_k))
+    while True:
+        pairs = query_vec(conn, provider, text, top_k=k)
+        if not pairs:
+            return []
+        ids = [doc_id for doc_id, _ in pairs]
+        allowed: set[str] = set()
+        for i in range(0, len(ids), 256):
+            chunk = ids[i : i + 256]
+            placeholders = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT doc_id, capture_id FROM documents WHERE doc_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                if str(row[1]) in allowed_capture_ids:
+                    allowed.add(str(row[0]))
+        filtered = [(doc_id, dist) for doc_id, dist in pairs if doc_id in allowed]
+        if len(filtered) >= top_k or len(pairs) < k or k >= max_k:
+            return filtered[:top_k]
+        k = min(k * 2, max_k)
+
+
+def query_vec_in_memory(
+    conn: sqlite3.Connection,
+    provider: EmbeddingProvider,
+    text: str,
+    *,
+    top_k: int = 20,
+    allowed_capture_ids: frozenset[str] | None = None,
+    allow_ephemeral: bool = False,
+) -> list[tuple[str, float]]:
+    """Optional float16[1024] in-memory KNN fast path with L2 distance semantics.
+
+    Uses float16 instead of int8 because sqlite-vec 0.1.9 ``WHERE doc_id IN (...)``
+    rescans chunks (~19 ms at 10k docs, slower than sqlite-vec KNN itself), whereas
+    pure float16 Accelerate matmul achieves ~1.1 ms warm / Recall@20 >= 0.999 with
+    zero vec0 rescore and ~19.5 MiB per 10k vectors. Only caches on persistent
+    read-only connections (``_siftark_persistent_ro=True``) unless
+    ``allow_ephemeral=True``. Falls back cleanly to :func:`query_vec` when
+    ``conn`` is ephemeral, in a transaction, not weak-referenceable, ``numpy`` is
+    unavailable, ``vec_docs`` exceeds 125,000 rows, or any vector is non-finite
+    (or overflows float16). ``vec_docs`` remains float32[1024] on disk (Schema v9
+    unchanged).
+    """
+    _require_vec_table(conn)
+    _require_dim(provider)
+
+    stripped = clean_text(text)
+    if not stripped or top_k <= 0:
+        return []
+    if allowed_capture_ids is not None and not allowed_capture_ids:
+        return []
+    if conn.in_transaction:
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+    if not allow_ephemeral and not getattr(conn, "_siftark_persistent_ro", False):
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+    try:
+        weakref.ref(conn)
+    except TypeError:
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+    try:
+        import numpy as np
+    except ImportError:
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+
+    data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    cache_key = (_db_identity(conn), data_version, schema_version, conn.total_changes)
+
+    with _IN_MEMORY_CACHE_LOCK:
+        cached = _IN_MEMORY_CACHE.get(conn)
+    if cached is not None and cached[0] == cache_key:
+        index = cached[1]
+    else:
+        loaded = _load_in_memory_index(conn, np)
+        if loaded is None:
+            return _fallback_query_vec(
+                conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+            )
+        with _IN_MEMORY_CACHE_LOCK:
+            _IN_MEMORY_CACHE[conn] = (cache_key, loaded)
+        index = loaded
+
+    n = len(index.doc_ids)
+    if n == 0:
+        return []
+
+    raw_vec = provider.embed_texts([stripped])[0]
+    if len(raw_vec) != EMBEDDING_DIM:
+        raise ValueError("Unexpected embedding dimension")
+    q_f32 = np.asarray(raw_vec, dtype=np.float32)
+    if not np.isfinite(q_f32).all():
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+    q_sq_norm = float(np.dot(q_f32, q_f32))
+    if not np.isfinite(q_sq_norm):
+        return _fallback_query_vec(
+            conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+        )
+
+    allowed_mask: Any = None
+    if allowed_capture_ids is not None:
+        allowed_mask = np.fromiter(
+            (cid in allowed_capture_ids for cid in index.unique_capture_ids),
+            dtype=bool,
+            count=len(index.unique_capture_ids),
+        )
+        if not allowed_mask.any():
+            return []
+
+    candidates: list[tuple[float, str]] = []
+    for start in range(0, n, _IN_MEMORY_CHUNK_ROWS):
+        end = min(start + _IN_MEMORY_CHUNK_ROWS, n)
+        if allowed_mask is not None:
+            mask = allowed_mask[index.doc_capture_idx[start:end]]
+            if not mask.any():
+                continue
+            local_offsets = np.flatnonzero(mask)
+            sub_f16 = index.vectors_f16[start:end][local_offsets]
+            sub_sq = index.sq_norms[start:end][local_offsets]
+            global_offsets = start + local_offsets
+        else:
+            sub_f16 = index.vectors_f16[start:end]
+            sub_sq = index.sq_norms[start:end]
+            global_offsets = None
+
+        dots = sub_f16.astype(np.float32) @ q_f32
+        sq_dists = np.maximum(0.0, sub_sq + q_sq_norm - 2.0 * dots)
+        take = min(top_k, len(sq_dists))
+        if len(sq_dists) > take:
+            chosen = np.argpartition(sq_dists, take - 1)[:take]
+        else:
+            chosen = np.arange(len(sq_dists))
+        for local_pos in chosen:
+            gpos = int(global_offsets[local_pos]) if global_offsets is not None else (
+                start + int(local_pos)
+            )
+            candidates.append((float(sq_dists[local_pos]), index.doc_ids[gpos]))
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [(doc_id, float(sq_dist**0.5)) for sq_dist, doc_id in candidates[:top_k]]

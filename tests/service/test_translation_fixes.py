@@ -552,3 +552,357 @@ def test_b6_midflight_policy_flip_does_not_exempt_remote_provider(tmp_path: Path
         transport=httpx.MockTransport(_handler),
     )
     assert provider_is_local_loopback(local_provider, service.policy) is True
+
+
+def test_concurrent_translation_batches_trim_context_keep_order_and_abort_on_error(tmp_path: Path):
+    import threading
+
+    from siftark.jobs import new_ulid
+    from siftark.summarize.llm import DeepSeekLlmProvider
+
+    data = copy.deepcopy(DEFAULT_POLICY_DICT)
+    data["permissions_default"]["cloud_processing"] = False
+    data["llm"] = {
+        "provider": "openai",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5:7b",
+        "key_ref": "",
+        "allow_local_http": True,
+    }
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    (policy_dir / "policy.json").write_text(json.dumps(data))
+    service = ClipService(LibraryConfig(library_root=tmp_path))
+
+    rid, cid, jid = new_ulid(), new_ulid(), new_ulid()
+    cap_dir = tmp_path / "objects" / rid / "captures" / cid
+    cap_dir.mkdir(parents=True)
+    manifest = {
+        "schema_version": 1,
+        "resource_id": rid,
+        "capture_id": cid,
+        "submitted_url": "https://example.com/multi",
+        "resolved_page_url": "https://example.com/multi",
+        "canonical_identity": {"platform": "web", "native_id": "u-multi", "part_id": None},
+        "content_type": "article",
+        "access_state": "public",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "published_at": None,
+        "provenance": {"adapter": "web", "adapter_revision": "1", "method": "http"},
+        "coverage": {"mode": "full_text", "complete": True, "missing": []},
+        "permissions": {"asr": False, "vision": False, "cloud_processing": False},
+        "artifacts": [],
+        "relations": [],
+    }
+    (tmp_path / "objects" / rid / "manifest.json").write_text(json.dumps(manifest))
+
+    # Build enough paragraphs to pack into >= 3 independent batches with rich boundary context.
+    paras = [
+        f"Section {i}: "
+        + (
+            "reliable distributed caching and careful verification across concurrent batch "
+            "translation pipelines keep reading copies faithful. "
+            * 25
+        )
+        for i in range(6)
+    ]
+    with service.catalog_connection() as conn:
+        conn.execute(
+            "INSERT INTO resources(resource_id, platform, native_id, title, content_type) "
+            "VALUES(?,'web','u-multi','Batch Title','article')",
+            (rid,),
+        )
+        conn.execute(
+            "INSERT INTO captures(capture_id, resource_id, submitted_url, captured_at, "
+            "access_state, adapter, adapter_revision, coverage_mode, coverage_complete, dir) "
+            "VALUES(?,?,'https://example.com/multi','2026-01-01T00:00:00Z','public','web','1',"
+            "'full_text',1,?)",
+            (cid, rid, f"objects/{rid}/captures/{cid}"),
+        )
+        for i, p in enumerate(paras):
+            conn.execute(
+                "INSERT INTO documents(doc_id, capture_id, ord, text) VALUES(?,?,?,?)",
+                (f"d{i}", cid, i, p),
+            )
+        conn.execute(
+            "INSERT INTO jobs(job_id, resource_id, capture_id, kind, state, owner, permissions) "
+            "VALUES(?,?,?,'translate','queued','w-par','{}')",
+            (jid, rid, cid),
+        )
+        conn.commit()
+
+    barrier = threading.Barrier(2, timeout=3.0)
+    overlap_proved = threading.Event()
+    seen_contexts: list[tuple[int, int]] = []
+    seen_lock = threading.Lock()
+    progress_events: list[dict] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        # Proves at least two pre-packed batches actually run concurrently.
+        try:
+            barrier.wait()
+            overlap_proved.set()
+        except threading.BrokenBarrierError:
+            pass
+        payload = json.loads(request.content)
+        user_obj = json.loads(payload["messages"][1]["content"])
+        with seen_lock:
+            seen_contexts.append(
+                (
+                    len(user_obj["前文上下文"].encode()),
+                    len(user_obj["后文上下文"].encode()),
+                )
+            )
+        reply = {
+            k: (
+                "批次标题"
+                if k == "title"
+                else f"第{k}段："
+                + "可靠的分布式缓存与并发翻译校验确保阅读副本保持忠实准确。" * 25
+            )
+            for k in user_obj["待翻译"]
+        }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            },
+        )
+
+    prov = DeepSeekLlmProvider(service.policy, transport=httpx.MockTransport(ok_handler))
+    status = tr.generate(
+        service,
+        cid,
+        job_id=jid,
+        owner="w-par",
+        provider=prov,
+        on_progress=progress_events.append,
+    )
+    prov.close()
+    assert status == "completed"
+    assert overlap_proved.is_set()
+    assert len(seen_contexts) >= 3
+    assert all(before <= 1_500 and after <= 1_500 for before, after in seen_contexts)
+    assert progress_events[-1]["completed"] == len(seen_contexts)
+    assert progress_events[-1]["percent"] == 100
+    with service.catalog_connection() as conn:
+        cost_calls = conn.execute(
+            "SELECT cost_calls FROM jobs WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+        copy_res = tr.reading_copy(conn, tmp_path, rid, cid, "Batch Title")
+    assert cost_calls == len(seen_contexts)
+    assert copy_res["ready"] is True
+    assert [copy_res["blocks"][i]["text"].startswith(f"第{i}段") for i in range(6)] == [True] * 6
+
+    # On first error, unstarted batches are skipped/canceled and the original error surfaces.
+    jid_err = new_ulid()
+    with service.catalog_connection() as conn:
+        conn.execute(
+            "INSERT INTO jobs(job_id, resource_id, capture_id, kind, state, owner, permissions) "
+            "VALUES(?,?,?,'translate','queued','w-err','{}')",
+            (jid_err, rid, cid),
+        )
+        conn.commit()
+    err_calls = 0
+    err_lock = threading.Lock()
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal err_calls
+        with err_lock:
+            err_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "not-json"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    prov_err = DeepSeekLlmProvider(service.policy, transport=httpx.MockTransport(fail_handler))
+    with pytest.raises(tr.TranslationError) as ei:
+        tr.generate(
+            service,
+            cid,
+            job_id=jid_err,
+            owner="w-err",
+            provider=prov_err,
+            force_retranslate=True,
+        )
+    prov_err.close()
+    assert ei.value.category == "invalid_translation"
+    assert ei.value.reason == "json_parse"
+    assert err_calls >= 1
+
+
+def _seed_multibatch_translation(tmp_path: Path, *, options: dict | None = None):
+    from siftark.jobs import new_ulid
+
+    data = copy.deepcopy(DEFAULT_POLICY_DICT)
+    data["permissions_default"]["cloud_processing"] = False
+    llm_cfg: dict = {
+        "provider": "openai",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "qwen2.5:7b",
+        "key_ref": "",
+        "allow_local_http": True,
+    }
+    if options is not None:
+        llm_cfg["options"] = options
+    data["llm"] = llm_cfg
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir(exist_ok=True)
+    (policy_dir / "policy.json").write_text(json.dumps(data))
+    service = ClipService(LibraryConfig(library_root=tmp_path))
+
+    rid, cid, jid = new_ulid(), new_ulid(), new_ulid()
+    cap_dir = tmp_path / "objects" / rid / "captures" / cid
+    cap_dir.mkdir(parents=True)
+    manifest = {
+        "schema_version": 1,
+        "resource_id": rid,
+        "capture_id": cid,
+        "submitted_url": "https://example.com/multi-r2",
+        "resolved_page_url": "https://example.com/multi-r2",
+        "canonical_identity": {"platform": "web", "native_id": "u-multi-r2", "part_id": None},
+        "content_type": "article",
+        "access_state": "public",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "published_at": None,
+        "provenance": {"adapter": "web", "adapter_revision": "1", "method": "http"},
+        "coverage": {"mode": "full_text", "complete": True, "missing": []},
+        "permissions": {"asr": False, "vision": False, "cloud_processing": False},
+        "artifacts": [],
+        "relations": [],
+    }
+    (tmp_path / "objects" / rid / "manifest.json").write_text(json.dumps(manifest))
+    paras = [
+        f"Section {i}: "
+        + (
+            "reliable distributed caching and careful verification across concurrent batch "
+            "translation pipelines keep reading copies faithful. "
+            * 25
+        )
+        for i in range(6)
+    ]
+    with service.catalog_connection() as conn:
+        conn.execute(
+            "INSERT INTO resources(resource_id, platform, native_id, title, content_type) "
+            "VALUES(?,'web','u-multi-r2','Batch Title','article')",
+            (rid,),
+        )
+        conn.execute(
+            "INSERT INTO captures(capture_id, resource_id, submitted_url, captured_at, "
+            "access_state, adapter, adapter_revision, coverage_mode, coverage_complete, dir) "
+            "VALUES(?,?,'https://example.com/multi-r2','2026-01-01T00:00:00Z','public','web','1',"
+            "'full_text',1,?)",
+            (cid, rid, f"objects/{rid}/captures/{cid}"),
+        )
+        for i, p in enumerate(paras):
+            conn.execute(
+                "INSERT INTO documents(doc_id, capture_id, ord, text) VALUES(?,?,?,?)",
+                (f"d{i}", cid, i, p),
+            )
+        conn.execute(
+            "INSERT INTO jobs(job_id, resource_id, capture_id, kind, state, owner, permissions) "
+            "VALUES(?,?,?,'translate','queued','w-b1','{}')",
+            (jid, rid, cid),
+        )
+        conn.commit()
+    return service, rid, cid, jid
+
+
+def test_concurrent_translation_reserves_output_budget_and_prevents_overshoot(tmp_path: Path):
+    import threading
+
+    from siftark.summarize.llm import DeepSeekLlmProvider
+
+    # run_output_tokens == single batch max_tokens (1024): only 1 batch may be reserved/in-flight.
+    service, _rid, cid, jid = _seed_multibatch_translation(
+        tmp_path,
+        options={
+            "answer_max_tokens": 1024,
+            "review_max_tokens": 1024,
+            "max_output_tokens": 1024,
+            "run_output_tokens": 1024,
+            "run_input_tokens": 450_000,
+        },
+    )
+    first_entered = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        first_entered.set()
+        # Hold briefly so concurrent sibling threads attempt reservation while batch 0 is active.
+        threading.Event().wait(0.15)
+        payload = json.loads(request.content)
+        user_obj = json.loads(payload["messages"][1]["content"])
+        reply = {
+            k: (
+                "批次标题"
+                if k == "title"
+                else f"第{k}段："
+                + "可靠的分布式缓存与并发翻译校验确保阅读副本保持忠实准确。" * 25
+            )
+            for k in user_obj["待翻译"]
+        }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(reply)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 512},
+            },
+        )
+
+    prov = DeepSeekLlmProvider(service.policy, transport=httpx.MockTransport(handler))
+    with pytest.raises(tr.TranslationError) as ei:
+        tr.generate(service, cid, job_id=jid, owner="w-b1", provider=prov)
+    prov.close()
+    assert ei.value.category == "output_limit"
+    # Only the single batch that reserved the full 1024-token budget may enter HTTP.
+    assert calls <= 1
+    with service.catalog_connection() as conn:
+        cost_calls = conn.execute(
+            "SELECT cost_calls FROM jobs WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+    assert cost_calls == calls
+
+
+def test_concurrent_translation_first_worker_error_aborts_queued_siblings(tmp_path: Path):
+    import threading
+
+    from siftark.summarize.llm import DeepSeekLlmProvider, LlmError
+
+    service, _rid, cid, jid = _seed_multibatch_translation(tmp_path)
+    calls = 0
+    calls_lock = threading.Lock()
+    fail_done = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            idx = calls
+        if idx == 1:
+            fail_done.set()
+            return httpx.Response(500, json={"error": "upstream boom"})
+        # Siblings already in-flight wait until failure has occurred.
+        fail_done.wait(1.0)
+        return httpx.Response(500, json={"error": "late sibling"})
+
+    prov = DeepSeekLlmProvider(service.policy, transport=httpx.MockTransport(handler))
+    with pytest.raises(LlmError) as ei:
+        tr.generate(service, cid, job_id=jid, owner="w-b1", provider=prov)
+    prov.close()
+    assert ei.value.category == "upstream_error"
+    # With 6+ paragraphs packed into >= 6 batches (max_workers=4), queued siblings never fire.
+    assert calls <= 4
+    with service.catalog_connection() as conn:
+        cost_calls = conn.execute(
+            "SELECT cost_calls FROM jobs WHERE job_id=?", (jid,)
+        ).fetchone()[0]
+    assert cost_calls == calls

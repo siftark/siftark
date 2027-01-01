@@ -62,7 +62,7 @@ def test_real_sdk_search_read_feedback_cycle_on_same_sql_thread(agent_conn, tmp_
     async def scripted(messages, info):
         calls.append(messages)
         if is_review(info):
-            assert info.model_settings["extra_body"]["thinking"] == {"type": "enabled"}
+            assert info.model_settings["extra_body"]["thinking"] == {"type": "disabled"}
             assert info.model_settings["max_tokens"] == 64 * 1024
             return final(info, {"valid": True, "issues": []})
         tools = [
@@ -307,19 +307,24 @@ def test_bare_source_ranges_receive_specific_citation_feedback(agent_conn, tmp_p
 def test_semantic_negation_error_requires_bounded_correction(agent_conn, tmp_path, policy):
     seed(agent_conn, "r", texts=["工具不能自主批准视频转写。"])
     drafts = 0
-    reviews = 0
+    review_modes = []
 
     async def scripted(messages, info):
-        nonlocal drafts, reviews
+        nonlocal drafts
         if is_review(info):
-            reviews += 1
+            review_modes.append(info.model_settings["extra_body"]["thinking"]["type"])
+            payload = next(
+                json.loads(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, UserPromptPart) and part.content.startswith('{"question":')
+            )
+            bad = "工具可以自主批准" in payload["draft"]["answer_md"]
             return final(
                 info,
                 {
-                    "valid": reviews > 1,
-                    "issues": ["草稿把禁止自主批准写成可以批准，请保留否定。"]
-                    if reviews == 1
-                    else [],
+                    "valid": not bad,
+                    "issues": ["草稿把禁止自主批准写成可以批准，请保留否定。"] if bad else [],
                 },
             )
         drafts += 1
@@ -333,8 +338,8 @@ def test_semantic_negation_error_requires_bounded_correction(agent_conn, tmp_pat
         )
 
     result = invoke(agent_conn, tmp_path, policy, scripted, resource_id="r")
-    assert result.model_calls == 4
-    assert reviews == 2
+    assert result.model_calls == 5
+    assert review_modes == ["disabled", "enabled", "enabled"]
     assert "不能自行批准" in result.answer_md
 
 
@@ -349,7 +354,7 @@ def test_repeated_semantic_failure_is_honest_failure(agent_conn, tmp_path, polic
     with pytest.raises(AgentError) as raised:
         invoke(agent_conn, tmp_path, policy, scripted, resource_id="r")
     assert raised.value.category == "evidence_unverified"
-    assert raised.value.model_calls == 6
+    assert raised.value.model_calls == 7
     assert raised.value.sources
     assert "可以自主批准" not in str(raised.value)
 
@@ -705,9 +710,11 @@ def test_semantic_review_uses_each_items_refs_and_can_correct_misbound_example(
         ))
 
     result = invoke(agent_conn, tmp_path, policy, scripted, resource_id="r", web_research=False)
-    assert len(drafts) == len(reviews) == 2
+    assert len(drafts) == 2
+    # Draft 1 cites only 来源2 (fast flags & escalates to thinking); draft 2 cites 2 sources.
+    assert len(reviews) == 3
     assert reviews[0]["bound_claims"][0]["source_refs"] == ["来源2"]
-    assert reviews[1]["bound_claims"][0]["source_refs"] == ["来源1"]
+    assert reviews[-1]["bound_claims"][0]["source_refs"] == ["来源1"]
     assert "行李箱无人看守。[来源1]" in result.answer_md
 
 
@@ -768,3 +775,122 @@ def test_output_wrapper_is_repaired_but_legitimate_xml_examples_are_preserved(
     result = invoke(agent_conn, tmp_path, policy, scripted, resource_id="r", web_research=False)
     assert len(drafts) == (2 if needs_retry else 1)
     assert result.answer_md == ("这个字段表示回答正文。[来源1]" if needs_retry else body)
+
+
+def test_review_input_omits_uncited_sources_and_falls_back_when_zero_refs(
+    agent_conn, tmp_path, policy
+):
+    from siftark.agent.grounding import review_input
+    from siftark.agent.tools import AgentTools
+    from siftark.agent.types import AgentSource, DraftAnswer
+
+    tools = AgentTools(
+        agent_conn,
+        library_root=tmp_path,
+        policy=policy,
+        scope=SearchScope(),
+        resource_id=None,
+        web_research=False,
+        workdir=tmp_path,
+    )
+    tools.sources = [
+        AgentSource(ref=f"来源{i}", origin="library", title=f"T{i}", text=f"正文{i}")
+        for i in range(1, 65)
+    ]
+    draft = DraftAnswer(answer_md="要点甲。[来源2]\n要点乙。[来源41]")
+    payload = json.loads(review_input(draft, tools, question="总结", mode="chat"))
+    assert [s["ref"] for s in payload["sources"]] == ["来源2", "来源41"]
+
+    uncited = DraftAnswer(answer_md="尚无足够引用。")
+    fallback = json.loads(review_input(uncited, tools, question="总结", mode="chat"))
+    assert len(fallback["sources"]) == 64
+
+
+def test_parallel_safe_tool_classification_is_strictly_read_only(agent_conn, tmp_path, policy):
+    from siftark.agent.runtime import _is_parallel_safe_tool
+    from siftark.agent.tools import AgentTools
+
+    tools = AgentTools(
+        agent_conn,
+        library_root=tmp_path,
+        policy=policy,
+        scope=SearchScope(),
+        resource_id=None,
+        web_research=True,
+        calculation=True,
+        workdir=tmp_path,
+    )
+    for fn in (
+        tools.list_resources,
+        tools.search_library,
+        tools.inspect_resource_state,
+        tools.list_capabilities,
+        tools.search_public_web,
+    ):
+        assert _is_parallel_safe_tool(fn, tools) is True
+    for fn in (
+        tools.read_resource,
+        tools.read_source,
+        tools.read_notes,
+        tools.read_original_link,
+        tools.read_public_web,
+        tools.propose_action,
+        tools.execute_command,
+        tools.x_vault_query,
+    ):
+        assert _is_parallel_safe_tool(fn, tools) is False
+
+
+def test_risk_gated_review_thinking_escalation_and_complex_bypass(agent_conn, tmp_path, policy):
+    # 1. Fast non-thinking review flags uncertainty -> escalates to thinking review -> confirms ok.
+    seed(agent_conn, "r", texts=["工具执行需要经过人工确认。"])
+    modes: list[str] = []
+
+    async def escalate_confirm(messages, info):
+        if is_review(info):
+            mode = info.model_settings["extra_body"]["thinking"]["type"]
+            modes.append(mode)
+            if mode == "disabled":
+                return final(info, {"valid": True, "issues": ["疑似需要核对条件"]})
+            return final(info, {"valid": True, "issues": []})
+        return final(info, answer("工具执行需要人工确认。[来源1]"))
+
+    res = invoke(agent_conn, tmp_path, policy, escalate_confirm, resource_id="r")
+    assert modes == ["disabled", "enabled"]
+    assert res.model_calls == 3
+
+    # 2. Long answer (>600 chars) bypasses fast review and goes straight to thinking.
+    long_text = "工具执行需要经过人工确认，不可绕过安全策略。" * 35
+    seed(agent_conn, "r_long", texts=[long_text])
+    long_modes: list[str] = []
+
+    async def long_review(messages, info):
+        if is_review(info):
+            long_modes.append(info.model_settings["extra_body"]["thinking"]["type"])
+            return final(info, {"valid": True, "issues": []})
+        return final(info, answer(long_text[:650] + "[来源1]"))
+
+    res_long = invoke(agent_conn, tmp_path, policy, long_review, resource_id="r_long")
+    assert long_modes == ["enabled"]
+    assert res_long.model_calls == 2
+
+    # 3. Single remaining request skips fast review and goes straight to thinking.
+    from tests.agent.test_configured_limits import configured
+
+    tight_modes: list[str] = []
+
+    async def tight_review(messages, info):
+        if is_review(info):
+            tight_modes.append(info.model_settings["extra_body"]["thinking"]["type"])
+            return final(info, {"valid": True, "issues": []})
+        return final(info, answer("工具执行需要人工确认。[来源1]"))
+
+    res_tight = invoke(
+        agent_conn,
+        tmp_path,
+        configured(policy, max_model_calls=2),
+        tight_review,
+        resource_id="r",
+    )
+    assert tight_modes == ["enabled"]
+    assert res_tight.model_calls == 2

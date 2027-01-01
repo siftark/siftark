@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
 import sqlite3
 import threading
@@ -55,7 +56,69 @@ _SOURCE_CACHE_LOCK = threading.Lock()
 _SOURCE_CACHE: OrderedDict[tuple, list[tuple[str, str]]] = OrderedDict()
 _REPAIR_CACHE_LOCK = threading.Lock()
 _REPAIR_CACHE: OrderedDict[tuple, int] = OrderedDict()
+_REPAIR_INFLIGHT: set[tuple] = set()
+_REPAIR_QUEUE: queue.Queue[tuple[Path, Path, str, str, tuple]] = queue.Queue(maxsize=32)
+_REPAIR_THREADS: list[threading.Thread] = []
+_REPAIR_POOL_LOCK = threading.Lock()
+_REPAIR_MAX_WORKERS = 2
 _MAX_VIEW_CACHE = 256
+
+
+def _repair_worker() -> None:
+    while True:
+        root, catalog_path, rid, cid, repair_key = _REPAIR_QUEUE.get()
+        ro_db: sqlite3.Connection | None = None
+        try:
+            if not catalog_path.is_file():
+                continue
+            from siftark.service.article_repair import preview_image_repair
+
+            uri = catalog_path.resolve().as_uri() + "?mode=ro"
+            ro_db = sqlite3.connect(uri, uri=True, timeout=1.0)
+            ro_db.row_factory = sqlite3.Row
+            preview = preview_image_repair(ro_db, root, rid, cid)
+            count = preview.missing_images if preview.can_repair else 0
+            with _REPAIR_CACHE_LOCK:
+                _REPAIR_CACHE[repair_key] = count
+                _REPAIR_CACHE.move_to_end(repair_key)
+                while len(_REPAIR_CACHE) > _MAX_VIEW_CACHE:
+                    _REPAIR_CACHE.popitem(last=False)
+        except Exception:  # noqa: BLE001 — background precheck never breaks article reads
+            pass
+        finally:
+            if ro_db is not None:
+                ro_db.close()
+            with _REPAIR_CACHE_LOCK:
+                _REPAIR_INFLIGHT.discard(repair_key)
+            _REPAIR_QUEUE.task_done()
+
+
+def _schedule_image_repair_check(
+    root: Path, catalog_path: Path, rid: str, cid: str, repair_key: tuple
+) -> None:
+    if not catalog_path.is_file():
+        return
+    with _REPAIR_CACHE_LOCK:
+        if repair_key in _REPAIR_CACHE or repair_key in _REPAIR_INFLIGHT:
+            return
+        _REPAIR_INFLIGHT.add(repair_key)
+    try:
+        _REPAIR_QUEUE.put_nowait((root, catalog_path, rid, cid, repair_key))
+    except queue.Full:
+        with _REPAIR_CACHE_LOCK:
+            _REPAIR_INFLIGHT.discard(repair_key)
+        return
+    with _REPAIR_POOL_LOCK:
+        alive = [t for t in _REPAIR_THREADS if t.is_alive()]
+        _REPAIR_THREADS[:] = alive
+        while len(_REPAIR_THREADS) < _REPAIR_MAX_WORKERS:
+            worker = threading.Thread(
+                target=_repair_worker,
+                name=f"repair-preview-{len(_REPAIR_THREADS)}",
+                daemon=True,
+            )
+            worker.start()
+            _REPAIR_THREADS.append(worker)
 
 
 def _display_names(db: sqlite3.Connection, resource_ids: Iterable[str]) -> dict[str, str]:
@@ -539,6 +602,23 @@ def shelf(
             for i in result.items
         }
         # One bounded query for previews, never run the activity/asset pipeline per row.
+        post_tags = (
+            X_TEXT_ONLY,
+            BROWSER_POST,
+            "x_thread_unverified",
+            "x_browser_card",
+            "x_browser_detail",
+        )
+        post_tag_set = set(post_tags)
+        all_cids = list(dict.fromkeys(cid for cid in capture_by_rid.values() if cid))
+        avatar_by_cid: dict[str, str] = {}
+        if all_cids:
+            for art in db.execute(
+                "SELECT capture_id, path FROM artifacts "
+                "WHERE capture_id IN (SELECT value FROM json_each(?)) AND kind='x_avatar'",
+                (json.dumps(all_cids),),
+            ):
+                avatar_by_cid.setdefault(art["capture_id"], art["path"])
         previews = {
             row["resource_id"]: row
             for row in db.execute(
@@ -546,6 +626,18 @@ def shelf(
                      SELECT json_extract(value,'$[0]') AS rid,
                             json_extract(value,'$[1]') AS cid
                      FROM json_each(:captures)
+                   ), posts AS (
+                     SELECT sc.capture_id
+                     FROM page JOIN captures sc ON sc.capture_id=page.cid
+                     WHERE json_valid(sc.missing)
+                       AND json_type(sc.missing)='array'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM json_each(sc.missing) jt WHERE jt.type<>'text'
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM json_each(sc.missing) jt
+                           WHERE jt.value IN (SELECT value FROM json_each(:post_tags))
+                       )
                    ), excerpts AS (
                      SELECT d.capture_id, substr(d.text,1,170) AS excerpt,
                             row_number() OVER (
@@ -565,7 +657,7 @@ def shelf(
                        AND coalesce(d.origin,'') NOT IN (SELECT value FROM json_each(:excluded))
                        AND d.kind IS NOT 'heading'
                        AND (length(trim(d.text))>12
-                            OR d.capture_id IN (SELECT value FROM json_each(:posts)))
+                            OR d.capture_id IN (SELECT capture_id FROM posts))
                    ), replies AS (
                      SELECT d.capture_id,
                             COUNT(DISTINCT json_extract(d.meta,'$.x_post')) AS reply_count
@@ -599,24 +691,7 @@ def shelf(
                     "captures": json.dumps(
                         [(i.resource_id, capture_by_rid[i.resource_id]) for i in result.items]
                     ),
-                    "posts": json.dumps(
-                        [
-                            row["capture_id"]
-                            for row in db.execute(
-                                "SELECT capture_id, missing FROM captures "
-                                "WHERE capture_id IN (SELECT value FROM json_each(?))",
-                                (json.dumps([cid for cid in capture_by_rid.values() if cid]),),
-                            )
-                            if {
-                                X_TEXT_ONLY,
-                                BROWSER_POST,
-                                "x_thread_unverified",
-                                "x_browser_card",
-                                "x_browser_detail",
-                            }
-                            & set(_parse_missing(row["missing"]))
-                        ]
-                    ),
+                    "post_tags": json.dumps(post_tags),
                     "excluded": json.dumps(sorted(NON_SOURCE_ORIGINS)),
                 },
             )
@@ -636,16 +711,7 @@ def shelf(
                 if preview["capture_missing"] is not None
                 else item.missing
             )
-            is_post = bool(
-                {
-                    X_TEXT_ONLY,
-                    BROWSER_POST,
-                    "x_thread_unverified",
-                    "x_browser_card",
-                    "x_browser_detail",
-                }
-                & set(missing)
-            )
+            is_post = bool(post_tag_set & set(missing))
             if is_post and sample:
                 # The stored title contains the opening words for search. In a
                 # two-line shelf they already appear directly under the byline.
@@ -672,12 +738,13 @@ def shelf(
                     root=root,
                     rid=item.resource_id,
                     cid=cid,
+                    avatar_rel_path=avatar_by_cid.get(cid),
                 )
                 if source_kind == "x"
                 else None
             )
             thumbnail, thumbnail_contain, media_count = resolve_card_media(
-                db, root, item.resource_id, cid
+                db, root, item.resource_id, cid, sample=workspace.sample
             )
             card_date = (preview["capture_date"] or item.created_at)[:10]
             rows.append(
@@ -886,6 +953,7 @@ def activity(workspace: Workspace, page: PageNumber) -> dict:
             workspace.service,
             limit=PAGE_SIZE,
             offset=(page - 1) * PAGE_SIZE,
+            include_image=False,
             worker_running=workspace.stages.running(),
             paused=workspace.runner.paused(),
         )
@@ -1161,18 +1229,14 @@ def article(
                 repair_key = (str(root), rid, cid, cap_missing_raw, bool(has_img))
                 with _REPAIR_CACHE_LOCK:
                     cached_repair = _REPAIR_CACHE.get(repair_key)
+                    if cached_repair is not None:
+                        _REPAIR_CACHE.move_to_end(repair_key)
                 if cached_repair is not None:
                     repairable_images = cached_repair
                 else:
-                    from siftark.service.article_repair import preview_image_repair
-
-                    preview = preview_image_repair(db, root, rid, cid)
-                    repairable_images = preview.missing_images if preview.can_repair else 0
-                    with _REPAIR_CACHE_LOCK:
-                        _REPAIR_CACHE[repair_key] = repairable_images
-                        _REPAIR_CACHE.move_to_end(repair_key)
-                        while len(_REPAIR_CACHE) > _MAX_VIEW_CACHE:
-                            _REPAIR_CACHE.popitem(last=False)
+                    _schedule_image_repair_check(
+                        root, service.cfg.catalog_path, rid, cid, repair_key
+                    )
         archetype = classify_archetype(
             src_kind,
             content_type,

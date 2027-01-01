@@ -485,36 +485,55 @@ def extract_content_html(html: str) -> ExtractResult:
     return ExtractResult(blocks=blocks, dropped_blocks=dropped)
 
 
-def extract_document(html: str, *, base_url: str | None = None) -> ExtractResult:
+def extract_document(
+    html: str,
+    *,
+    base_url: str | None = None,
+    content_html: str | None = None,
+    page_root: HtmlElement | None = None,
+    content_root: HtmlElement | None = None,
+) -> ExtractResult:
     """原始 HTML → ExtractResult（readability 正文 + 原 DOM 表格/列表恢复）。
 
     :param html: 原始响应 HTML（原始件由调用方留档，本函数只读）。
     :param base_url: 页面 URL（预留：链接/图注关联与绝对化的基准；块文本
         为纯可读文本，当前不携带链接目标）。
+    :param content_html: 可选预计算的 readability summary HTML（跳过重复 Readability）。
+    :param page_root: 可选预解析原 DOM 树（只读复用，不修改）。
+    :param content_root: 可选预解析正文容器 DOM 树（跳过重复 Readability 与解析）。
     """
     if not isinstance(html, str):
         raise TypeError(f"html 必须是 str，得到 {type(html).__name__}")
-    if not html.strip():
+    if not html.strip() and page_root is None and content_root is None and not content_html:
         return ExtractResult(blocks=[], dropped_blocks=0, recovered_elements=0)
 
     ctx = _WalkContext()
-    content_html = _readability_summary(html, base_url or "")
-    if content_html and content_html.strip():
-        try:
-            content_root = lxml.html.fromstring(content_html)
-        except Exception:
-            content_root = None
-        if content_root is not None:
-            _walk_container(content_root, ctx)
+    if content_root is not None:
+        content_node: HtmlElement | None = content_root
+    else:
+        summary_html = (
+            content_html if content_html is not None else _readability_summary(html, base_url or "")
+        )
+        content_node = None
+        if summary_html and summary_html.strip():
+            try:
+                content_node = lxml.html.fromstring(summary_html)
+            except Exception:
+                content_node = None
+    if content_node is not None:
+        _walk_container(content_node, ctx)
 
     recovered = 0
-    try:
-        page_root = lxml.html.fromstring(html)
-    except Exception:
-        page_root = None
     if page_root is not None:
+        page_node: HtmlElement | None = page_root
+    else:
+        try:
+            page_node = lxml.html.fromstring(html)
+        except Exception:
+            page_node = None
+    if page_node is not None:
         original_ctx = _WalkContext()
-        for container in _recovery_containers(page_root):
+        for container in _recovery_containers(page_node):
             _walk_container(container, original_ctx)
             recovery_ctx = _WalkContext(seen=ctx.seen)
             before = len(recovery_ctx.seen)

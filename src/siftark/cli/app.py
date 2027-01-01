@@ -25,48 +25,22 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import httpx
+from siftark.service import ClipService, default_config, init_library
 
-from siftark.asr import AsrError, probe_omlx
-from siftark.catalog import connect as catalog_connect
-from siftark.catalog import init_db
-from siftark.contracts.import_formats import IMPORT_SUFFIXES
-from siftark.drill import (
-    DEFAULT_BACKUP_BASE,
-    DrillError,
-    drill_report_json,
-    run_drill,
-)
-from siftark.identity import IdentityError
-from siftark.objects import ArtifactExistsError
-from siftark.plugins import get_plugins, get_vault_provider, iter_platform_plugins
-from siftark.policy import PermissionDenied, PolicyEngine, PolicyLoadError, load_policy
-from siftark.qa import AskOutcome, position_label
-from siftark.search.embeddings import (
-    EmbeddingProvider,
-    FastembedProvider,
-    download_embeddings,
-    embedding_cache_status,
-)
-from siftark.search.vecindex import VecIndexError, index_all, open_vec
-from siftark.service import (
-    ClipService,
-    ImportFileError,
-    LibraryConfig,
-    SearchOutcome,
-    SpanResult,
-    StatusResult,
-    UnknownJob,
-    UnknownResource,
-    default_config,
-    init_library,
-    next_action_text,
-    text_report,
-)
-from siftark.service.user_config import DEFAULT_BACKUP_ROOT, load_user_config
-from siftark.snapshot import SnapshotError
-from siftark.summarize import LlmError, LlmProvider
+if TYPE_CHECKING:
+    import httpx
+
+    from siftark.qa import AskOutcome
+    from siftark.search.embeddings import EmbeddingProvider
+    from siftark.service import (
+        LibraryConfig,
+        SearchOutcome,
+        SpanResult,
+        StatusResult,
+    )
+    from siftark.summarize import LlmProvider
 
 __all__ = [
     "ASK_LLM",
@@ -91,6 +65,11 @@ LLM_TRANSPORT: httpx.BaseTransport | None = None
 #: 生产 None = 显式构造真实 FastembedProvider——首次运行需显式下载约 1.2 GB
 #: 模型权重，属真实运行，离线测试绝不触发）
 EMBEDDER: EmbeddingProvider | None = None
+
+#: reindex 向量索引的 embedding provider 构造器（测试 monkeypatch 注入替身；
+#: 生产 None → 按需导入 siftark.search.embeddings.FastembedProvider，避免
+#: 导入 CLI 模块时提前拉入搜索嵌入实现）
+FastembedProvider: type[EmbeddingProvider] | None = None
 
 #: 生产 reindex 的权重钉定开关值：HF_HUB_OFFLINE=1 让 fastembed 只用本地
 #: 缓存（热缓存正常离线跑；冷缓存明确报错，用户显式联网下载，禁止静默
@@ -118,6 +97,10 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """siftark CLI argument parser (--root works before or after subcommands)."""
+    from siftark.contracts.import_formats import IMPORT_SUFFIXES
+    from siftark.drill import DEFAULT_BACKUP_BASE
+    from siftark.plugins import get_plugins, get_vault_provider
+
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     _add_common(common)
 
@@ -931,6 +914,10 @@ def _cmd_approvals(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_deep_read(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.asr import AsrError
+    from siftark.policy import PermissionDenied
+    from siftark.service import next_action_text
+
     service = ClipService(cfg, transport=TRANSPORT)
     try:
         result = service.deep_read(args.resource_id)
@@ -955,6 +942,8 @@ def _cmd_deep_read(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 def _cmd_vision_sample(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R02-S02：授权视觉抽帧入库（未授权→如实退出码 1 + approve 提示）。"""
+    from siftark.policy import PermissionDenied
+    from siftark.service import next_action_text
     from siftark.vision.provider import VisionError
     from siftark.vision.sample import UniformStrategy
 
@@ -1101,6 +1090,9 @@ def _cmd_check_link(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_summarize(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.policy import PermissionDenied
+    from siftark.summarize import LlmError
+
     service = ClipService(cfg)
     if getattr(args, "fresh", False):
         # R02-T08：fresh=对选定 capture 受控代际重采样（绕过失败缓存一次）
@@ -1228,6 +1220,7 @@ def _cmd_repair_images(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from contextlib import closing
 
     from siftark.catalog import MIGRATIONS, current_version
+    from siftark.plugins import iter_platform_plugins
     from siftark.service.article_repair import (
         preview_image_repair,
         repair_article_images,
@@ -1330,6 +1323,7 @@ def _load_embedder():
 def _cmd_ask(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """引用式问答（P3-5）：answer_md + 证据列表（[N] 定位元数据 + 前 100 字摘要）。"""
     from siftark.export.public_text import sanitize_urls_in_text
+    from siftark.qa import position_label
 
     service = ClipService(cfg, embedder=_load_embedder())
     outcome: AskOutcome = service.ask(args.question, llm=ASK_LLM)
@@ -1361,6 +1355,8 @@ def _cmd_ask(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_snapshot(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.objects import ArtifactExistsError
+
     service = ClipService(cfg)
     try:
         result = service.snapshot(
@@ -1384,6 +1380,8 @@ def _cmd_snapshot(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 def _cmd_report(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     if args.text:
+        from siftark.service import text_report
+
         print(text_report(cfg))
         return 0
     # 默认（P1-T11）：无框架单 HTML 状态报告页 → exports/status.html
@@ -1395,6 +1393,8 @@ def _cmd_report(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_drill(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.drill import DEFAULT_BACKUP_BASE, drill_report_json, run_drill
+
     base = (
         Path(args.backup_base).expanduser()
         if args.backup_base
@@ -1424,6 +1424,7 @@ def _cmd_drill(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 def _cmd_backup(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R02-T19：一致性备份（写入暂停窗 + SQLite backup API + manifest 哈希）。"""
     from siftark.service import backup as backup_svc
+    from siftark.service.user_config import DEFAULT_BACKUP_ROOT, load_user_config
 
     if not cfg.library_root.is_dir() or not cfg.catalog_path.is_file():
         print(
@@ -1566,7 +1567,9 @@ def _cmd_reindex(
     import sqlite3
     from contextlib import closing
 
-    from siftark.catalog import MIGRATIONS, current_version
+    from siftark.catalog import MIGRATIONS, current_version, init_db
+    from siftark.catalog import connect as catalog_connect
+    from siftark.search.vecindex import index_all, open_vec
 
     latest = max(MIGRATIONS)
     if cfg.catalog_path.is_file():
@@ -1624,7 +1627,12 @@ def _cmd_reindex(
             # import 时冻结该开关（实测 1.33.0）；本 CLI 进程的 import 链
             # 不提前触碰 fastembed，故此处 setdefault 即可钉定全程。
             os.environ.setdefault("HF_HUB_OFFLINE", HF_HUB_OFFLINE_DEFAULT)
-            provider = FastembedProvider()
+            if FastembedProvider is None:
+                from siftark.search.embeddings import FastembedProvider as _FastembedProvider
+
+                provider = _FastembedProvider()
+            else:
+                provider = FastembedProvider()
         caps = provider.caps()  # 离线能力声明（marker 元数据；不触发模型加载）
         start = time.perf_counter()
         rows = index_all(conn, provider, rebuild=args.rebuild)
@@ -1676,6 +1684,8 @@ def _cmd_mcp_config(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_embeddings(args: argparse.Namespace) -> int:
+    from siftark.search.embeddings import download_embeddings, embedding_cache_status
+
     data = (
         embedding_cache_status()
         if args.embeddings_cmd == "status"
@@ -1742,6 +1752,9 @@ def _bool_label(value: bool | None) -> str:
 
 
 def _cmd_asr_probe(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.asr import AsrError, probe_omlx
+    from siftark.policy import PolicyEngine, load_policy
+
     policy = load_policy(cfg.policy_path)
     snapshot = None
     if args.transcribe:
@@ -1776,18 +1789,27 @@ def _cmd_asr_probe(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 #: 其余 CaptureIntegrityError 子类（manifest 不一致/孤儿文件）是库损坏
 #: 信号，保持裸 traceback 如实暴露，不并进来。VecIndexError 只含脱敏
 #: category（vec 表缺失/扩展挂载失败），可直接给人读。
-_HANDLED_ERRORS: tuple[type[BaseException], ...] = (
-    PolicyLoadError,
-    IdentityError,
-    UnknownResource,
-    UnknownJob,
-    SnapshotError,
-    DrillError,
-    ArtifactExistsError,
-    ImportFileError,
-    VecIndexError,
-    ValueError,
-)
+def _handled_errors() -> tuple[type[BaseException], ...]:
+    from siftark.drill import DrillError
+    from siftark.identity import IdentityError
+    from siftark.objects import ArtifactExistsError
+    from siftark.policy import PolicyLoadError
+    from siftark.search.vecindex import VecIndexError
+    from siftark.service import ImportFileError, UnknownJob, UnknownResource
+    from siftark.snapshot import SnapshotError
+
+    return (
+        PolicyLoadError,
+        IdentityError,
+        UnknownResource,
+        UnknownJob,
+        SnapshotError,
+        DrillError,
+        ArtifactExistsError,
+        ImportFileError,
+        VecIndexError,
+        ValueError,
+    )
 
 
 def _has_flag_before_double_dash(argv: Sequence[str], *flags: str) -> bool:
@@ -1971,7 +1993,7 @@ def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = Fals
             from siftark.desktop.native import launch
 
             return launch(getattr(args, "root", None), sample=args.sample)
-    except _HANDLED_ERRORS as exc:
+    except _handled_errors() as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     parser.error(f"未知子命令: {args.command}")

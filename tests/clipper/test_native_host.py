@@ -163,7 +163,7 @@ def test_one_shot_subprocess_and_lost_acknowledgement(cfg):
     env = {**os.environ, "CLIP_LIBRARY_ROOT": str(cfg.library_root)}
     msg = {**LINK, "mode": "page", "text": "允许单次响应的正文 🪐", "note": "只属于我"}
     for raw, expected in [
-        (frame(PING) + frame(msg), "ready"),
+        (frame(PING), "ready"),
         (frame(msg), "saved"),
         (frame(msg), "exists"),
     ]:
@@ -181,6 +181,164 @@ def test_one_shot_subprocess_and_lost_acknowledgement(cfg):
         assert db.execute("SELECT body FROM user_notes WHERE kind='note'").fetchall() == [
             (msg["note"],)
         ]
+
+
+def _responses(data: bytes) -> list[str]:
+    statuses: list[str] = []
+    offset = 0
+    while offset < len(data):
+        assert offset + HEADER.size <= len(data)
+        length = HEADER.unpack(data[offset : offset + HEADER.size])[0]
+        offset += HEADER.size
+        assert offset + length <= len(data)
+        result = json.loads(data[offset : offset + length])
+        assert set(result) == {"v", "status"} and result["v"] == 1
+        statuses.append(result["status"])
+        offset += length
+    return statuses
+
+
+def test_persistent_multi_packet_session_and_lazy_imports(cfg):
+    env = {**os.environ, "CLIP_LIBRARY_ROOT": str(cfg.library_root)}
+    msg = {**LINK, "mode": "page", "text": "多包长连接测试正文", "note": "仅本机"}
+    cap = {"v": 1, "op": "capabilities", "target": "v3_social"}
+    import_code = (
+        "import sys, siftark.desktop.native_host;"
+        "bad = {'siftark.service','siftark.service.backup','siftark.desktop.bookmark_setup',"
+        "'siftark.service.browser_clips','siftark.service.browser_pages',"
+        "'siftark.service.browser_records','pydantic'} & sys.modules.keys();"
+        "assert not bad, f'eager imports: {sorted(bad)}'"
+    )
+    import_proc = subprocess.run(
+        [sys.executable, "-IBu", "-c", import_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert import_proc.returncode == 0, import_proc.stderr
+
+    light_code = (
+        "import sys; from siftark.desktop.native_host import main; main();"
+        "bad = {'siftark.service.browser_clips','siftark.service.browser_pages',"
+        "'siftark.service.browser_records'} & sys.modules.keys();"
+        "assert not bad, f'unexpected save imports: {sorted(bad)}'"
+    )
+    light_proc = subprocess.run(
+        [sys.executable, "-IBu", "-c", light_code, ORIGIN],
+        env=env,
+        input=frame(cap) + frame(PING),
+        capture_output=True,
+        timeout=25,
+        check=True,
+    )
+    assert not light_proc.stderr
+    assert _responses(light_proc.stdout) == ["v3_social", "ready"]
+
+    session_wire = frame(PING) + frame(cap) + frame(msg) + frame(msg)
+    proc = subprocess.run(
+        [sys.executable, "-IBu", "-m", "siftark.desktop.native_host", ORIGIN],
+        env=env,
+        input=session_wire,
+        capture_output=True,
+        timeout=25,
+        check=True,
+    )
+    assert not proc.stderr
+    assert _responses(proc.stdout) == ["ready", "v3_social", "saved", "exists"]
+    with closing(sqlite3.connect(cfg.catalog_path)) as db:
+        assert db.execute("SELECT text FROM documents").fetchall() == [(msg["text"],)]
+
+
+def test_persistent_session_rejects_oversized_and_truncated_frames_and_keeps_valid_boundary(cfg):
+    # Oversized frame rejects immediately and never processes trailing valid packets.
+    out = BytesIO()
+    serve(BytesIO(HEADER.pack(MAX_PACKET + 1) + frame(PING)), out, ORIGIN, cfg)
+    assert _responses(out.getvalue()) == ["blocked"]
+
+    # Truncated header after a valid packet emits blocked and exits cleanly.
+    out = BytesIO()
+    serve(BytesIO(frame(PING) + b"\x01"), out, ORIGIN, cfg)
+    assert _responses(out.getvalue()) == ["ready", "blocked"]
+
+    # Truncated body after a valid packet emits blocked and exits cleanly.
+    out = BytesIO()
+    serve(BytesIO(frame(PING) + HEADER.pack(10) + b"{}"), out, ORIGIN, cfg)
+    assert _responses(out.getvalue()) == ["ready", "blocked"]
+
+    # Valid-framed malformed request returns blocked without tearing down the session.
+    out = BytesIO()
+    serve(
+        BytesIO(
+            frame(PING) + frame({"v": 1, "op": "delete"}) + frame({"v": 1, "op": "capabilities"})
+        ),
+        out,
+        ORIGIN,
+        cfg,
+    )
+    assert _responses(out.getvalue()) == ["ready", "blocked", "v2"]
+
+
+def test_persistent_session_rechecks_origin_library_root_and_corrupt_policy_on_save(
+    cfg, tmp_path, monkeypatch
+):
+    from siftark.desktop import native_host
+
+    # Corrupt policy during save returns not_ready without crashing the persistent session.
+    cfg.policy_path.write_text("{corrupt-policy", encoding="utf-8")
+    out = BytesIO()
+    serve(
+        BytesIO(frame(LINK) + frame({"v": 1, "op": "capabilities"})),
+        out,
+        ORIGIN,
+        cfg,
+    )
+    assert _responses(out.getvalue()) == ["not_ready", "v2"]
+
+    # Restore valid policy and verify mid-session library root switch emits retry and stops.
+    other_cfg = default_config(tmp_path / "新演示库")
+    init_library(other_cfg)
+    cfg.policy_path.write_text(other_cfg.policy_path.read_text(encoding="utf-8"), encoding="utf-8")
+    calls = 0
+
+    def _switching_cfg():
+        nonlocal calls
+        calls += 1
+        return cfg if calls == 1 else other_cfg
+
+    out = BytesIO()
+    serve(
+        BytesIO(frame(PING) + frame(PING) + frame({"v": 1, "op": "capabilities"})),
+        out,
+        ORIGIN,
+        cfg,
+        cfg_loader=_switching_cfg,
+    )
+    assert _responses(out.getvalue()) == ["ready", "retry"]
+
+    # Mid-session origin revocation emits retry so the extension disconnects and keeps
+    # queued clips instead of dropping them as terminal; a fresh handshake fails blocked.
+    origin_checks = 0
+
+    def _revoking_origin():
+        nonlocal origin_checks
+        origin_checks += 1
+        return ORIGIN if origin_checks <= 2 else "chrome-extension://revoked/"
+
+    monkeypatch.setattr(native_host, "_expected_origin", _revoking_origin)
+    out = BytesIO()
+    serve(
+        BytesIO(frame(PING) + frame(PING) + frame({"v": 1, "op": "capabilities"})),
+        out,
+        ORIGIN,
+        cfg,
+    )
+    assert _responses(out.getvalue()) == ["ready", "retry"]
+
+    fresh_out = BytesIO()
+    serve(BytesIO(frame(PING)), fresh_out, ORIGIN, cfg)
+    assert _responses(fresh_out.getvalue()) == ["blocked"]
 
 def test_large_body_is_read_across_pipe_buffers_without_starting_model_runtime(cfg):
     text = "一段页面可见文字" * 14_000
@@ -418,7 +576,7 @@ def test_main_uses_inferred_client_unless_explicitly_passed(cfg, monkeypatch):
 
     seen: list[tuple[str, bool]] = []
 
-    def fake_serve(_in, _out, _origin, _cfg, *, client="chrome", allow_setup=True):
+    def fake_serve(_in, _out, _origin, _cfg, *, client="chrome", allow_setup=True, **_kwargs):
         seen.append((client, allow_setup))
 
     monkeypatch.setattr(logging, "disable", lambda _level: None)

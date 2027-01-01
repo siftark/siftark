@@ -213,7 +213,13 @@ def transcribe_long(
     # ------------------------------------------------------------- 分段
     duration_s = probe_duration(audio_path)
     try:
-        pauses = detect_pauses(audio_path, noise_db=noise_db, min_pause_s=min_pause_s)
+        pauses = detect_pauses(
+            audio_path,
+            noise_db=noise_db,
+            min_pause_s=min_pause_s,
+            duration_s=duration_s,
+            max_seg_s=max_seg_s,
+        )
         pause_detection = "ok"
     except SegmentationError:
         # §7.2：停顿探测失败 → 有界时长硬切（plan_segments 无停顿路径），

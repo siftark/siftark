@@ -148,6 +148,7 @@ def resource_experience(
     capture_id: str | None = None,
     page_selections: dict[str, SelectedCapture] | None = None,
     include_summary: bool = False,
+    include_image: bool = True,
     worker_running: bool = False,
     paused: bool = False,
 ) -> dict[str, Any]:
@@ -249,7 +250,7 @@ def resource_experience(
     # T01r1 REV03：卡片缩略图只取**可内联显示的栅格图**——SVG 属"可安全
     # 打开资产"（attachment 策略），跳过后继续找下一张有效栅格图；只有
     # SVG 时卡片不带缩略图（详情页画廊/hero 仍保留 SVG 打开入口）。
-    if cid:
+    if cid and include_image:
         from siftark.service.image_admission import capture_display_images
 
         images = capture_display_images(
@@ -572,6 +573,7 @@ def list_experiences(
     *,
     limit: int = 50,
     offset: int = 0,
+    include_image: bool = True,
     worker_running: bool = False,
     paused: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -594,8 +596,13 @@ def list_experiences(
     selections = select_captures(conn, page, library_root=service.cfg.library_root)
     return [
         resource_experience(
-            conn, service, rid, page_selections=selections,
-            worker_running=worker_running, paused=paused,
+            conn,
+            service,
+            rid,
+            page_selections=selections,
+            include_image=include_image,
+            worker_running=worker_running,
+            paused=paused,
         )
         for rid in page
     ], total

@@ -1,4 +1,4 @@
-"""One Chromium Native Messaging packet per process. No listener or GUI imports."""
+"""Chromium Native Messaging host supporting one-shot and persistent stdio framing."""
 
 from __future__ import annotations
 
@@ -12,22 +12,37 @@ import re
 import sqlite3
 import struct
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
-from siftark.catalog import MIGRATIONS, current_version
-from siftark.desktop.bookmark_setup import Client, browser_clients, exchange
-from siftark.identity import IdentityError
-from siftark.policy import PolicyLoadError, load_policy
-from siftark.service.backup import BackupWindowTimeout
-from siftark.service.config import LibraryConfig, default_config
-from siftark.service.user_config import DEFAULT_EXTENSION_ID, load_user_config
+if TYPE_CHECKING:
+    from siftark.desktop.bookmark_setup import Client
+    from siftark.service.config import LibraryConfig
 
 HOST_NAME = "app.siftark.clipper"
-ORIGIN = f"chrome-extension://{DEFAULT_EXTENSION_ID}/"
 HEADER = struct.Struct("=I")
 MAX_PACKET = 768 * 1024
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ORIGIN":
+        from siftark.service.user_config import DEFAULT_EXTENSION_ID
+
+        return f"chrome-extension://{DEFAULT_EXTENSION_ID}/"
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def browser_clients():
+    from siftark.desktop.bookmark_setup import browser_clients as _browser_clients
+
+    return _browser_clients()
+
+
+def default_config() -> LibraryConfig:
+    from siftark.service.config import default_config as _default_config
+
+    return _default_config()
 
 # Chromium Native Messaging host names allow lowercase ASCII, digits, underscores, and dots.
 _HOST_NAME_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
@@ -62,6 +77,8 @@ def active_host_name(info: Mapping[str, Any] | None = None) -> str:
 
 def active_origin() -> str:
     """Resolve the active Chromium extension origin from SIFTARK_EXTENSION_ID / config.json."""
+    from siftark.service.user_config import load_user_config
+
     return f"chrome-extension://{load_user_config().extension_id}/"
 
 
@@ -146,10 +163,6 @@ def _handle(
     *,
     allow_setup: bool = True,
 ) -> str:
-    from siftark.service.browser_clips import Clip, save_clip, save_rich_x_clip
-    from siftark.service.browser_pages import save_rich_page_clip
-    from siftark.service.browser_records import RichPageClip, RichXClip
-
     try:
         request = json.loads(payload.decode("utf-8"))
         if request == {"v": 1, "op": "capabilities"}:
@@ -165,44 +178,94 @@ def _handle(
         if setup and not allow_setup:
             return "blocked"
         version = request.get("v") if isinstance(request, dict) else None
-        if not ping and not setup:
+    except (ValueError, RecursionError):
+        return "blocked"
+    if not ping and not setup:
+        # Defer heavy clip/page Pydantic ingestion modules until op == "save".
+        from siftark.identity import IdentityError
+        from siftark.policy import PolicyLoadError
+        from siftark.service.backup import BackupWindowTimeout
+        from siftark.service.browser_clips import Clip, save_clip, save_rich_x_clip
+        from siftark.service.browser_pages import save_rich_page_clip
+        from siftark.service.browser_records import RichPageClip, RichXClip
+
+        try:
             if version == 3:
                 clip = RichPageClip.model_validate(request)
             elif version == 2:
                 clip = RichXClip.model_validate(request)
             else:
                 clip = Clip.model_validate(request)
-    except (ValueError, RecursionError):
-        return "blocked"
+        except (ValueError, RecursionError):
+            return "blocked"
+        if not cfg.catalog_path.is_file() or not cfg.policy_path.is_file():
+            return "not_ready"
+        try:
+            if version == 3:
+                return save_rich_page_clip(cfg, clip)
+            return save_rich_x_clip(cfg, clip) if version == 2 else save_clip(cfg, clip)
+        except (IdentityError, ValueError, UnicodeError):
+            return "blocked"
+        except PolicyLoadError:
+            return "not_ready"
+        except (OSError, sqlite3.Error, BackupWindowTimeout):
+            return "retry"
     if not cfg.catalog_path.is_file() or not cfg.policy_path.is_file():
         return "not_ready"
+    from siftark.catalog import MIGRATIONS, current_version
+    from siftark.policy import PolicyLoadError, load_policy
+
     try:
-        if ping or setup:
-            load_policy(cfg.policy_path)
-            uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
-            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-                if current_version(conn) != max(MIGRATIONS):
-                    return "not_ready"
-                conn.execute("SELECT resource_id FROM resources LIMIT 0")
-            if setup:
-                return exchange(request, client)
-            return "ready"
-        if version == 3:
-            return save_rich_page_clip(cfg, clip)
-        return save_rich_x_clip(cfg, clip) if version == 2 else save_clip(cfg, clip)
-    except (IdentityError, ValueError, UnicodeError):
+        load_policy(cfg.policy_path)
+        uri = cfg.catalog_path.resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            if current_version(conn) != max(MIGRATIONS):
+                return "not_ready"
+            conn.execute("SELECT resource_id FROM resources LIMIT 0")
+        if setup:
+            from siftark.desktop.bookmark_setup import exchange
+
+            return exchange(request, client)
+        return "ready"
+    except (ValueError, UnicodeError):
         return "blocked"
     except PolicyLoadError:
         return "not_ready"
-    except (OSError, sqlite3.Error, BackupWindowTimeout):
+    except (OSError, sqlite3.Error):
         return "retry"
 
 
 def _expected_origin() -> str:
-    default = f"chrome-extension://{DEFAULT_EXTENSION_ID}/"
-    if default != ORIGIN:
-        return ORIGIN
+    if "ORIGIN" in globals():
+        from siftark.service.user_config import DEFAULT_EXTENSION_ID
+
+        default = f"chrome-extension://{DEFAULT_EXTENSION_ID}/"
+        if globals()["ORIGIN"] != default:
+            return globals()["ORIGIN"]
     return active_origin()
+
+
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _write_status(outgoing: BinaryIO, status: str) -> bool:
+    # No paths, titles, note content, identifiers or error details leave the host.
+    data = json.dumps({"v": 1, "status": status}, separators=(",", ":")).encode()
+    try:
+        outgoing.write(HEADER.pack(len(data)) + data)
+        outgoing.flush()
+    except BrokenPipeError:
+        return False
+    return True
 
 
 def serve(
@@ -213,20 +276,46 @@ def serve(
     *,
     client: Client = "chrome",
     allow_setup: bool = True,
+    cfg_loader: Callable[[], LibraryConfig] | None = None,
 ) -> None:
-    status = "blocked"
-    if origin == _expected_origin():
-        header = incoming.read(HEADER.size)
-        if len(header) == HEADER.size:
-            length = HEADER.unpack(header)[0]
-            if 0 < length <= MAX_PACKET:
-                body = incoming.read(length)
-                if len(body) == length:
-                    status = _handle(body, cfg, client, allow_setup=allow_setup)
-    # No paths, titles, note content, identifiers or error details leave the host.
-    data = json.dumps({"v": 1, "status": status}, separators=(",", ":")).encode()
-    outgoing.write(HEADER.pack(len(data)) + data)
-    outgoing.flush()
+    if origin != _expected_origin():
+        _write_status(outgoing, "blocked")
+        return
+    session_root = cfg.library_root.resolve()
+    sent_any = False
+    while True:
+        header = _read_exact(incoming, HEADER.size)
+        if not header:
+            if not sent_any:
+                _write_status(outgoing, "blocked")
+            return
+        if len(header) != HEADER.size:
+            _write_status(outgoing, "blocked")
+            return
+        length = HEADER.unpack(header)[0]
+        if length <= 0 or length > MAX_PACKET:
+            _write_status(outgoing, "blocked")
+            return
+        body = _read_exact(incoming, length)
+        if len(body) != length:
+            _write_status(outgoing, "blocked")
+            return
+        if origin != _expected_origin():
+            # Mid-session authorization change invalidates cached capabilities; emit
+            # retry so the extension disconnects and retains the clip for a fresh
+            # handshake (which fails closed with blocked if origin remains unauthorized).
+            _write_status(outgoing, "retry" if sent_any else "blocked")
+            return
+        current_cfg = cfg
+        if cfg_loader is not None:
+            current_cfg = cfg_loader()
+            if current_cfg.library_root.resolve() != session_root:
+                _write_status(outgoing, "retry")
+                return
+        status = _handle(body, current_cfg, client, allow_setup=allow_setup)
+        if not _write_status(outgoing, status):
+            return
+        sent_any = True
 
 
 def main() -> None:
@@ -261,6 +350,7 @@ def main() -> None:
             default_config(),
             client=client,
             allow_setup=allow_setup,
+            cfg_loader=default_config,
         )
 
 

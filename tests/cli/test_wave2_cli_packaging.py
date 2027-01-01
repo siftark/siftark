@@ -124,7 +124,9 @@ def test_packaged_shell_wrapper_sets_bundled_fastembed_and_updates_usage(tmp_pat
     run_proc = subprocess.run(
         [str(wrapper), "reindex"], env=env, capture_output=True, text=True, check=True
     )
-    assert run_proc.stdout.strip() == str(embeddings_dir.resolve())
+    # Empty Resources/embeddings must leave FASTEMBED_CACHE_PATH unset so Python validates weights.
+    assert embeddings_dir.is_dir()
+    assert run_proc.stdout.strip() == ""
 
 
 def test_browser_host_preserves_extension_origin_with_extra_args(tmp_path: Path) -> None:
@@ -410,3 +412,26 @@ def test_check_oss_hygiene_extended_rules_and_scan_dir(tmp_path: Path) -> None:
     assert {"hardcoded_linux_user_path", "non_example_email", "legacy_token"} <= rules
     assert len([v for v in payload["violations"] if v["rule"] == "non_example_email"]) == 1
     assert hyg.run_checks(ROOT) == []
+
+
+def test_lazy_imports_for_cli_packaged_and_mcp_server() -> None:
+    cli_code = (
+        "import sys, siftark.cli.packaged;"
+        "bad = {'siftark.cli.app','siftark.asr','siftark.drill','httpx',"
+        "'siftark.cli.machine','siftark.plugins'} & sys.modules.keys();"
+        "assert not bad, f'eager imports: {sorted(bad)}'"
+    )
+    cli_proc = subprocess.run(
+        [sys.executable, "-c", cli_code], capture_output=True, text=True, check=False
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr
+
+    mcp_code = (
+        "import sys, siftark.mcp_server;"
+        "bad = {'mcp','siftark.service','siftark.qa','siftark.policy'} & sys.modules.keys();"
+        "assert not bad, f'eager imports: {sorted(bad)}'"
+    )
+    mcp_proc = subprocess.run(
+        [sys.executable, "-c", mcp_code], capture_output=True, text=True, check=False
+    )
+    assert mcp_proc.returncode == 0, mcp_proc.stderr

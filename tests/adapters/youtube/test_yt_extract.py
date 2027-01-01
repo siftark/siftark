@@ -134,3 +134,26 @@ class TestSelectSubtitleTrack:
         assert select_subtitle_track(translated_only).lang_key == "zh-Hans-en"
         with_native_zh = tracks + (YtTrack("zh", "中文", AUTO_GENERATED, "json3"),)
         assert select_subtitle_track(with_native_zh).lang_key == "zh"
+
+
+class TestExtractSubtitleUrl:
+    def test_prefers_json3_and_filters_unsafe_urls(self):
+        from siftark.adapters.youtube.extract import extract_subtitle_url
+
+        raw = {
+            "subtitles": {
+                "zh-Hans": [
+                    {"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?lang=zh-Hans"},
+                    {"ext": "json3", "url": "https://www.youtube.com/api/timedtext?fmt=json3"},
+                ],
+                "evil": [
+                    {"ext": "json3", "url": "http://www.youtube.com/insecure"},
+                    {"ext": "json3", "url": "https://evil.example/sub.json3"},
+                    {"ext": "vtt", "url": "https://user:pass@www.youtube.com/sub.vtt"},
+                ],
+            }
+        }
+        assert extract_subtitle_url(raw, "zh-Hans", auto=False) == (
+            "https://www.youtube.com/api/timedtext?fmt=json3"
+        )
+        assert extract_subtitle_url(raw, "evil", auto=False) is None

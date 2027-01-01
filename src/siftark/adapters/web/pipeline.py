@@ -66,6 +66,8 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 import httpx
+import lxml.etree
+import lxml.html
 
 from siftark import __version__
 from siftark.adapters.capture import (
@@ -81,7 +83,10 @@ from siftark.adapters.web.article import (
     missing_images,
     register_article_capture,
 )
-from siftark.adapters.web.extract import extract_article
+from siftark.adapters.web.extract import (
+    _extract_article_with_roots,
+    extract_article,
+)
 from siftark.adapters.web.fetch import (
     FetchedPage,
     FetchError,
@@ -110,6 +115,8 @@ __all__ = ["ADAPTER_NAME", "CaptureOutcome", "capture_web_page"]
 
 #: provenance.adapter / captures.adapter 取值
 ADAPTER_NAME = "web"
+
+_DEFAULT_EXTRACT_ARTICLE = extract_article
 
 #: coverage.mode：文件直链仅登记（R02-T02，契约 §1.2/§2.1）
 COVERAGE_METADATA_ONLY = "metadata_only"
@@ -723,6 +730,7 @@ def capture_web_page(
             capture_dir=None,
         )
 
+    page_root = None
     if isinstance(fetched, PublicPost):
         page = fetched
     else:
@@ -747,7 +755,11 @@ def capture_web_page(
         assert page is not None  # 非 file 的结构保证
 
         # --------------------------------------------------------- 200 ≠ 正文
-        verdict = classify_page(page.html, page.final_url)
+        try:
+            page_root = lxml.html.fromstring(page.html)
+        except (lxml.etree.LxmlError, ValueError):
+            page_root = None
+        verdict = classify_page(page.html, page.final_url, page_root=page_root)
         if not verdict.ok and verdict.failure == "empty_shell" and renderer is not None:
             # R03-T05 接线：HTTP 空壳 → 受控渲染回退（显式注入 renderer 才启用，
             # 默认零渲染保持离线纪律）。取得视图 → 专用登记路径；旁路/失败 →
@@ -787,7 +799,26 @@ def capture_web_page(
         resource_id=resource_id, library_root=library_root, guard=guard, transport=transport,
         submitted_url=archive_submitted_url, fetch_url=fetch_url,
         resolved_fallback=resolved.resolved_page_url, permissions_json=job.permissions,
+        page_root=page_root,
     )
+
+
+def _scan_empty_tables_dom(root: lxml.html.HtmlElement) -> list[dict]:
+    """Mirror ``quality_check.scan_empty_tables`` on an already-parsed DOM tree."""
+    hints: list[dict] = []
+    for table in root.xpath("//table"):
+        trs = table.xpath(".//tr")
+        has_header = bool(table.xpath(".//th"))
+        data_rows = len(trs) - (1 if has_header else 0)
+        if data_rows <= 0:
+            hints.append(
+                {
+                    "id": table.get("id") or "",
+                    "header_cells": len(table.xpath(".//th")),
+                    "rows": len(trs),
+                }
+            )
+    return hints
 
 
 def _store_article(
@@ -804,6 +835,7 @@ def _store_article(
     fetch_url: str,
     resolved_fallback: str | None,
     permissions_json: str,
+    page_root: lxml.html.HtmlElement | None = None,
 ) -> CaptureOutcome:
     """Store the source and publish through one versioned article contract."""
     capture_id = new_ulid()
@@ -825,8 +857,20 @@ def _store_article(
             method, adapter_kind = "direct_http", "httpx, readability-lxml"
             source_url = fetch_url
             resolved_page_url = page.final_url if page.final_url != fetch_url else resolved_fallback
-            article = extract_article(source_html, page.final_url)
-            doc_result = extract_document(source_html, base_url=page.final_url)
+            if extract_article is _DEFAULT_EXTRACT_ARTICLE:
+                article, content_root = _extract_article_with_roots(
+                    source_html, page.final_url, page_root=page_root
+                )
+            else:
+                article = extract_article(source_html, page.final_url)
+                content_root = None
+            doc_result = extract_document(
+                source_html,
+                base_url=page.final_url,
+                content_html=article.content_html,
+                page_root=page_root,
+                content_root=content_root,
+            )
             body_md, image_outcomes = localize_images(
                 article.content_md, page.final_url, writer=writer, guard=guard, transport=transport
             )
@@ -914,6 +958,11 @@ def _store_article(
             scan_empty_tables,
         )
 
+        empty_hints = (
+            _scan_empty_tables_dom(page_root)
+            if page_root is not None
+            else scan_empty_tables(source_html)
+        )
         evaluate_capture_quality(
             conn,
             QualityInput(
@@ -921,7 +970,7 @@ def _store_article(
                 fetch_state="ok",
                 extract_result=doc_result,
                 document_count=current_rows,
-                empty_table_hints=scan_empty_tables(source_html),
+                empty_table_hints=empty_hints,
                 baseline_missing=missing,
             ),
         )

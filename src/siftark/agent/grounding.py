@@ -636,6 +636,44 @@ def _evidence_body(text: str) -> str:
     return text
 
 
+_SIMPLE_REVIEW_MAX_CHARS = 600
+
+
+def cited_refs(draft: DraftAnswer) -> set[str]:
+    """Collect every [来源N] / source_refs cited anywhere in a DraftAnswer."""
+    refs: set[str] = set()
+    for text in (
+        draft.answer_md,
+        draft.overview,
+        draft.takeaway,
+        *draft.missing,
+        *(point.text for point in draft.points),
+    ):
+        refs.update(INLINE_CITATIONS.findall(text))
+    for point in draft.points:
+        refs.update(point.source_refs)
+    return refs
+
+
+def is_simple_review_draft(draft: DraftAnswer, toolkit: AgentTools, *, mode: str) -> bool:
+    """Return True for straightforward short single-source answers safe to fast-verify first."""
+    if mode != "chat" or draft.points or draft.missing:
+        return False
+    refs = cited_refs(draft)
+    if len(refs) != 1:
+        return False
+    if len(draft.answer_md) > _SIMPLE_REVIEW_MAX_CHARS:
+        return False
+    source_map = {source.ref: source for source in toolkit.sources}
+    ref = next(iter(refs))
+    source = source_map.get(ref)
+    if source is None or source.transcription_unverified:
+        return False
+    if ref in _unverified_speaker_refs(toolkit):
+        return False
+    return not any(item["bound"] for item in _QUANTITY.finditer(without_code(draft.answer_md)))
+
+
 def review_input(draft: DraftAnswer, toolkit: AgentTools, *, question: str, mode: str) -> str:
     unverified_speakers = _unverified_speaker_refs(toolkit)
     unverified_transcriptions = {
@@ -660,8 +698,15 @@ def review_input(draft: DraftAnswer, toolkit: AgentTools, *, question: str, mode
             (f"回答片段{index}", text, [])
             for index, text in enumerate(_citation_claims(draft.answer_md), 1)
         )
+    refs_in_draft = cited_refs(draft)
+    if refs_in_draft:
+        selected_sources = [source for source in toolkit.sources if source.ref in refs_in_draft]
+        if not selected_sources:
+            selected_sources = list(toolkit.sources)
+    else:
+        selected_sources = list(toolkit.sources)
     saved_ends = {}
-    for source in toolkit.sources:
+    for source in selected_sources:
         if source.ref in unverified_speakers and source.capture_id not in saved_ends:
             row = toolkit.conn.execute(
                 "SELECT MAX(end_ms) FROM documents WHERE capture_id=?",
@@ -708,7 +753,7 @@ def review_input(draft: DraftAnswer, toolkit: AgentTools, *, question: str, mode
                     "not_verified" if source.ref in unverified_speakers else "not_applicable"
                 ),
             }
-            for source in toolkit.sources
+            for source in selected_sources
         ],
     }
     return json.dumps(sanitize_urls_in_object(payload, toolkit.library_root), ensure_ascii=False)

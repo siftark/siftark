@@ -321,3 +321,152 @@ def test_agent_complete_temperature_validation_and_wire_rules(tmp_path):
             )
         assert ei.value.category == "context_limit"
     assert sent == []
+
+
+# ---------------------------------------------------------------------------
+# Pooled keep-alive client & SSE streaming helper
+# ---------------------------------------------------------------------------
+
+
+def test_pooled_client_reuses_invalidates_bounds_and_closes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from siftark.summarize import llm as llm_mod
+
+    pool = llm_mod._LlmClientPool(max_entries=2)
+    created: list[object] = []
+    closed: list[object] = []
+
+    class _FakeClient:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.is_closed = False
+            created.append(self)
+
+        def close(self) -> None:
+            self.is_closed = True
+            closed.append(self)
+
+    resolver = lambda host: ["8.8.8.8"]  # noqa: E731
+    k1 = ("https://api.example.com", "p1", "c1")
+    k2 = ("https://api.example.com", "p1", "c2")
+    k3 = ("https://api.example.com", "p2", "c2")
+
+    e1 = pool.acquire(k1, resolver=resolver, build=lambda: _FakeClient("c1"))
+    e1_again = pool.acquire(k1, resolver=resolver, build=lambda: _FakeClient("dup"))
+    assert e1.client is e1_again.client
+    assert len(created) == 1
+    pool.release(e1)
+    pool.release(e1_again)
+
+    # Rotating key/policy immediately invalidates and closes the previous entry.
+    e2 = pool.acquire(k2, resolver=resolver, build=lambda: _FakeClient("c2"), previous_key=k1)
+    assert e2.client is not e1.client
+    assert e1.client.is_closed is True
+    pool.release(e2)
+
+    # Adding a third distinct key beyond max_entries=2 closes the oldest idle entry.
+    e1_re = pool.acquire(k1, resolver=resolver, build=lambda: _FakeClient("c1b"))
+    pool.release(e1_re)
+    e3 = pool.acquire(k3, resolver=resolver, build=lambda: _FakeClient("c3"))
+    assert e2.client.is_closed is True
+    assert pool.size() == 2
+    pool.release(e3)
+
+    # Close all releases remaining clients.
+    pool.close_all()
+    assert pool.size() == 0
+    assert all(c.is_closed for c in created)
+
+    # Provider with injected transport reuses its own client across calls, closes on close(),
+    # and never leaks into the global pool or another provider.
+    policy_a, key_a = _cloud_policy(tmp_path, base_url="https://api.example.com/v1")
+    prov_a = _provider(policy_a, key_a, _ok_transport({}))
+    prov_b = _provider(policy_a, key_a, _ok_transport({}))
+    initial_pool_size = llm_mod._CLIENT_POOL.size()
+    with permission_scope(GRANTED):
+        def _call_one(_: int) -> str:
+            with permission_scope(GRANTED):
+                return prov_a.complete("s", "u")
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(_call_one, range(4)))
+        client_a = prov_a._transport_client
+        assert client_a is not None
+        assert prov_a.http_requests == 4
+        prov_b.complete("s", "u")
+        client_b = prov_b._transport_client
+        assert client_b is not None and client_b is not client_a
+    assert llm_mod._CLIENT_POOL.size() == initial_pool_size
+    prov_a.close()
+    assert client_a.is_closed is True
+    assert client_b.is_closed is False
+    prov_b.close()
+    assert client_b.is_closed is True
+
+
+def test_stream_completion_sse_deltas_usage_and_errors(tmp_path):
+    from siftark.summarize.llm import stream_completion
+
+    policy, key_file = _cloud_policy(tmp_path)
+    seen_payloads: list[dict] = []
+
+    def sse_handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content))
+        body = (
+            ": keep-alive\n\n"
+            'data: {"choices":[{"delta":{"role":"assistant","content":"你"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"好"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":11,"completion_tokens":7}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    prov = _provider(policy, key_file, httpx.MockTransport(sse_handler))
+    deltas: list[str] = []
+    # Permission gate enforced before any HTTP call.
+    with pytest.raises(PermissionDenied):
+        stream_completion(prov, {"model": "deepseek-flash", "messages": []}, CLOUD_KEY)
+    assert seen_payloads == []
+
+    with permission_scope(GRANTED):
+        doc = stream_completion(
+            prov,
+            {"model": "deepseek-flash", "messages": [{"role": "user", "content": "hi"}]},
+            CLOUD_KEY,
+            on_delta=deltas.append,
+        )
+    assert seen_payloads[0]["stream"] is True
+    assert deltas == ["你", "好"]
+    assert doc["choices"][0]["message"] == {"role": "assistant", "content": "你好"}
+    assert doc["choices"][0]["finish_reason"] == "stop"
+    assert doc["usage"] == {"prompt_tokens": 11, "completion_tokens": 7}
+
+    # Malformed SSE JSON maps to decode_error.
+    bad_prov = _provider(
+        policy,
+        key_file,
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, text="data: {bad-json\n\n", headers={"content-type": "text/event-stream"}
+            )
+        ),
+    )
+    with permission_scope(GRANTED), pytest.raises(LlmError) as ei:
+        stream_completion(bad_prov, {"model": "deepseek-flash", "messages": []}, CLOUD_KEY)
+    assert ei.value.category == "decode_error"
+
+    # 401 maps to key_invalid without leaking API key.
+    auth_prov = _provider(
+        policy,
+        key_file,
+        httpx.MockTransport(lambda _: httpx.Response(401, json={"error": CLOUD_KEY})),
+    )
+    with permission_scope(GRANTED), pytest.raises(LlmError) as ei:
+        stream_completion(auth_prov, {"model": "deepseek-flash", "messages": []}, CLOUD_KEY)
+    assert ei.value.category == "key_invalid"
+    assert CLOUD_KEY not in str(ei.value)
+    prov.close()
+    bad_prov.close()
+    auth_prov.close()

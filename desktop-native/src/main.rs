@@ -1,6 +1,7 @@
 mod assets;
 mod bridge;
 mod desk;
+mod image_cache;
 mod player;
 mod protocol;
 mod ui;

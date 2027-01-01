@@ -1331,8 +1331,9 @@ def reindex_embeddings(workspace: Workspace) -> dict:
 
 
 # Closed command set. There is no SQL, generic HTTP, process or approval command.
-_COMMANDS = {
-    fn.__name__: validate_call(config=ConfigDict(arbitrary_types_allowed=True, strict=True))(fn)
+# Compile pydantic validate_call wrappers lazily on first invocation per command.
+_RAW_COMMANDS = {
+    fn.__name__: fn
     for fn in (
         views.navigation,
         browser.browser_inbox,
@@ -1420,9 +1421,30 @@ _COMMANDS = {
 }
 
 
+_COMMANDS_LOCK = threading.Lock()
+_COMMANDS: dict[str, object] = {}
+
+
+def _get_command(op: str) -> object | None:
+    cmd = _COMMANDS.get(op)
+    if cmd is not None:
+        return cmd
+    fn = _RAW_COMMANDS.get(op)
+    if fn is None:
+        return None
+    with _COMMANDS_LOCK:
+        cmd = _COMMANDS.get(op)
+        if cmd is None:
+            cmd = validate_call(
+                config=ConfigDict(arbitrary_types_allowed=True, strict=True)
+            )(fn)
+            _COMMANDS[op] = cmd
+        return cmd
+
+
 def _resolve_command(op: str) -> tuple[object | None, bool, bool]:
     """Return ``(handler, is_plugin, is_readonly)``."""
-    cmd = _COMMANDS.get(op)
+    cmd = _get_command(op)
     if cmd is not None:
         return cmd, False, False
     for plugin in get_plugins():
@@ -1511,8 +1533,45 @@ def respond(workspace: Workspace, request: Request) -> dict:
     return {"id": request.id, "error": message}
 
 
+_SLOW_OPS = frozenset(
+    {
+        "capture",
+        "collect_link",
+        "preview_feed",
+        "import_feeds",
+        "search",
+        "test_connection",
+        "history",
+        "retry",
+        "retry_public_post",
+        "export",
+        "translate",
+        "repair_images",
+        "open_sample_vault",
+        "create_backup",
+        "verify_backup",
+        "restore_backup_cmd",
+    }
+)
+
+_READ_VIEW_OPS = frozenset(
+    {
+        "navigation",
+        "shelf",
+        "article",
+        "today",
+        "notebook",
+        "browser_inbox",
+        "activity",
+        "vault_page",
+    }
+)
+
+
 def serve(workspace: Workspace, incoming: TextIO, outgoing: TextIO) -> None:
     write_lock = threading.Lock()
+    search_gen_lock = threading.Lock()
+    search_gen = 0
 
     def send(reply: dict) -> None:
         line = json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -1523,33 +1582,46 @@ def serve(workspace: Workspace, incoming: TextIO, outgoing: TextIO) -> None:
     def process(request: Request) -> None:
         send(respond(workspace, request))
 
+    def process_search(request: Request, gen: int) -> None:
+        with search_gen_lock:
+            stale = gen != search_gen
+        if stale:
+            send(
+                {
+                    "id": request.id,
+                    "data": {
+                        "total": 0,
+                        "next": None,
+                        "mode": "cancelled",
+                        "shifted": False,
+                        "items": [],
+                    },
+                }
+            )
+            return
+        send(respond(workspace, request))
+
     # Long fetches and vector searches must not keep a stop or a read behind them.
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="intake") as slow:
+    # Read views run on their own bounded pool to eliminate stdin head-of-line blocking.
+    with (
+        ThreadPoolExecutor(max_workers=2, thread_name_prefix="intake") as slow,
+        ThreadPoolExecutor(max_workers=4, thread_name_prefix="views") as reads,
+    ):
         for line in incoming:
             try:
                 request = Request.model_validate_json(line)
             except ValidationError:
                 send({"id": 0, "error": "无法读取本次操作。"})
                 continue
-            if request.op in {
-                "capture",
-                "collect_link",
-                "preview_feed",
-                "import_feeds",
-                "search",
-                "test_connection",
-                "history",
-                "retry",
-                "retry_public_post",
-                "export",
-                "translate",
-                "repair_images",
-                "open_sample_vault",
-                "create_backup",
-                "verify_backup",
-                "restore_backup_cmd",
-            }:
+            if request.op == "search":
+                with search_gen_lock:
+                    search_gen += 1
+                    my_gen = search_gen
+                slow.submit(process_search, request, my_gen)
+            elif request.op in _SLOW_OPS:
                 slow.submit(process, request)
+            elif request.op in _READ_VIEW_OPS:
+                reads.submit(process, request)
             else:
                 process(request)
 

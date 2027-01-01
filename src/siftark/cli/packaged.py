@@ -13,9 +13,6 @@ import re
 import sys
 from collections.abc import Sequence
 
-from siftark.cli.machine import emit
-from siftark.plugins import get_plugins
-
 __all__ = [
     "ALLOWED_TOP_LEVEL",
     "_FORBIDDEN_PACKAGED_COMMANDS",
@@ -126,6 +123,8 @@ def _validate_plugin_entry(entry: str) -> tuple[str, str | None] | None:
 
 
 def _effective_allowlists() -> tuple[frozenset[str], dict[str, frozenset[str]]]:
+    from siftark.plugins import get_plugins
+
     top = set(ALLOWED_TOP_LEVEL)
     subs: dict[str, set[str]] = {k: set(v) for k, v in _ALLOWED_SUBCOMMANDS.items()}
     for plugin in get_plugins():
@@ -184,6 +183,8 @@ def _is_allowed(argv: Sequence[str]) -> bool:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from siftark.cli.machine import emit
+
     args = list(sys.argv[1:] if argv is None else argv)
     if is_root_override(args):
         return emit(

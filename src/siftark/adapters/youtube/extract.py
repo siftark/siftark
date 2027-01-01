@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 __all__ = [
     "AUTO_GENERATED",
@@ -34,6 +35,7 @@ __all__ = [
     "VIDEO_ID_RE",
     "YtProbe",
     "YtTrack",
+    "extract_subtitle_url",
     "is_video_id",
     "parse_dump_json",
     "select_subtitle_track",
@@ -175,6 +177,59 @@ def _tracks(raw: object, default_kind: str) -> list[YtTrack]:
             )
         )
     return tracks
+
+
+_ALLOWED_SUBTITLE_HOST_SUFFIXES = ("youtube.com", "googlevideo.com")
+
+
+def _is_safe_subtitle_url(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url or "\x00" in url or any(ch.isspace() for ch in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None:
+        return None
+    if port not in (None, 443):
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    if not any(
+        host == suffix or host.endswith("." + suffix) for suffix in _ALLOWED_SUBTITLE_HOST_SUFFIXES
+    ):
+        return None
+    return url
+
+
+def extract_subtitle_url(raw_meta: dict, lang_key: str, *, auto: bool) -> str | None:
+    """Return a validated HTTPS YouTube subtitle URL from ``dump_json`` (json3 preferred)."""
+    bucket = raw_meta.get("automatic_captions" if auto else "subtitles")
+    if not isinstance(bucket, dict):
+        return None
+    entries = bucket.get(lang_key)
+    if not isinstance(entries, list):
+        return None
+    vtt_url: str | None = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ext = str(entry.get("ext") or "").lower()
+        if ext not in ("json3", "vtt"):
+            continue
+        url = _is_safe_subtitle_url(entry.get("url"))
+        if url is None:
+            continue
+        if ext == "json3":
+            return url
+        if vtt_url is None:
+            vtt_url = url
+    return vtt_url
 
 
 def parse_dump_json(data: dict) -> YtProbe:

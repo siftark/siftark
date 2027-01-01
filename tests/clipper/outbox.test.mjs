@@ -411,3 +411,230 @@ test("v2 capability negotiation keeps v2 queued without blocking v1 and hashes r
   await drain();
   assert.equal((await send({kind: "bookmark", url: url(901), snapshot: makeSnap("detail", [replyB], [commentB]), ticket})).status, "exists");
 });
+
+function createMockPortRuntime(handler) {
+  const ports = [];
+  const connectNative = host => {
+    assert.equal(host, "app.siftark.clipper");
+    const msgListeners = [];
+    const disconnectListeners = [];
+    const sent = [];
+    let disconnected = false;
+    const port = {
+      sent,
+      get disconnected() { return disconnected; },
+      onMessage: {addListener(fn) { msgListeners.push(fn); }},
+      onDisconnect: {addListener(fn) { disconnectListeners.push(fn); }},
+      postMessage(message) {
+        if (disconnected) throw new Error("port disconnected");
+        sent.push(message);
+        const reply = handler(message, port, ports.length);
+        if (reply === undefined) return;
+        queueMicrotask(() => {
+          if (disconnected) return;
+          for (const fn of msgListeners) fn(reply);
+        });
+      },
+      disconnect() {
+        disconnected = true;
+      },
+      simulateRemoteDisconnect() {
+        if (disconnected) return;
+        disconnected = true;
+        for (const fn of disconnectListeners) fn();
+      },
+    };
+    ports.push(port);
+    return port;
+  };
+  return {ports, connectNative};
+}
+
+test("persistent connectNative port reuses connection, caches capabilities per live port, and invalidates on disconnect", async () => {
+  await switchSync(true, false, true, true);
+  const {ticket} = local;
+  const makeSnap = id => ({
+    url: url(id),
+    scope: "detail",
+    main: {id: String(id), handle: "author", author_name: "Author", text: `Post ${id}`, expanded: true},
+    replies: [],
+    comments: [],
+    media: [],
+    has_video: false,
+    truncated: false,
+  });
+
+  const {ports, connectNative} = createMockPortRuntime(message => {
+    if (message.op === "capabilities") return {v: 1, status: "v2"};
+    return {v: 1, status: "saved"};
+  });
+  const prevConnect = globalThis.chrome.runtime.connectNative;
+  const prevSend = globalThis.chrome.runtime.sendNativeMessage;
+  globalThis.chrome.runtime.connectNative = connectNative;
+  globalThis.chrome.runtime.sendNativeMessage = async () => {
+    throw new Error("one-shot fallback must not be used when connectNative exists");
+  };
+  try {
+    await send({kind: "bookmark", url: url(961), snapshot: makeSnap(961), ticket});
+    await send({kind: "bookmark", url: url(962), snapshot: makeSnap(962), ticket});
+    await drain(true);
+    assert.equal(ports.length, 1);
+    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "save", "save"]);
+    assert.equal(local.queue.length, 0);
+
+    // Remote disconnect clears cached capabilities immediately; next packet reconnects and re-probes.
+    ports[0].simulateRemoteDisconnect();
+    await send({kind: "bookmark", url: url(963), snapshot: makeSnap(963), ticket});
+    await drain(true);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
+    assert.equal(local.queue.length, 0);
+    ports[1].simulateRemoteDisconnect();
+  } finally {
+    if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
+    else globalThis.chrome.runtime.connectNative = prevConnect;
+    globalThis.chrome.runtime.sendNativeMessage = prevSend;
+  }
+});
+
+test("connectNative port falls back to sendNativeMessage when unavailable and closes after 15s idle", async () => {
+  // Verify fallback path cleanly when connectNative is undefined.
+  await enqueue([{mode: "link", url: "https://example.org/fallback-oneshot"}]);
+  await drain(true);
+  assert.deepEqual(delivered.map(p => p.url), ["https://example.org/fallback-oneshot"]);
+
+  // Verify idle close after 15s tears down port and forces a fresh connect + capability probe.
+  const scheduled = [];
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevConnect = globalThis.chrome.runtime.connectNative;
+  const {ports, connectNative} = createMockPortRuntime(message => (
+    {v: 1, status: message.op === "capabilities" ? "v3" : "saved"}
+  ));
+  globalThis.chrome.runtime.connectNative = connectNative;
+  globalThis.setTimeout = (fn, ms) => {
+    const token = {fn, ms, cleared: false, unref() { return this; }};
+    scheduled.push(token);
+    return token;
+  };
+  globalThis.clearTimeout = token => {
+    if (token && typeof token === "object") token.cleared = true;
+  };
+  try {
+    await enqueue([
+      {mode: "page_rich", url: "https://example.org/idle-1", blocks: [{type: "paragraph", text: "A"}]},
+    ]);
+    await drain(true);
+    assert.equal(ports.length, 1);
+    assert.deepEqual(ports[0].sent.map(m => m.op), ["capabilities", "save"]);
+    const idleTimer = scheduled.findLast(t => !t.cleared);
+    assert.ok(idleTimer);
+    assert.equal(idleTimer.ms, 15_000);
+    idleTimer.fn();
+    assert.equal(ports[0].disconnected, true);
+
+    await enqueue([
+      {mode: "page_rich", url: "https://example.org/idle-2", blocks: [{type: "paragraph", text: "B"}]},
+    ]);
+    await drain(true);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
+    ports[1].simulateRemoteDisconnect();
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
+    else globalThis.chrome.runtime.connectNative = prevConnect;
+  }
+});
+
+test("retry reply closes port, clears cached capabilities, keeps queue durable, and reconnects", async () => {
+  await switchSync(true, false, true, true);
+  const {ticket} = local;
+  const makeSnap = id => ({
+    url: url(id),
+    scope: "detail",
+    main: {id: String(id), handle: "author", author_name: "Author", text: `Retry ${id}`, expanded: true},
+    replies: [],
+    comments: [],
+    media: [],
+    has_video: false,
+    truncated: false,
+  });
+  let attempt = 0;
+  const {ports, connectNative} = createMockPortRuntime(message => {
+    if (message.op === "capabilities") return {v: 1, status: "v2"};
+    attempt++;
+    return {v: 1, status: attempt === 1 ? "retry" : "saved"};
+  });
+  const prevConnect = globalThis.chrome.runtime.connectNative;
+  globalThis.chrome.runtime.connectNative = connectNative;
+  try {
+    await send({kind: "bookmark", url: url(971), snapshot: makeSnap(971), ticket});
+    await drain(false);
+    assert.equal(ports.length, 1);
+    assert.equal(ports[0].disconnected, true);
+    assert.equal(local.queue.length, 1);
+    assert.equal(local.last.status, "retry");
+
+    await drain(true);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["capabilities", "save"]);
+    assert.equal(local.queue.length, 0);
+    assert.equal(local.last.status, "saved");
+    ports[1].simulateRemoteDisconnect();
+  } finally {
+    if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
+    else globalThis.chrome.runtime.connectNative = prevConnect;
+  }
+});
+
+test("plain v1 clip after retry performs ping handshake and stays queued when fresh port is blocked", async () => {
+  await switchSync(true, false, false, false);
+  let portCount = 0;
+  const {ports, connectNative} = createMockPortRuntime(message => {
+    const portIndex = portCount;
+    if (portIndex === 1) {
+      return {v: 1, status: "retry"};
+    }
+    if (portIndex === 2) {
+      if (message.op === "ping") return {v: 1, status: "blocked"};
+      throw new Error("save must not be sent after blocked handshake");
+    }
+    if (message.op === "ping") return {v: 1, status: "ready"};
+    return {v: 1, status: "saved"};
+  });
+  const trackedConnect = host => {
+    portCount++;
+    return connectNative(host);
+  };
+  const prevConnect = globalThis.chrome.runtime.connectNative;
+  globalThis.chrome.runtime.connectNative = trackedConnect;
+  try {
+    const enq = await enqueue([{mode: "selection", url: url(972), text: "Important note text"}]);
+    assert.equal(enq.status, "queued");
+
+    await drain(false);
+    assert.equal(ports.length, 1);
+    assert.equal(ports[0].disconnected, true);
+    assert.equal(local.queue.length, 1);
+    assert.equal(local.last.status, "retry");
+
+    await drain(true);
+    assert.equal(ports.length, 2);
+    assert.deepEqual(ports[1].sent.map(m => m.op), ["ping"]);
+    assert.equal(ports[1].disconnected, true);
+    assert.equal(local.queue.length, 1);
+    assert.equal(local.last.status, "retry");
+
+    await drain(true);
+    assert.equal(ports.length, 3);
+    assert.deepEqual(ports[2].sent.map(m => m.op), ["ping", "save"]);
+    assert.equal(local.queue.length, 0);
+    assert.equal(local.last.status, "saved");
+    ports[2].simulateRemoteDisconnect();
+  } finally {
+    if (prevConnect === undefined) delete globalThis.chrome.runtime.connectNative;
+    else globalThis.chrome.runtime.connectNative = prevConnect;
+  }
+});

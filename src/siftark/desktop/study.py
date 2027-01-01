@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
 from datetime import date
 from typing import Annotated, Literal
 
@@ -46,6 +48,9 @@ def _card(row: sqlite3.Row) -> dict:
 
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_READING_MINUTES_LOCK = threading.Lock()
+_READING_MINUTES_CACHE: OrderedDict[tuple[str, int], int] = OrderedDict()
+_MAX_READING_MINUTES_CACHE = 512
 
 
 def _estimate_reading_minutes(cjk_chars: int, other_chars: int) -> int:
@@ -54,26 +59,66 @@ def _estimate_reading_minutes(cjk_chars: int, other_chars: int) -> int:
     return max(1, int(raw + 0.999))
 
 
-def _row_reading_minutes(db: sqlite3.Connection, row: sqlite3.Row) -> int:
-    cid = row["cid"]
-    total_chars = int(row["chars"] or 0)
-    if not cid or total_chars <= 0:
-        return max(1, (total_chars + 399) // 400)
-    sample_rows = db.execute(
-        """SELECT d.text FROM documents d
-           LEFT JOIN derived_sets x ON x.derivation_id=d.derivation_id AND x.capture_id=d.capture_id
-           WHERE d.capture_id=?
-             AND (d.derivation_id IS NULL OR (x.kind='extraction' AND x.is_current=1))
-             AND coalesce(d.origin,'') NOT IN (SELECT value FROM json_each(?))
-           ORDER BY d.ord LIMIT 12""",
-        (cid, _EXCLUDED),
-    ).fetchall()
-    sample_text = "\n".join(r["text"] for r in sample_rows if r["text"])
-    if not sample_text:
-        return max(1, (total_chars + 399) // 400)
-    cjk_ratio = len(_CJK_RE.findall(sample_text)) / max(1, len(sample_text))
-    cjk_chars = round(total_chars * cjk_ratio)
-    return _estimate_reading_minutes(cjk_chars, total_chars - cjk_chars)
+def _batch_reading_minutes(db: sqlite3.Connection, rows: list[sqlite3.Row]) -> dict[str, int]:
+    result: dict[str, int] = {}
+    pending: dict[tuple[str, int], list[str]] = {}
+    for row in rows:
+        rid = row["rid"]
+        cid = row["cid"]
+        total_chars = int(row["chars"] or 0)
+        if not cid or total_chars <= 0:
+            result[rid] = max(1, (total_chars + 399) // 400)
+            continue
+        key = (cid, total_chars)
+        with _READING_MINUTES_LOCK:
+            cached = _READING_MINUTES_CACHE.get(key)
+            if cached is not None:
+                _READING_MINUTES_CACHE.move_to_end(key)
+                result[rid] = cached
+                continue
+        pending.setdefault(key, []).append(rid)
+    if not pending:
+        return result
+    uncached_cids = list(dict.fromkeys(cid for cid, _chars in pending))
+    sample_texts: dict[str, list[str]] = {}
+    for sample_row in db.execute(
+        """WITH target_cids AS (
+               SELECT value AS cid FROM json_each(?)
+           ), ranked AS (
+               SELECT d.capture_id, d.text,
+                      ROW_NUMBER() OVER (PARTITION BY d.capture_id ORDER BY d.ord) AS rn
+               FROM documents d
+               LEFT JOIN derived_sets x
+                 ON x.derivation_id=d.derivation_id AND x.capture_id=d.capture_id
+               WHERE d.capture_id IN (SELECT cid FROM target_cids)
+                 AND (d.derivation_id IS NULL OR (x.kind='extraction' AND x.is_current=1))
+                 AND coalesce(d.origin,'') NOT IN (SELECT value FROM json_each(?))
+           )
+           SELECT capture_id, text FROM ranked WHERE rn <= 12 ORDER BY capture_id, rn""",
+        (json.dumps(uncached_cids), _EXCLUDED),
+    ):
+        text = sample_row["text"]
+        if text:
+            sample_texts.setdefault(sample_row["capture_id"], []).append(text)
+    new_entries: dict[tuple[str, int], int] = {}
+    for (cid, total_chars), rids in pending.items():
+        sample_text = "\n".join(sample_texts.get(cid, ()))
+        if not sample_text:
+            minutes = max(1, (total_chars + 399) // 400)
+        else:
+            cjk_ratio = len(_CJK_RE.findall(sample_text)) / max(1, len(sample_text))
+            cjk_chars = round(total_chars * cjk_ratio)
+            minutes = _estimate_reading_minutes(cjk_chars, total_chars - cjk_chars)
+        new_entries[(cid, total_chars)] = minutes
+        for rid in rids:
+            result[rid] = minutes
+    with _READING_MINUTES_LOCK:
+        for key, minutes in new_entries.items():
+            _READING_MINUTES_CACHE[key] = minutes
+            _READING_MINUTES_CACHE.move_to_end(key)
+        while len(_READING_MINUTES_CACHE) > _MAX_READING_MINUTES_CACHE:
+            _READING_MINUTES_CACHE.popitem(last=False)
+    return result
 
 
 def today(
@@ -90,7 +135,7 @@ def today(
         if saved:
             resume = {**_card(saved), "position": (saved["ord"] or 0) + 1}
         options = [row for row in pool if not saved or row["rid"] != saved["rid"]]
-        est_minutes = {row["rid"]: _row_reading_minutes(db, row) for row in options}
+        est_minutes = _batch_reading_minutes(db, options)
         eligible = [row for row in options if not minutes or est_minutes[row["rid"]] <= minutes]
         # When the library only has long articles, offer a passage separately.
         # Never present a long article as fitting the selected time budget.

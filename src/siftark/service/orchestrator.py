@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
 import sqlite3
 import tempfile
+import threading
 import urllib.parse
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -132,6 +136,8 @@ __all__ = [
 
 #: approve_deep_read 允许的 scope 集合（§6 契约：scopes:[asr,vision]）
 APPROVE_SCOPES: frozenset[str] = frozenset({"asr", "vision"})
+#: Minimum extracted character count to treat a deterministic capture as clean/non-thin.
+_MIN_DETERMINISTIC_CHARS = 200
 
 
 def _utc_now_iso() -> str:
@@ -187,6 +193,18 @@ SEARCH_FILTER_KEYS: frozenset[str] = frozenset({"platform", "content_type"})
 # ---------------------------------------------------------------------------
 
 
+def _close_search_ro_pool(
+    lock: threading.Lock, pool: list[tuple[sqlite3.Connection, tuple[int, int]]]
+) -> None:
+    """Drain and close all pooled read-only search connections safely."""
+    with lock:
+        conns = [conn for conn, _ in pool]
+        pool.clear()
+    for conn in conns:
+        with suppress(sqlite3.Error):
+            conn.close()
+
+
 class ClipService:
     """面向桌面、网页、CLI 与 MCP 的资料库服务。
 
@@ -219,6 +237,12 @@ class ClipService:
         # R02-T19：写入暂停协调器（备份窗内新 catalog 会话等待、在飞会话
         # 由窗开启方等退）——_session 与公开 catalog_connection 都过它
         self._write_coord = WriteCoordinator()
+        self._search_ro_lock = threading.Lock()
+        self._search_ro_pool: list[tuple[sqlite3.Connection, tuple[int, int]]] = []
+        self._search_ro_pool_max = 2
+        self._search_ro_finalizer = weakref.finalize(
+            self, _close_search_ro_pool, self._search_ro_lock, self._search_ro_pool
+        )
         init_library(cfg)
         self.policy: Policy = load_policy(cfg.policy_path)
         self._policy_disk_sig = self._read_policy_disk_sig(cfg.policy_path)
@@ -269,6 +293,89 @@ class ClipService:
     def reading_index(self) -> ReadingIndex:
         return ReadingIndex(self.cfg.catalog_path, self._write_coord)
 
+    def close_search_connections(self) -> None:
+        """Close pooled read-only search connections (dropping caches and mmap mappings)."""
+        _close_search_ro_pool(self._search_ro_lock, self._search_ro_pool)
+
+    @contextmanager
+    def search_connection(self) -> Iterator[sqlite3.Connection]:
+        """Managed persistent read-only connection for search hot paths.
+
+        Reuses up to ``_search_ro_pool_max`` ``?mode=ro`` ``_CatalogConnection``
+        handles so ``_SELECTED_CAPTURE_CACHE`` and ``vecindex._IN_MEMORY_CACHE``
+        hit across repeated searches while keeping WAL checkpoints unblocked
+        (no transaction held after return) and closing cleanly before backups.
+        """
+        from siftark.catalog.db import _CatalogConnection
+
+        with self._write_coord.session_guard():
+            if not self.cfg.catalog_path.exists():
+                with self.catalog_connection() as conn:
+                    yield conn
+                return
+            try:
+                st = self.cfg.catalog_path.stat()
+                identity = (st.st_dev, st.st_ino)
+            except OSError:
+                with self.catalog_connection() as conn:
+                    yield conn
+                return
+            conn: sqlite3.Connection | None = None
+            with self._search_ro_lock:
+                while self._search_ro_pool:
+                    cand, cand_id = self._search_ro_pool.pop()
+                    if cand_id == identity:
+                        conn = cand
+                        break
+                    with suppress(sqlite3.Error):
+                        cand.close()
+            reusable = True
+            if conn is None:
+                db: sqlite3.Connection | None = None
+                try:
+                    db = sqlite3.connect(
+                        self.cfg.catalog_path.resolve().as_uri() + "?mode=ro",
+                        uri=True,
+                        check_same_thread=False,
+                        timeout=30.0,
+                        factory=_CatalogConnection,
+                    )
+                    db._siftark_persistent_ro = True
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA busy_timeout=30000")
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("PRAGMA temp_store=MEMORY")
+                    db.execute("PRAGMA cache_size=-16384")
+                    db.execute("PRAGMA mmap_size=134217728")
+                    conn = db
+                except sqlite3.Error:
+                    if db is not None:
+                        with suppress(sqlite3.Error):
+                            db.close()
+                    reusable = False
+                    conn = self._open_catalog()
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        reusable = False
+                if reusable:
+                    dropped: sqlite3.Connection | None = None
+                    with self._search_ro_lock:
+                        if len(self._search_ro_pool) < self._search_ro_pool_max:
+                            self._search_ro_pool.append((conn, identity))
+                        else:
+                            dropped = conn
+                    if dropped is not None:
+                        with suppress(sqlite3.Error):
+                            dropped.close()
+                else:
+                    with suppress(sqlite3.Error):
+                        conn.close()
+
     def begin_backup_window(self, drain_timeout: float = DEFAULT_DRAIN_TIMEOUT_SECONDS) -> None:
         """开启备份写入暂停窗：新 catalog 会话等待，等在飞会话退出。
 
@@ -276,6 +383,7 @@ class ClipService:
             超时未退（窗已复位，调用方不得继续快照）。
         """
         self._write_coord.begin_window(drain_timeout)
+        self.close_search_connections()
 
     def end_backup_window(self) -> None:
         """关闭备份窗并放行全部等待会话（备份 finally 必达）。"""
@@ -807,57 +915,114 @@ class ClipService:
                     ),
                     duplicate=False,
                 )
-            # Only newly submitted work enters the acquisition Agent.
-            # Duplicate jobs and old queues cannot restart cloud inspection.
-            llm = self.policy.llm
-            from siftark.policy.chat import valid_model_id
-            from siftark.policy.secrets import secret_is_available
-            from siftark.summarize.llm import is_local_loopback_llm
+            # Deterministic-first acquisition: hold the in-process active-check guard and
+            # persist the durable recovery marker BEFORE fetch_current_link() so same-process
+            # recovery never races deterministic fetch/agent start, while a crash after the
+            # capture commits completed is always recovered by recover_acquisition_checks().
+            from siftark.agent.acquisition import hold_active_check
 
-            llm_is_local = is_local_loopback_llm(self.policy)
-            llm_key_ready = bool(
-                llm
-                and (
-                    (llm_is_local and not llm.key_ref)
-                    or secret_is_available(llm.key_ref)
+            with hold_active_check(result.job_id):
+                pending_key = (
+                    f"acquisition-pending:{socket.gethostname()}:{os.getpid()}:{result.job_id}"
                 )
-            )
-            if (
-                llm
-                and (self.policy.permissions_default.cloud_processing or llm_is_local)
-                and valid_model_id(llm.model)
-                and llm_key_ready
-            ):
-                from siftark.agent.acquisition import acquire_with_agent
-                from siftark.summarize.llm import LlmError
+                _conn.execute(
+                    "UPDATE jobs SET idempotency_key=? WHERE job_id=?",
+                    (pending_key, result.job_id),
+                )
+                _conn.commit()
+                deterministic = fetch_current_link()
+                acquired = deterministic
+                if deterministic.state == "completed":
+                    from siftark.agent.acquisition import AcquisitionTools
 
-                try:
-                    provider = default_llm_provider(self.policy, transport=self.transport)
-                except (LlmError, NetworkForbidden):
-                    acquired = fetch_current_link()
-                else:
-                    acquired = acquire_with_agent(
-                        self,
-                        _conn,
-                        fetch_current_link,
-                        resource_id=result.resource_id,
-                        job_id=result.job_id,
-                        platform=identity.identity.platform,
-                        provider=provider,
+                    inspector = AcquisitionTools(
+                        self, _conn, lambda: deterministic, result.resource_id, result.job_id
                     )
-            else:
-                acquired = fetch_current_link()
-            cap = _conn.execute(
-                "SELECT capture_id FROM jobs WHERE job_id=?", (result.job_id,)
-            ).fetchone()
-            if acquired.state == "completed" and cap and cap[0]:
-                if acquired.acquisition_ready is None:
-                    register_stage_jobs(_conn, result.resource_id, cap[0])
-                from siftark.service.translation import request as request_translation
+                    inspector.fetch_attempted = True
+                    inspector.result = deterministic
+                    status = inspector.inspect()
+                    cap_row = _conn.execute(
+                        "SELECT c.missing FROM captures c "
+                        "JOIN jobs j ON j.capture_id=c.capture_id "
+                        "WHERE j.job_id=? AND j.resource_id=?",
+                        (result.job_id, result.resource_id),
+                    ).fetchone()
+                    has_missing = False
+                    if cap_row and cap_row[0]:
+                        try:
+                            parsed_missing = json.loads(cap_row[0])
+                            has_missing = bool(parsed_missing)
+                        except (TypeError, ValueError):
+                            has_missing = True
+                    is_clean_file = status.get("type") == "file"
+                    needs_agent = not is_clean_file and (
+                        not status.get("ready")
+                        or has_missing
+                        or status.get("characters", 0) < _MIN_DETERMINISTIC_CHARS
+                    )
+                    if needs_agent:
+                        # Only newly submitted work enters the acquisition Agent.
+                        # Duplicate jobs and old queues cannot restart cloud inspection.
+                        llm = self.policy.llm
+                        from siftark.policy.chat import valid_model_id
+                        from siftark.policy.secrets import secret_is_available
+                        from siftark.summarize.llm import is_local_loopback_llm
 
+                        llm_is_local = is_local_loopback_llm(self.policy)
+                        llm_key_ready = bool(
+                            llm
+                            and (
+                                (llm_is_local and not llm.key_ref)
+                                or secret_is_available(llm.key_ref)
+                            )
+                        )
+                        if (
+                            llm
+                            and (self.policy.permissions_default.cloud_processing or llm_is_local)
+                            and valid_model_id(llm.model)
+                            and llm_key_ready
+                        ):
+                            from siftark.agent.acquisition import acquire_with_agent
+                            from siftark.summarize.llm import LlmError
+
+                            try:
+                                provider = default_llm_provider(
+                                    self.policy, transport=self.transport
+                                )
+                            except (LlmError, NetworkForbidden):
+                                acquired = deterministic
+                            else:
+                                acquired = acquire_with_agent(
+                                    self,
+                                    _conn,
+                                    lambda: deterministic,
+                                    resource_id=result.resource_id,
+                                    job_id=result.job_id,
+                                    platform=identity.identity.platform,
+                                    provider=provider,
+                                    expected_key=pending_key,
+                                )
                 if acquired.acquisition_ready is None:
-                    request_translation(_conn, self.cfg.library_root, cap[0])
-            return acquired
+                    cap = _conn.execute(
+                        "SELECT capture_id FROM jobs WHERE job_id=?", (result.job_id,)
+                    ).fetchone()
+                    _conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if acquired.state == "completed" and cap and cap[0]:
+                            register_stage_jobs(_conn, result.resource_id, cap[0])
+                            from siftark.service.translation import request as request_translation
+
+                            request_translation(_conn, self.cfg.library_root, cap[0])
+                        _conn.execute(
+                            "UPDATE jobs SET idempotency_key=? "
+                            "WHERE job_id=? AND idempotency_key=?",
+                            (f"acquisition-checked:{result.job_id}", result.job_id, pending_key),
+                        )
+                        _conn.commit()
+                    except BaseException:
+                        _conn.rollback()
+                        raise
+                return acquired
 
     def _capture_short_link(
         self,
@@ -2052,7 +2217,7 @@ class ClipService:
             kwargs["limit"] = limit
         else:
             kwargs["limit"] = MAX_TOTAL_HITS  # 既有调用方页大小兼容（契约 20 默认在 MCP/CLI 层）
-        with self._session() as (conn, _queue):
+        with self.search_connection() as conn:
             outcome = search_scoped(
                 conn,
                 needle,

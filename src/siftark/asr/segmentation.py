@@ -105,6 +105,8 @@ def detect_pauses(
     min_pause_s: float = 0.6,
     ffmpeg_bin: str = "ffmpeg",
     timeout_s: float = PROBE_TIMEOUT_S,
+    duration_s: float | None = None,
+    max_seg_s: float = 900.0,
 ) -> tuple[float, ...]:
     """ffmpeg silencedetect 找停顿点，返回停顿**中点**列表（秒，升序）。
 
@@ -113,9 +115,15 @@ def detect_pauses(
     文件尾部未闭合的静音（有 start 无 end）**丢弃**——文件末尾本来就是
     终止边界，其中点不可知也不需要。
 
+    当 ``duration_s`` 已知且 ``duration_s <= max_seg_s``（默认 900.0 s）时，
+    ``plan_segments`` 会产出单段并丢弃全部停顿，故直接返回 ``()`` 跳过
+    ffmpeg silencedetect。
+
     非零退出 / 超时 → SegmentationError("ffmpeg_failed")（调用方可退化为
     无停顿硬切，见 longform.py）。
     """
+    if duration_s is not None and duration_s <= max_seg_s:
+        return ()
     argv = [
         ffmpeg_bin,
         "-hide_banner",

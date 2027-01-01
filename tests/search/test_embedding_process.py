@@ -215,12 +215,25 @@ def test_batch_padding_bound_preserves_long_text_order_and_empty_positions():
     texts = ["a"] * 15 + [" ", "中" * 8000, "b" * 5000, "c" * 3000, "tail"]
     vectors = provider.embed_texts(texts)
     assert [v[0] for v in vectors] == [float(len(t.strip())) for t in texts]
-    assert [t for batch in spy.batches for t in batch] == [t for t in texts if t.strip()]
-    assert all(len(batch) <= 8 and len(batch) * max(map(len, batch)) <= 8192
+    flattened = [t for batch in spy.batches for t in batch]
+    assert sorted(flattened) == sorted(t for t in texts if t.strip())
+    assert [len(t) for t in flattened] == sorted(len(t) for t in flattened)
+    # 15 "a"s + "tail" pack into one batch of 16 (16*4=64 <= 8192).
+    assert len(spy.batches[0]) == 16
+    assert all(len(batch) <= 32 and len(batch) * max(map(len, batch)) <= 8192
                for batch in spy.batches)
+
+    # More than 32 short texts split at batch cap 32 while restoring original order.
+    spy.batches.clear()
+    many = [f"s{i:02d}" for i in range(40)]
+    many_vecs = provider.embed_texts(many)
+    assert len(many_vecs) == 40
+    assert [len(batch) for batch in spy.batches] == [32, 8]
 
 
 def test_native_provider_limits_threads_without_changing_model_or_cleaning(monkeypatch):
+    from siftark.search.embedding_process import default_embedding_threads
+
     seen = {}
 
     class Model:
@@ -236,10 +249,104 @@ def test_native_provider_limits_threads_without_changing_model_or_cleaning(monke
     monkeypatch.setitem(sys.modules, "fastembed", module)
     provider = FastembedProvider(isolated=False)
     assert provider.embed_texts(["local"])[0] == [1.0] * 1024
-    assert seen["threads"] == 2
+    assert seen["threads"] == default_embedding_threads()
+    assert 1 <= seen["threads"] <= 6
     assert seen["model_name"] == "Qwen/Qwen3-Embedding-0.6B"
     assert seen["extra_session_options"] == {"enable_cpu_mem_arena": False}
-    assert seen["batch_size"] == 8
+    assert seen["batch_size"] == 32
+
+    # Explicit thread override stays respected.
+    seen.clear()
+    custom = FastembedProvider(isolated=False, threads=2)
+    assert custom.embed_texts(["local"])[0] == [1.0] * 1024
+    assert seen["threads"] == 2
+
+
+def test_idle_seconds_default_env_override_and_thread_pcore_cap(monkeypatch):
+    from types import SimpleNamespace
+
+    from siftark.search import embedding_process as ep
+
+    assert ep.IDLE_SECONDS == 900.0
+    monkeypatch.delenv("SIFTARK_EMBED_IDLE_SECONDS", raising=False)
+    assert ep.EmbeddingProcess("m", "/c", 1024).idle_seconds == 900.0
+    monkeypatch.setenv("SIFTARK_EMBED_IDLE_SECONDS", "123.5")
+    assert ep.EmbeddingProcess("m", "/c", 1024).idle_seconds == 123.5
+    assert ep.EmbeddingProcess("m", "/c", 1024, idle_seconds=0.25).idle_seconds == 0.25
+    for bad in ("0", "-5", "nan", "inf", "nope"):
+        monkeypatch.setenv("SIFTARK_EMBED_IDLE_SECONDS", bad)
+        assert ep.EmbeddingProcess("m", "/c", 1024).idle_seconds == 900.0
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    for pcores, expected in (("4", 4), ("8", 6), ("1", 1)):
+        ep.default_embedding_threads.cache_clear()
+        monkeypatch.setattr(
+            ep.subprocess,
+            "run",
+            lambda *_a, _p=pcores, **_kw: SimpleNamespace(returncode=0, stdout=f"{_p}\n"),
+        )
+        assert ep.default_embedding_threads() == expected
+    ep.default_embedding_threads.cache_clear()
+    monkeypatch.setattr(
+        ep.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout=""),
+    )
+    monkeypatch.setattr(ep.os, "cpu_count", lambda: 16)
+    assert ep.default_embedding_threads() == 6
+    ep.default_embedding_threads.cache_clear()
+
+
+def test_worker_batch_cap_and_reply_size_budget_for_32_vectors(tmp_path):
+    import json
+    import subprocess
+
+    from siftark.search.embedding_process import MAX_REPLY_BYTES
+
+    # 32 x 1024-d worst-case floats fit safely inside MAX_REPLY_BYTES.
+    sample = {
+        "id": 1,
+        "ok": True,
+        "loaded": True,
+        "vectors": [[-1.2345678901234567e-05] * EMBEDDING_DIM for _ in range(32)],
+        "revision": {"weights": {"onnx/model.onnx": "a" * 64}, "files": {}},
+    }
+    encoded = json.dumps(sample, allow_nan=False, separators=(",", ":")).encode()
+    assert len(encoded) < MAX_REPLY_BYTES
+
+    # Worker accepts 32 short texts, rejects 33 and rejects padding overflow (> 8192).
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    driver = (
+        "import json, sys\n"
+        "from types import SimpleNamespace\n"
+        "from siftark.search import embedding_worker as ew\n"
+        "class Stub:\n"
+        "    def __init__(self, **kw): self.model_loaded = True\n"
+        "    def local_revision(self): return {'weights': {'m': 'a'*64}, 'files': {}}\n"
+        "    def embed_texts(self, texts): return [[1.0] for _ in texts]\n"
+        "ew.FastembedProvider = Stub\n"
+        "ew.watch_parent = lambda pid: None\n"
+        "sys.argv = ['worker', '--model', 'm', '--cache-dir', "
+        f"{str(cache_dir)!r}, '--threads', '2']\n"
+        "ew.main()\n"
+    )
+    requests = [
+        {"id": 1, "op": "embed", "texts": ["a"] * 32},
+        {"id": 2, "op": "embed", "texts": ["a"] * 33},
+        {"id": 3, "op": "embed", "texts": ["a" * 300] * 30},
+    ]
+    payload = "".join(json.dumps(r) + "\n" for r in requests)
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [r["ok"] for r in replies] == [True, False, False]
+    assert len(replies[0]["vectors"]) == 32
 
 
 def test_shutdown_cancels_active_and_queued_requests_without_timeout_wait():

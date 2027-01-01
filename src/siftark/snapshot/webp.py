@@ -33,10 +33,22 @@ from pathlib import Path
 from siftark.policy.engine import SnapshotConfig
 from siftark.snapshot.render import SnapshotError
 
-__all__ = ["ENCODE_TIMEOUT_S", "SnapshotOutcome", "enforce_policy", "to_lossless_webp"]
+__all__ = [
+    "DEFAULT_WEBP_METHOD",
+    "DEFAULT_WEBP_QUALITY",
+    "ENCODE_TIMEOUT_S",
+    "SnapshotOutcome",
+    "enforce_policy",
+    "to_lossless_webp",
+    "to_webp",
+]
 
 #: 单次 cwebp 编码的子进程超时秒数（截图单图编码远低于此值）
 ENCODE_TIMEOUT_S = 120
+
+#: 默认有损编码参数（快速多线程 WebP：-q 85 -m 2 -mt）
+DEFAULT_WEBP_QUALITY = 85
+DEFAULT_WEBP_METHOD = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,13 +70,24 @@ def _run_cwebp(
     dst: Path,
     *,
     cwebp_bin: str,
+    lossless: bool = False,
+    quality: int = DEFAULT_WEBP_QUALITY,
+    method: int = DEFAULT_WEBP_METHOD,
     extra_args: tuple[str, ...] = (),
 ) -> None:
-    """跑一次 cwebp 无损编码；一切失败（缺二进制/非零退出/超时/无输出）
-    一律 SnapshotError("encode_failed")（脱敏，不回显 stderr）。"""
+    """跑一次 cwebp 编码（默认 ``-q 85 -m 2 -mt``；``lossless=True`` 用 ``-lossless``）。
+
+    一切失败（缺二进制/非零退出/超时/无输出）一律 SnapshotError("encode_failed")
+    （脱敏，不回显 stderr）。
+    """
     if shutil.which(cwebp_bin) is None:
         raise SnapshotError("encode_failed")
-    cmd = [cwebp_bin, "-lossless", "-quiet", *extra_args, str(src), "-o", str(dst)]
+    mode_args = (
+        ("-lossless",)
+        if lossless
+        else ("-q", str(quality), "-m", str(method), "-mt")
+    )
+    cmd = [cwebp_bin, *mode_args, "-quiet", *extra_args, str(src), "-o", str(dst)]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=ENCODE_TIMEOUT_S, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -73,26 +96,46 @@ def _run_cwebp(
         raise SnapshotError("encode_failed")
 
 
+def to_webp(
+    png: str | Path,
+    webp: str | Path,
+    *,
+    lossless: bool = False,
+    quality: int = DEFAULT_WEBP_QUALITY,
+    method: int = DEFAULT_WEBP_METHOD,
+    cwebp_bin: str = "cwebp",
+) -> int:
+    """PNG → WebP（默认 ``cwebp -q 85 -m 2 -mt -quiet``；支持 ``lossless=True``）。
+
+    :raises SnapshotError: encode_failed（cwebp 缺失 / 非零退出 / 超时 / 无输出）
+    """
+    src, dst = Path(png), Path(webp)
+    _run_cwebp(src, dst, cwebp_bin=cwebp_bin, lossless=lossless, quality=quality, method=method)
+    return dst.stat().st_size
+
+
 def to_lossless_webp(png: str | Path, webp: str | Path, *, cwebp_bin: str = "cwebp") -> int:
     """PNG → 无损 webp（``cwebp -lossless -quiet``），返回 webp 字节数。
 
     :raises SnapshotError: encode_failed（cwebp 缺失 / 非零退出 / 超时 / 无输出）
     """
-    src, dst = Path(png), Path(webp)
-    _run_cwebp(src, dst, cwebp_bin=cwebp_bin)
-    return dst.stat().st_size
+    return to_webp(png, webp, lossless=True, cwebp_bin=cwebp_bin)
 
 
 def enforce_policy(
     webp: str | Path,
     policy_snapshot: SnapshotConfig,
     *,
+    lossless: bool = False,
+    quality: int = DEFAULT_WEBP_QUALITY,
+    method: int = DEFAULT_WEBP_METHOD,
     cwebp_bin: str = "cwebp",
 ) -> SnapshotOutcome:
     """按 policy 的 snapshot 节执行体积红线，返回最终产物状态。
 
     见模块 docstring 的三分支语义；降采样输出写同目录 ``.tmp-`` 临时名后
-    ``os.replace`` 原地替换，二次编码失败则保留原无损版（不产生半成品）。
+    ``os.replace`` 原地替换，二次编码失败则保留原版（不产生半成品）。
+    默认使用 ``-q 85 -m 2 -mt``；显式传 ``lossless=True`` 时保持无损编码。
     """
     target = Path(webp)
     size = target.stat().st_size
@@ -107,6 +150,9 @@ def enforce_policy(
             target,
             resized,
             cwebp_bin=cwebp_bin,
+            lossless=lossless,
+            quality=quality,
+            method=method,
             extra_args=("-resize", "0", str(policy_snapshot.long_edge_px)),
         )
         new_size = resized.stat().st_size

@@ -28,18 +28,105 @@ function atomic(operation) {
   return result;
 }
 
-export async function native(packet) {
-  try {
-    const result = await chrome.runtime.sendNativeMessage(host, packet);
-    const allowed = opAllowedStatuses[packet?.op];
-    if (result?.v === 1 && allowed?.has(result.status)) {
-      return result.status;
-    }
-    if (result?.v === 1 && packet?.op === "save") {
-      return "protocol_error";
-    }
-  } catch { /* Browser offline or host not linked. The pending item is durable. */ }
+const PORT_IDLE_MS = 15_000;
+const cacheableCaps = new Set(["v2", "v3", "v3_social"]);
+let activePortState = null;
+let verifyNextV1 = false;
+
+function normalizeReply(packet, result) {
+  const allowed = opAllowedStatuses[packet?.op];
+  if (result?.v === 1 && allowed?.has(result.status)) {
+    return result.status;
+  }
+  if (result?.v === 1 && packet?.op === "save") {
+    return "protocol_error";
+  }
   return "offline";
+}
+
+function capabilityCacheKey(packet) {
+  return packet?.op === "capabilities" ? (packet.target ?? "default") : null;
+}
+
+function clearPortIdle(state) {
+  if (state.idleTimer !== null) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+  }
+}
+
+function schedulePortIdle(state) {
+  clearPortIdle(state);
+  if (state.closed || state.pending.length > 0) return;
+  const timer = setTimeout(() => teardownPort(state), PORT_IDLE_MS);
+  timer?.unref?.();
+  state.idleTimer = timer;
+}
+
+function teardownPort(state) {
+  if (!state || state.closed) return;
+  state.closed = true;
+  clearPortIdle(state);
+  state.caps.clear();
+  if (activePortState === state) activePortState = null;
+  const waiting = state.pending.splice(0);
+  try { state.port.disconnect?.(); } catch { /* Already disconnected. */ }
+  for (const entry of waiting) entry.resolve("offline");
+}
+
+function ensurePort() {
+  if (activePortState && !activePortState.closed) return activePortState;
+  const port = chrome.runtime.connectNative(host);
+  const state = {port, pending: [], caps: new Map(), idleTimer: null, closed: false};
+  port.onMessage.addListener(msg => {
+    if (state.closed) return;
+    const entry = state.pending.shift();
+    if (!entry) return;
+    const reply = normalizeReply(entry.packet, msg);
+    const capKey = capabilityCacheKey(entry.packet);
+    if (capKey !== null && cacheableCaps.has(reply)) {
+      state.caps.set(capKey, reply);
+    }
+    if (state.pending.length === 0) schedulePortIdle(state);
+    entry.resolve(reply);
+    if (reply === "retry") {
+      verifyNextV1 = true;
+      teardownPort(state);
+    }
+  });
+  port.onDisconnect.addListener(() => teardownPort(state));
+  activePortState = state;
+  return state;
+}
+
+export async function native(packet) {
+  if (typeof chrome.runtime.connectNative !== "function") {
+    if (activePortState) teardownPort(activePortState);
+    try {
+      const result = await chrome.runtime.sendNativeMessage(host, packet);
+      return normalizeReply(packet, result);
+    } catch { /* Browser offline or host not linked. The pending item is durable. */ }
+    return "offline";
+  }
+  let state;
+  try {
+    state = ensurePort();
+  } catch {
+    return "offline";
+  }
+  const capKey = capabilityCacheKey(packet);
+  if (capKey !== null && state.caps.has(capKey)) {
+    return state.caps.get(capKey);
+  }
+  return new Promise(resolve => {
+    clearPortIdle(state);
+    state.pending.push({packet, resolve});
+    try {
+      state.port.postMessage(packet);
+    } catch {
+      teardownPort(state);
+    }
+  });
 }
 
 function expectedAutoMode({visibleOnly = false, richCapture = false}) {
@@ -332,9 +419,9 @@ export function enqueue(items, {ticket, batch = false, detailEnrich = false} = {
 async function deliver(force) {
   const skippedIncompatible = new Set();
   while (true) {
-    const row = await atomic(async () => {
-      const state = await storage.get(["queue", "enabled", "retryAt", "visibleOnly", "richCapture", "catchUp"]);
-      const {queue = [], retryAt = 0} = state;
+    const selected = await atomic(async () => {
+      const state = await storage.get(["queue", "enabled", "retryAt", "last", "visibleOnly", "richCapture", "catchUp"]);
+      const {queue = [], retryAt = 0, last} = state;
       const now = Date.now();
       const next = queue.find(item => {
         if (skippedIncompatible.has(item.id) || !canSend(item, state)) return false;
@@ -348,9 +435,10 @@ async function deliver(force) {
         return null;
       }
       await armAlarm();
-      return next;
+      return {row: next, reverifyV1: verifyNextV1 || last?.status === "retry"};
     });
-    if (!row) return;
+    if (!selected) return;
+    const {row, reverifyV1} = selected;
     // Do not hold the queue while launching the host. More tabs can enqueue.
     // Negotiate v2/v3 capability before sending structured packets so older hosts
     // never reject and drop queued rich snapshots.
@@ -388,6 +476,25 @@ async function deliver(force) {
         (row.packet.v === 3 && cap === "v2")
       ) status = "upgrade_required";
       else status = cap;
+    } else if (reverifyV1 && typeof chrome.runtime.connectNative === "function") {
+      // After a mid-session retry (or worker restart with last=retry), verify the
+      // fresh port handshake before sending a plain v1 save so a revoked origin
+      // stays durable as retry instead of being deleted as terminal blocked.
+      const probeStatus = await native({v: 1, op: "ping"});
+      if (probeStatus !== "ready") {
+        if (probeStatus === "blocked" && activePortState) teardownPort(activePortState);
+        verifyNextV1 = true;
+        status = probeStatus === "blocked" ? "retry" : probeStatus;
+      } else {
+        verifyNextV1 = false;
+        const stillAllowed = await atomic(async () => {
+          const state = await storage.get(["queue", "enabled", "visibleOnly", "richCapture", "catchUp"]);
+          const liveRow = (state.queue || []).find(item => item.id === row.id);
+          return Boolean(liveRow && (liveRow.rev || 1) === (row.rev || 1) && canSend(liveRow, state));
+        });
+        if (!stillAllowed) continue;
+        status = await native(row.packet);
+      }
     } else {
       status = await native(row.packet);
     }

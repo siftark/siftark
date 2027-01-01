@@ -24,7 +24,9 @@ import binascii
 import dataclasses
 import hashlib
 import re
+import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from urllib.parse import unquote_to_bytes, urlsplit
 
@@ -33,12 +35,14 @@ import httpx
 from siftark.media.safe_media import (
     WEB_RASTER_MIME,
     MediaPolicy,
+    SafeMediaResult,
     SafeMediaSession,
+    SharedByteBudget,
     verify_raster_bytes,
 )
 from siftark.objects.writer import ArtifactExistsError, ArtifactRecord, CaptureWriter
 from siftark.plugins import iter_platform_plugins
-from siftark.policy.network import NetworkGuard
+from siftark.policy.network import NetworkGuard, PinnedHttpTransport
 
 __all__ = [
     "IMAGE_TIMEOUT_SECONDS",
@@ -66,6 +70,9 @@ MAX_CLIP_IMAGE_BYTES = 32 * 1024 * 1024
 
 #: 单篇远程图片候选上限
 MAX_REMOTE_IMAGE_CANDIDATES = 64
+
+#: 并行图片下载与 Pillow 校验线程上限
+_MAX_IMAGE_WORKERS = 6
 
 #: data: URI 小图落盘上限（100KB）
 MAX_DATA_URI_BYTES = 100 * 1024
@@ -268,19 +275,78 @@ def _decode_data_uri(uri: str) -> tuple[bytes, str] | None:
     return data, mime
 
 
+class _NonClosingTransport(httpx.BaseTransport):
+    """Borrow a shared transport inside per-thread SafeMediaSession instances."""
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        # Caller owns closing the shared transport once all worker threads finish.
+        return None
+
+
+def _fetch_remote_batch(
+    urls: list[str],
+    *,
+    guard: NetworkGuard,
+    policy: MediaPolicy,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, SafeMediaResult]:
+    if not urls:
+        return {}
+    deadline = time.monotonic() + policy.total_budget
+    budget = SharedByteBudget(policy.max_total_bytes)
+    owns_transport = transport is None
+    shared_transport: httpx.BaseTransport = (
+        PinnedHttpTransport(
+            guard,
+            verify=True,
+            deadline=deadline,
+            max_connections=8,
+            max_keepalive_connections=8,
+        )
+        if transport is None
+        else transport
+    )
+
+    def _fetch_one(url: str) -> SafeMediaResult:
+        with SafeMediaSession(
+            guard,
+            policy,
+            transport=_NonClosingTransport(shared_transport),
+            budget=budget,
+            deadline=deadline,
+        ) as session:
+            return session.fetch(url)
+
+    try:
+        if len(urls) == 1 or policy.max_total_bytes <= policy.max_per_file_bytes:
+            return {url: _fetch_one(url) for url in urls}
+        workers = min(_MAX_IMAGE_WORKERS, len(urls))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="siftark-img") as pool:
+            futures = [(url, pool.submit(_fetch_one, url)) for url in urls]
+            return {url: fut.result() for url, fut in futures}
+    finally:
+        if owns_transport:
+            shared_transport.close()
+
+
 class _ImageLocalizer:
     def __init__(
         self,
         writer: CaptureWriter,
-        session: SafeMediaSession,
+        prefetched: Mapping[str, SafeMediaResult],
         existing_images: Mapping[str, tuple[bytes, str, str]] | None = None,
     ) -> None:
         self._writer = writer
-        self._session = session
+        self._prefetched = prefetched
         self._existing = existing_images or {}
         self._by_url: dict[str, str] = {}
         self._by_name: dict[str, str] = {}
-        self._remote_attempts = 0
 
     def process(self, url: str) -> ImageOutcome:
         if url in self._by_url:
@@ -294,10 +360,12 @@ class _ImageLocalizer:
         if safe_key and safe_key in self._existing:
             data, ext, mime = self._existing[safe_key]
             return self._write(url, data, ext, mime)
-        if self._remote_attempts >= MAX_REMOTE_IMAGE_CANDIDATES:
+        res = self._prefetched.get(url)
+        if res is None:
             return ImageOutcome(url, "failed", None, "budget_exceeded")
-        self._remote_attempts += 1
-        return self._download(url)
+        if res.status != "saved" or res.data is None or res.ext is None or res.mime is None:
+            return ImageOutcome(url, "failed", None, res.reason or "network_error")
+        return self._write(url, res.data, res.ext, res.mime)
 
     def _save_data_uri(self, uri: str) -> ImageOutcome:
         decoded = _decode_data_uri(uri)
@@ -321,12 +389,6 @@ class _ImageLocalizer:
         except ImageVerifyError as exc:
             return ImageOutcome(uri, "failed", None, exc.reason)
         return self._write(uri, data, ext, canonical_mime)
-
-    def _download(self, url: str) -> ImageOutcome:
-        res = self._session.fetch(url)
-        if res.status != "saved" or res.data is None or res.ext is None or res.mime is None:
-            return ImageOutcome(url, "failed", None, res.reason or "network_error")
-        return self._write(url, res.data, res.ext, res.mime)
 
     def _write(self, url: str, data: bytes, ext: str, mime: str) -> ImageOutcome:
         name = hashlib.sha256(data).hexdigest()[:16] + ext
@@ -354,7 +416,7 @@ def localize_images(
     transport: httpx.BaseTransport | None = None,
     existing_images: Mapping[str, tuple[bytes, str, str]] | None = None,
 ) -> tuple[str, list[ImageOutcome]]:
-    """把 content_md 里的远程图片本地化，返回（重写后的 md，逐图结果）。"""
+    """把 content_md 里的远程图片并行本地化，保持文档序返回（重写后的 md，逐图结果）。"""
     policy = MediaPolicy(
         allowed_mime=WEB_RASTER_MIME,
         referer_for_url=_article_referer_policy(page_url),
@@ -365,33 +427,55 @@ def localize_images(
         total_budget=IMAGE_TOTAL_BUDGET_SECONDS,
         allow_single_frame_gif=True,
     )
+    parts = _MD_CODE_SEGMENT_RE.split(content_md)
+    existing = existing_images or {}
+    remote_urls: list[str] = []
+    seen_remote: set[str] = set()
+
+    def _collect(raw_match: str, _alt: str, raw_url: str, _title: str) -> str:
+        url = raw_url.strip("<>")
+        lowered = url.lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            return raw_match
+        if url in seen_remote:
+            return raw_match
+        safe_key = safe_provenance_url(url)
+        if safe_key and safe_key in existing:
+            return raw_match
+        if len(remote_urls) < MAX_REMOTE_IMAGE_CANDIDATES:
+            seen_remote.add(url)
+            remote_urls.append(url)
+        return raw_match
+
+    for idx in range(0, len(parts), 2):
+        _sub_md_images(parts[idx], _collect)
+
+    prefetched = _fetch_remote_batch(remote_urls, guard=guard, policy=policy, transport=transport)
     outcomes: list[ImageOutcome] = []
-    with SafeMediaSession(guard, policy, transport=transport) as session:
-        localizer = _ImageLocalizer(writer, session, existing_images=existing_images)
+    localizer = _ImageLocalizer(writer, prefetched, existing_images=existing_images)
 
-        def _replace(raw_match: str, alt: str, raw_url: str, title: str) -> str:
-            url = raw_url.strip("<>")
-            lowered = url.lower()
-            if not (
-                lowered.startswith("http://")
-                or lowered.startswith("https://")
-                or lowered.startswith("data:")
-            ):
-                return raw_match
-            outcome = dataclasses.replace(localizer.process(url), ordinal=len(outcomes) + 1)
-            outcomes.append(outcome)
-            title_part = f' "{title}"' if title else ""
-            if outcome.status == "saved" and outcome.path:
-                return f"![{alt}]({outcome.path}{title_part})"
-            if lowered.startswith("data:"):
-                return raw_match
-            safe_url = safe_provenance_url(url)
-            if safe_url:
-                return f"![{alt}]({safe_url}{title_part})"
-            return f"![{alt}](invalid-image-url{title_part})"
+    def _replace(raw_match: str, alt: str, raw_url: str, title: str) -> str:
+        url = raw_url.strip("<>")
+        lowered = url.lower()
+        if not (
+            lowered.startswith("http://")
+            or lowered.startswith("https://")
+            or lowered.startswith("data:")
+        ):
+            return raw_match
+        outcome = dataclasses.replace(localizer.process(url), ordinal=len(outcomes) + 1)
+        outcomes.append(outcome)
+        title_part = f' "{title}"' if title else ""
+        if outcome.status == "saved" and outcome.path:
+            return f"![{alt}]({outcome.path}{title_part})"
+        if lowered.startswith("data:"):
+            return raw_match
+        safe_url = safe_provenance_url(url)
+        if safe_url:
+            return f"![{alt}]({safe_url}{title_part})"
+        return f"![{alt}](invalid-image-url{title_part})"
 
-        parts = _MD_CODE_SEGMENT_RE.split(content_md)
-        for idx in range(0, len(parts), 2):
-            parts[idx] = _sub_md_images(parts[idx], _replace)
-        rewritten = "".join(parts)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _sub_md_images(parts[idx], _replace)
+    rewritten = "".join(parts)
     return rewritten, outcomes

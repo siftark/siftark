@@ -283,6 +283,30 @@ class TestWriteManifest:
             writer.write_manifest(manifest)
         assert not writer.manifest_path.exists()
 
+    def test_manifest_reuses_digest_when_stat_matches_and_rehashes_on_change(
+        self, writer, build_manifest, monkeypatch
+    ):
+        import siftark.objects.writer as writer_mod
+
+        hash_calls: list[str] = []
+        orig_hash = writer_mod.sha256_and_size
+
+        def spy_hash(path):
+            hash_calls.append(str(path))
+            return orig_hash(path)
+
+        monkeypatch.setattr(writer_mod, "sha256_and_size", spy_hash)
+        rec = writer.write_artifact("source_text", "source-text.md", "正文")
+        writer.write_manifest(build_manifest(artifacts=[rec]))
+        assert hash_calls == []  # stat matched recorded write_artifact metadata
+
+        # Mutate the file on disk (different size/mtime/inode): must re-hash and fail mismatch.
+        target = writer.capture_dir / "source-text.md"
+        atomic_write_bytes(target, b"tampered-content")
+        with pytest.raises(ManifestMismatchError):
+            writer.write_manifest(build_manifest(artifacts=[rec]))
+        assert len(hash_calls) == 1
+
 
 class TestResourceLevelManifest:
     """resource 级 manifest 语义：始终描述最新 capture，旧 capture 文件不受影响。"""

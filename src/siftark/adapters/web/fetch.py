@@ -233,7 +233,7 @@ def _make_client(
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-        "Accept-Encoding": "identity",
+        "Accept-Encoding": "gzip, identity",
     }
     if transport is None:
         return make_pinned_client(
@@ -312,39 +312,55 @@ def _content_length(headers: Mapping[str, str]) -> int | None:
 def _read_bounded_compressed(
     response: httpx.Response, max_bytes: int, encoding: str
 ) -> tuple[bytes, bool]:
-    wbits = 16 + zlib.MAX_WBITS if encoding in ("gzip", "x-gzip") else zlib.MAX_WBITS
+    is_gzip = encoding in ("gzip", "x-gzip")
+    wbits = 16 + zlib.MAX_WBITS if is_gzip else zlib.MAX_WBITS
     decompressor = zlib.decompressobj(wbits)
     raw_seen = 0
     out = bytearray()
     truncated = False
+    at_member_boundary = False
+
+    def _feed(data: bytes) -> None:
+        nonlocal decompressor, truncated, at_member_boundary
+        pending = data
+        while pending and not truncated:
+            at_member_boundary = False
+            piece = decompressor.decompress(pending, max_bytes - len(out) + 1)
+            if len(out) + len(piece) > max_bytes:
+                out.extend(piece[: max_bytes - len(out)])
+                truncated = True
+                return
+            out.extend(piece)
+            if decompressor.unconsumed_tail:
+                truncated = True
+                return
+            if is_gzip and decompressor.eof:
+                pending = decompressor.unused_data
+                decompressor = zlib.decompressobj(wbits)
+                at_member_boundary = True
+            else:
+                pending = b""
+
     for chunk in response.iter_raw():
         raw_seen += len(chunk)
         if raw_seen > max_bytes:
             remaining_raw = max_bytes - (raw_seen - len(chunk))
             if remaining_raw > 0:
-                piece = decompressor.decompress(chunk[:remaining_raw], max_bytes - len(out) + 1)
-                if len(out) + len(piece) > max_bytes:
-                    out.extend(piece[: max_bytes - len(out)])
-                else:
-                    out.extend(piece)
+                _feed(chunk[:remaining_raw])
             truncated = True
             break
-        piece = decompressor.decompress(chunk, max_bytes - len(out) + 1)
-        if len(out) + len(piece) > max_bytes:
-            out.extend(piece[: max_bytes - len(out)])
-            truncated = True
+        _feed(chunk)
+        if truncated:
             break
-        out.extend(piece)
-        if decompressor.unconsumed_tail:
-            truncated = True
-            break
-    if not truncated:
+    if not truncated and not at_member_boundary:
         tail = decompressor.flush(max_bytes - len(out) + 1)
         if len(out) + len(tail) > max_bytes:
             out.extend(tail[: max_bytes - len(out)])
             truncated = True
         else:
             out.extend(tail)
+        if is_gzip and not truncated and not decompressor.eof:
+            raise zlib.error("truncated gzip stream")
     return bytes(out), truncated
 
 

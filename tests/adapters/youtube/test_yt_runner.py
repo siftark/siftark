@@ -214,3 +214,28 @@ class TestStderrClassification:
             classify_stderr("video unavailable due to network maintenance".lower())
             == "video_removed"
         )
+
+
+class TestVersionCache:
+    def test_version_cached_per_process_and_invalidated_on_binary_change(
+        self, monkeypatch, tmp_path
+    ):
+        import os
+
+        binary = tmp_path / "yt-dlp"
+        binary.write_text("#!/bin/sh\necho 2026.01.01\n", encoding="utf-8")
+        argv_log, _ = patch_run(monkeypatch, ProcStub(stdout="2026.01.01\n"))
+
+        r1 = YtDlpRunner(ytdlp_bin=str(binary))
+        r2 = YtDlpRunner(ytdlp_bin=str(binary))
+        assert r1.version() == "2026.01.01"
+        assert r2.version() == "2026.01.01"
+        assert len(argv_log) == 1
+
+        # Change mtime/size → cache invalidated automatically.
+        binary.write_text("#!/bin/sh\necho 2026.02.02  # upgraded\n", encoding="utf-8")
+        st = binary.stat()
+        os.utime(binary, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        argv_log2, _ = patch_run(monkeypatch, ProcStub(stdout="2026.02.02\n"))
+        assert YtDlpRunner(ytdlp_bin=str(binary)).version() == "2026.02.02"
+        assert len(argv_log2) == 1

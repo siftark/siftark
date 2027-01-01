@@ -101,6 +101,7 @@ class Workspace:
 
     def close(self) -> None:
         self.reading_index.close()
+        self.service.close_search_connections()
         self.asr_loop.stop()
         self.stages.stop()
         self.agent.shutdown()

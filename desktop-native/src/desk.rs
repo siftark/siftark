@@ -197,6 +197,7 @@ pub struct Desk {
     pub scroll: ScrollHandle,
     pub focus: FocusHandle,
     pub sample: bool,
+    pub image_cache: Entity<crate::image_cache::BoundedLruImageCache>,
     _subscriptions: Vec<Subscription>,
     bridge_task: Option<Task<()>>,
     poll: Option<Task<()>>,
@@ -357,6 +358,7 @@ impl Desk {
             drop(replies);
             None
         };
+        let image_cache = crate::image_cache::BoundedLruImageCache::new(cx);
         let mut s = Self {
             bridge,
             pending: HashMap::new(),
@@ -468,6 +470,7 @@ impl Desk {
             scroll: ScrollHandle::new(),
             focus,
             sample,
+            image_cache,
             _subscriptions: subscriptions,
             bridge_task,
             poll: None,

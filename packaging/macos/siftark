@@ -13,9 +13,6 @@ while [ -L "$self" ]; do
     esac
 done
 resources=$(CDPATH='' cd -P -- "$(dirname -- "$self")/.." && pwd)
-if [ -z "${FASTEMBED_CACHE_PATH:-}" ] && [ -d "$resources/embeddings" ]; then
-    export FASTEMBED_CACHE_PATH="$resources/embeddings"
-fi
 usage="Usage: siftark {version,capabilities,doctor,resources,video,actions,jobs,search,documents,capture,summary,translate,index,mcp,embeddings,reindex} ..."
 case "${1:-}" in
     -h|--help)

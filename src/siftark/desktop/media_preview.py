@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -20,15 +23,28 @@ _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _MAX_AVATAR_BYTES = 2 * 1024 * 1024
 _MAX_AVATAR_DIM = 512
 _MAX_CACHE_ENTRIES = 512
+_THUMB_MAX_EDGE = 720
+_THUMB_QUALITY = 82
+_UNSET = object()
 
 _cache_lock = threading.Lock()
 _avatar_cache: OrderedDict[tuple[str, str], tuple[int, int, str | None]] = OrderedDict()
+_contain_cache: OrderedDict[tuple[str, int, int, str], bool] = OrderedDict()
+_thumb_cache: OrderedDict[tuple[str, str, int, int], str | None] = OrderedDict()
 
 
 def clear_avatar_cache() -> None:
     """Clear the bounded in-process avatar cache (used by tests)."""
     with _cache_lock:
         _avatar_cache.clear()
+
+
+def clear_media_caches() -> None:
+    """Clear bounded in-process avatar, contain, and thumbnail caches (used by tests)."""
+    with _cache_lock:
+        _avatar_cache.clear()
+        _contain_cache.clear()
+        _thumb_cache.clear()
 
 
 def _verify_avatar_file(
@@ -93,6 +109,15 @@ def _verify_avatar_file(
     return resolved
 
 
+def _verify_capture_avatar_rel(root: Path, rid: str, cid: str, rel: str) -> str | None:
+    target = safe_registered_artifact_path(
+        root, rid, cid, rel, require_capture_subtree=True
+    )
+    if target is None:
+        return None
+    return _verify_avatar_file(target, root, ("capture", f"{root}:{rid}/{cid}/{rel}"))
+
+
 def resolve_capture_avatar(
     db: sqlite3.Connection, root: Path, rid: str, cid: str | None
 ) -> str | None:
@@ -104,13 +129,7 @@ def resolve_capture_avatar(
     ).fetchone()
     if not row:
         return None
-    rel = row["path"]
-    target = safe_registered_artifact_path(
-        root, rid, cid, rel, require_capture_subtree=True
-    )
-    if target is None:
-        return None
-    return _verify_avatar_file(target, root, ("capture", f"{root}:{rid}/{cid}/{rel}"))
+    return _verify_capture_avatar_rel(root, rid, cid, row["path"])
 
 
 def resolve_x_avatar(
@@ -121,6 +140,7 @@ def resolve_x_avatar(
     root: Path | None = None,
     rid: str | None = None,
     cid: str | None = None,
+    avatar_rel_path: object = _UNSET,
 ) -> str | None:
     """Resolve an offline X creator avatar: capture-local first, then local vault fallback.
 
@@ -133,7 +153,17 @@ def resolve_x_avatar(
     """
     if sample:
         return None
-    if db is not None and root is not None and rid is not None and cid is not None:
+    if avatar_rel_path is not _UNSET:
+        if (
+            isinstance(avatar_rel_path, str)
+            and root is not None
+            and rid is not None
+            and cid is not None
+        ):
+            local = _verify_capture_avatar_rel(root, rid, cid, avatar_rel_path)
+            if local is not None:
+                return local
+    elif db is not None and root is not None and rid is not None and cid is not None:
         local = resolve_capture_avatar(db, root, rid, cid)
         if local is not None:
             return local
@@ -163,16 +193,123 @@ def _prefers_contain(path: Path, kind: str) -> bool:
     if kind == "screenshot":
         return True
     try:
+        st = path.stat()
+    except OSError:
+        return True
+    cache_key = (str(path), st.st_mtime_ns, st.st_size, kind)
+    with _cache_lock:
+        cached = _contain_cache.get(cache_key)
+        if cached is not None:
+            _contain_cache.move_to_end(cache_key)
+            return cached
+    try:
         from PIL import Image
 
         with Image.open(path) as img:
             w, h = img.size
             if w <= 0 or h <= 0:
-                return True
-            ratio = w / h
-            return ratio > 2.1 or ratio < 0.85
+                prefers = True
+            else:
+                ratio = w / h
+                prefers = ratio > 2.1 or ratio < 0.85
     except Exception:  # noqa: BLE001 — fall back safely to uncropped Contain
-        return True
+        prefers = True
+    with _cache_lock:
+        _contain_cache[cache_key] = prefers
+        _contain_cache.move_to_end(cache_key)
+        while len(_contain_cache) > _MAX_CACHE_ENTRIES:
+            _contain_cache.popitem(last=False)
+    return prefers
+
+
+def _ensure_card_thumbnail(src: Path, root: Path) -> str:
+    """Lazily build and cache a <=720px WEBP thumbnail; fall back cleanly to original."""
+    try:
+        root_resolved = root.resolve()
+        st = src.stat()
+    except OSError:
+        return str(src)
+    digest = hashlib.sha256(
+        f"{src}:{st.st_mtime_ns}:{st.st_size}:{_THUMB_MAX_EDGE}".encode()
+    ).hexdigest()[:24]
+    cache_dir = root_resolved / "cache"
+    thumbs_dir = cache_dir / "thumbs"
+    thumb_path = thumbs_dir / f"{digest}_{_THUMB_MAX_EDGE}.webp"
+    try:
+        if cache_dir.is_symlink() or thumbs_dir.is_symlink() or thumb_path.is_symlink():
+            return str(src)
+        if (
+            cache_dir.exists()
+            or thumbs_dir.exists()
+            or thumb_path.exists()
+        ):
+            reject_symlinked_ancestors(root_resolved, thumb_path)
+        if thumb_path.is_file():
+            thumb_st = thumb_path.stat()
+            if thumb_st.st_size > 0 and thumb_path.is_relative_to(root_resolved):
+                return str(thumb_path)
+    except (OSError, UnsafePathError, ValueError):
+        return str(src)
+
+    cache_key = (str(root_resolved), str(src), st.st_mtime_ns, st.st_size)
+    with _cache_lock:
+        if cache_key in _thumb_cache:
+            _thumb_cache.move_to_end(cache_key)
+            cached = _thumb_cache[cache_key]
+            if cached is None:
+                return str(src)
+
+    tmp_name: str | None = None
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(src) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return str(src)
+            if max(w, h) <= _THUMB_MAX_EDGE:
+                with _cache_lock:
+                    _thumb_cache[cache_key] = None
+                    _thumb_cache.move_to_end(cache_key)
+                    while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
+                        _thumb_cache.popitem(last=False)
+                return str(src)
+            if getattr(img, "is_animated", False):
+                img.seek(0)
+            work = img.copy()
+        with contextlib.suppress(Exception):
+            work = ImageOps.exif_transpose(work)
+        has_alpha = "A" in work.mode or "transparency" in work.info
+        if work.mode not in (("RGBA",) if has_alpha else ("RGB",)):
+            work = work.convert("RGBA" if has_alpha else "RGB")
+        work.thumbnail((_THUMB_MAX_EDGE, _THUMB_MAX_EDGE), Image.Resampling.LANCZOS)
+
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        reject_symlinked_ancestors(root_resolved, thumbs_dir)
+        if thumbs_dir.is_symlink() or not thumbs_dir.is_relative_to(root_resolved):
+            return str(src)
+        if thumb_path.is_symlink():
+            return str(src)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=thumbs_dir, prefix=".tmp-", suffix=".webp"
+        )
+        with os.fdopen(fd, "wb") as fh:
+            work.save(fh, format="WEBP", quality=_THUMB_QUALITY, method=4)
+            fh.flush()
+        os.replace(tmp_name, thumb_path)
+        tmp_name = None
+        result = str(thumb_path)
+        with _cache_lock:
+            _thumb_cache[cache_key] = result
+            _thumb_cache.move_to_end(cache_key)
+            while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
+                _thumb_cache.popitem(last=False)
+        return result
+    except Exception:  # noqa: BLE001 — read-only FS, decode error, or bomb falls back to original
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        return str(src)
 
 
 def resolve_card_media(
@@ -180,6 +317,9 @@ def resolve_card_media(
     root: Path,
     rid: str,
     cid: str | None,
+    *,
+    sample: bool = False,
+    use_thumb: bool = True,
 ) -> tuple[str | None, bool, int]:
     """Return (thumbnail_path, use_contain, image_count) from admitted capture images only."""
     if not cid:
@@ -193,4 +333,9 @@ def resolve_card_media(
         reject_symlinked_ancestors(root.resolve(), first.abs_path)
     except UnsafePathError:
         return None, False, 0
-    return str(first.abs_path), _prefers_contain(first.abs_path, first.kind), len(valid)
+    use_contain = _prefers_contain(first.abs_path, first.kind)
+    if use_thumb and not sample:
+        thumb = _ensure_card_thumbnail(first.abs_path, root)
+    else:
+        thumb = str(first.abs_path)
+    return thumb, use_contain, len(valid)
