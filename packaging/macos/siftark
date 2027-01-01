@@ -1,0 +1,19 @@
+#!/bin/sh
+# Keep the packaged CLI headless, pinned to this application's runtime, and double-allowlisted.
+set -eu
+unset PYTHONHOME PYTHONPATH CLIP_NATIVE_SAMPLE CLIP_NATIVE_SAMPLE_ROOT
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+resources=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+usage="Usage: siftark {version,capabilities,doctor,resources,video,actions,jobs,search,documents,capture,summary,translate,index,mcp,embeddings} ..."
+case "${1:-}" in
+    -h|--help)
+        echo "$usage"
+        exit 0
+        ;;
+    version|capabilities|doctor|resources|video|actions|jobs|search|documents|capture|summary|translate|index|mcp|embeddings) ;;
+    *)
+        echo "$usage" >&2
+        exit 2
+        ;;
+esac
+exec "$resources/runtime/bin/python3" -IB -c 'from siftark.cli.packaged import main; raise SystemExit(main())' "$@"

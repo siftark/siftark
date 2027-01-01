@@ -1,0 +1,88 @@
+{
+  "provenance": "R03 probes（2026-10-06，分析基线 8e5c9e9）冻结副本；线上站点会变，断言只对本目录文件",
+  "source_dir": "docs/verification-assets/project-review-r03-20261006/",
+  "page": {
+    "url": "https://goat.226556.xyz/",
+    "title_frozen": "双 $10 订阅对决 · Command Code GOAT × OpenCode Go · 2026-10-06",
+    "content_views": ["initial", "opencode", "compare"],
+    "dom_note": "dom-initial.html 单文件含全部 9 表 DOM（隐藏表也在）；T05 渲染模块输出形态=该 DOM + 各视图 visible 元数据即可模拟，不必为 opencode/compare 造 DOM"
+  },
+  "frozen_files": {
+    "http-source.html": {
+      "sha256": "0a0086b938026d9f3cecb9feaa6d2077bd26c06d80e1fed3200048402f1c3b0a",
+      "fact": "HTTP 直取 HTML：6 张 0 行空壳表 + cat-tbl 仅 1 行表头 + 2 张静态表（7 行套餐/4 行口径）"
+    },
+    "views/initial.json": {
+      "sha256": "7794376e8c2df1c6dd39e082fdb901bb34bd57354d709ae36f1c024eeee53893",
+      "fact": "默认内容页渲染快照：bodyText 38390 字符、27 headings、9 表"
+    },
+    "views/compare.json": {
+      "sha256": "1c04dbb93af08ca9aa71e5c0027e2cf75b8638beb734e4ce97b4d23bc7e15082",
+      "fact": "对比内容页渲染快照：bodyText 10844 字符"
+    },
+    "views/opencode.json": {
+      "sha256": "3576af490fd9ae965ea0ea856b58b29b68f3d85c2805105f4e87ef14b1f91275",
+      "fact": "OpenCode 内容页渲染快照：bodyText 11741 字符"
+    },
+    "dom-initial.html": {
+      "sha256": "e4dd35935271b722858dbeecad6cd7813ded79f698af3c772fc76ee39b57545e",
+      "fact": "initial 视图渲染 DOM（349657 B），含全部 9 表（oc/cmp 表 display:none 也在）"
+    },
+    "dom-compare.html": {
+      "sha256": "4c31b58d19c5192976fea94da5f41163858a6346a6b64b27ebd01a3861f26327",
+      "fact": "compare 视图渲染 DOM（349638 B）"
+    },
+    "baselines/http-extracted-pre-r03.md": {
+      "sha256": "5b55bf78d60023ad50b48013193f3d93a858c111be6284e71d425d4a63b22d7c",
+      "fact": "R03 前提取器对 HTTP 版的输出（14977 字符，仅附录口径三节）——pre-fix 基线，T04 后预期不再相同"
+    },
+    "baselines/dom-initial-extracted-pre-r03.md": {
+      "sha256": "d4f75ee49c5b6d01b282d8275db7532fcef928380843724594bedf709d6ffaa2",
+      "fact": "R03 前提取器对 initial 渲染 DOM 的输出（19450 字符，只得 2 表）——pre-fix 基线"
+    }
+  },
+  "view_visible_tables": {
+    "initial": [{"id": "", "rows": 7}, {"id": "cat-tbl", "rows": 63}],
+    "opencode": [{"id": "", "rows": 4}, {"id": "oc-plus-tbl", "rows": 30}, {"id": "oc-cat-tbl", "rows": 31}],
+    "compare": [
+      {"id": "cmp-vs-tbl", "rows": 29}, {"id": "cmp-sc-tbl", "rows": 9},
+      {"id": "cmp-ds-tbl", "rows": 6}, {"id": "cmp-ds-win", "rows": 5}
+    ]
+  },
+  "view_term_counts_note": "词级视图断言（只对冻结 JSON 的 bodyText 计数）",
+  "view_term_counts": {
+    "initial": {"Jev": 20, "缓存读": 19, "DeepSeek": 59, "滚动窗口": 3, "Go Plus": 1},
+    "opencode": {"Go Plus": 4, "Muse": 20, "DeepSeek": 31},
+    "compare": {"同价不同账": 1, "Jev": 4, "DeepSeek": 32}
+  },
+  "http_frozen_baseline": {
+    "documents": 4, "indexed_chars": 126, "markdown_chars": 14977,
+    "searches": {"Go Plus": 0, "缓存读": 0, "Jev": 0, "滚动窗口": 0, "DeepSeek": 1, "同价不同账": 0},
+    "search_note": "DeepSeek=1 是正向对照锚点（管道未全坏）；前 5 个零命中=「已保存搜不到」反例",
+    "readability_drops_static_tables": "http_extracted_tables=[] 而 http_tables 有 7 行+4 行两张静态表——T04 最小反例",
+    "coverage_bug": "full_text / coverage_complete=1 / missing=[] 三处一致误报（修复前基线）"
+  },
+  "volatile": {
+    "note": "以下数字随线上页面变化，禁止作为断言常量；live 复测时另记检查时间与当日值",
+    "fields": [
+      "cat-tbl 行数 63（模型上下架会变，附录自记 10-06 当天 63→62）",
+      "价格/额度文本（$70 credits、$0.003/M cache read 等）",
+      "标题中的日期、hero 统计（62/85 models、cache hit ~98%）",
+      "附录逐日变更记录（每天追加）"
+    ]
+  },
+  "stable_assertions": {
+    "V05_http_不得标完整": [
+      "HTTP 路径 capture 的 coverage_complete != 1（质量契约：extract=partial）",
+      "missing_detail 逐表点名：6 张空壳表 id + cat-tbl 仅表头 + 2 张静态表被 readability 丢弃",
+      "静态表恢复后（T04）：7 行套餐表与 4 行口径表进入正文块"
+    ],
+    "V06_渲染三视图": [
+      "三内容页入口可发现（buttons 枚举）并逐视图取得",
+      "各视图 visible 表矩阵的表 id 与行数>0（对冻结 JSON 断言，行数值本身 volatile 只断言 >0 与 id 存在）",
+      "视图专属术语进入可检索文本：同价不同账（仅 compare）、Go Plus（opencode 密集）、缓存读/滚动窗口（initial）",
+      "渲染 DOM 交旧提取器只得 2 表（19450 字符基线）——修复后三视图全部 9 表取得，未取得视图如实列出"
+    ]
+  },
+  "terms_for_retrieval_check": ["缓存读", "Go Plus", "滚动窗口"]
+}

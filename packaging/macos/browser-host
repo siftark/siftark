@@ -1,0 +1,40 @@
+#!/bin/sh
+# The browser starts this helper directly. Do not launch the GUI or use a shell profile.
+set -eu
+unset CLIP_NATIVE_SAMPLE CLIP_NATIVE_SAMPLE_ROOT PYTHONPATH PYTHONHOME
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+resources=$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)
+append_path() {
+    [ -d "$1" ] || return 0
+    case ":${PATH:-}:" in
+        *":$1:"*) ;;
+        *) PATH="${PATH:+$PATH:}$1" ;;
+    esac
+}
+append_path "$resources/runtime/bin"
+if [ -n "${HOME:-}" ]; then
+    append_path "$HOME/.local/bin"
+fi
+append_path "/opt/homebrew/bin"
+append_path "/opt/homebrew/sbin"
+append_path "/usr/local/bin"
+if [ -n "${HOME:-}" ]; then
+    for pybin in "$HOME"/Library/Python/*/bin; do
+        if [ -d "$pybin" ]; then
+            append_path "$pybin"
+        fi
+    done
+fi
+append_path "/usr/bin"
+append_path "/bin"
+append_path "/usr/sbin"
+append_path "/sbin"
+export PATH
+[ "$#" -eq 1 ] || set -- ""
+base="${0##*/}"
+case "$base" in
+    host) ;;
+    *-host) set -- "--client" "${base%-host}" "$@" ;;
+    *) exit 1 ;;
+esac
+exec "$resources/runtime/bin/python3" -IBu -m siftark.desktop.native_host "$@"

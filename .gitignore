@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# uv.lock is committed for reproducible builds
+
+# Local vault / database files
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# macOS and editor state
+.DS_Store
+.worktrees/
+packaging/macos/*.iconset/
+logs/
+
+# Rust native build artifacts
+/desktop-native/target/

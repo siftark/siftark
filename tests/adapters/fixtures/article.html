@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta property="og:title" content="构建本地优先收藏库：动机、架构与第一步">
+<meta name="author" content="张三">
+<meta property="article:published_time" content="2026-09-01T08:00:00+08:00">
+<title>构建本地优先收藏库：动机、架构与第一步 - 某某技术博客</title>
+</head>
+<body>
+<nav><a href="/">首页</a> · <a href="/archive">归档</a> · <a href="/about">关于</a></nav>
+<div id="content">
+<article>
+<h1>构建本地优先收藏库：动机、架构与第一步</h1>
+<p>这是第一段正文，讲述本地优先收藏库的动机与背景。互联网内容正在加速失效：链接腐烂、平台关闭、文章被删改，任何一次外部变动都可能让多年收藏归零。把内容以资料包的形式保存在自己控制的目录里，配上可检索的目录库，是唯一长期可靠的路线。这一段刻意写得足够长，以便可读性算法能够把正文容器正确地识别出来，而不是把导航或者页脚误当作正文。</p>
+<p>第二段讲架构。整体分五层：<strong>政策闸门</strong>负责在网络与模型调用之前做程序化检查，任何敏感操作都必须先过闸门而不是依赖执行者的自觉；<em>身份解析</em>负责把用户粘贴的链接规范化成稳定身份，短链先展开、追踪参数剥除；任务队列负责状态推进与断点恢复；资料包写入器负责原子落盘与完整性终检；最后是适配器层，把前四层串成端到端管道。更多背景可以参考<a href="https://blog.example.com/wiki/clip-design">设计笔记</a>。</p>
+<p>第三段列出本期的三个要点，每个要点都对应一条铁律，违反任何一条都会导致交付无效：</p>
+<ul>
+<li>第一点：视频语音识别与视觉理解必须获得用户明示授权，闸门强制执行，不是约定俗成。</li>
+<li>第二点：文件资源默认只登记不下载，凭证只从指定的私密目录读取，永不写进日志与导出物。</li>
+<li>第三点：失败必须如实上报，禁止把验证码页当成正文，禁止把半成品包装成完整资料包。</li>
+</ul>
+<p>第四段用一张表格汇总各模块的规模与状态，供后续查阅与对照使用。表格本身也承担结构保留的验证职责：标题行、数据行、单元格文本都要在转换后的全文里完整保留下来，不能在提取阶段被当作噪音清理掉。</p>
+<table>
+<tr><th>模块名称</th><th>规模标注</th><th>当前状态说明</th></tr>
+<tr><td>policy 政策引擎</td><td>M 中等规模</td><td>已完成并通过全部离线测试门禁</td></tr>
+<tr><td>catalog 目录库</td><td>M 中等规模</td><td>已完成并通过全部离线测试门禁</td></tr>
+<tr><td>adapters 网页适配器</td><td>L 大规模</td><td>正在实现当中即将完成开发工作</td></tr>
+<tr><td>objects 资料包</td><td>M 中等规模</td><td>已完成并通过全部离线测试门禁</td></tr>
+</table>
+<p>第五段展示代码块的处理方式。下面这段示例代码会以围栏代码块的形式出现在全文归档里，缩进与换行必须逐字保留：</p>
+<pre><code class="language-python">def capture(url: str) -> str:
+    """把一个链接变成一个资料包。"""
+    guard.check_url(url, "fetch_external")
+    return fetch(url).html</code></pre>
+<p>第六段配图说明。下面两张插图分别示意管道结构与资料包目录布局，图片会被下载到本地资料包里，正文里的地址会被重写为相对路径：</p>
+<p><img src="https://cdn.example.com/img/pipeline-diagram.png" alt="管道结构示意图"></p>
+<p><img src="https://cdn.example.com/img/package-layout.png" alt="资料包目录布局图"></p>
+<p>最后一段讲嵌入媒体的处理原则。文章里嵌入的视频属于二级子资源，本期只标注不处理，例如下面这个嵌入播放器只会留下一条占位注释：</p>
+<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ" width="560" height="315" title="架构讲解视频"></iframe>
+<p>收尾：本文到此结束，感谢阅读，欢迎通过归档页找到过往内容。</p>
+</article>
+</div>
+<footer>© 某某技术博客 · RSS · 全部内容仅用于演示</footer>
+</body>
+</html>

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>纸燕 · 浏览器剪藏</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header>
+    <img src="icons/48.png" width="23" height="23" alt="">
+    <h1>纸燕</h1><span class="divider">/</span><span>浏览器剪藏</span>
+    <span id="connection" role="status">连接中</span>
+  </header>
+  <main>
+    <p id="setup" hidden>还没连上本机纸燕。请在纸燕的「浏览器剪藏」中连接当前浏览器，待收内容会留在本机。</p>
+    <section id="editor">
+      <div id="domain" dir="auto"></div>
+      <h2 id="title" dir="auto">读取当前页面…</h2>
+      <form id="clip" hidden>
+        <div class="modes" role="group" aria-label="剪藏方式" id="modes"></div>
+        <p id="hint"></p>
+        <div class="fields">
+          <textarea id="note" maxlength="2000" rows="2" placeholder="写点想法…" aria-label="个人备注"></textarea>
+          <div class="tag-row">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4a1 1 0 0 1 1-1h8l9 9-9 9-9-9z"/><circle cx="8" cy="8" r="1"/></svg>
+            <input type="text" id="tags" maxlength="204" placeholder="添加标签，用逗号隔开" aria-label="标签">
+          </div>
+        </div>
+        <button type="submit" id="save" class="primary">
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-5z"/></svg>
+          收进纸燕
+        </button>
+      </form>
+    </section>
+    <section id="importer" hidden>
+      <h2>补收 X 书签</h2>
+      <p>只列出当前页面里已加载的书签，每批最多 20 条。</p>
+      <div id="posts"></div>
+      <div class="split"><button type="button" id="all">取消全选</button>
+        <button type="button" class="primary" id="import">补收所选</button></div>
+    </section>
+    <p id="local" role="alert" hidden></p>
+    <section class="auto">
+      <div class="split">
+        <label for="sync">自动收录 X 书签</label>
+        <a id="visit" href="https://x.com/i/bookmarks" target="_blank" rel="noopener noreferrer">去书签页 ↗</a>
+        <input id="sync" type="checkbox" role="switch" disabled>
+      </div>
+      <label id="way" class="split" hidden>书签内容
+        <select id="method" disabled>
+          <option value="public">链接和公开文字</option>
+          <option value="visible">链接和页面可见文字</option>
+          <option value="rich">完整帖子（含引用、配图与回复）</option>
+        </select>
+      </label>
+      <label id="catch-row" hidden>
+        <input type="checkbox" id="catch-up" disabled>
+        打开 X 书签页时自动补收前 20 条（完整帖子模式下打开已收藏详情页也会补充）
+      </label>
+      <p id="sync-info">在此浏览器点书签后，纸燕会保存链接并尝试获取公开文字。取消书签会保留本地收藏。</p>
+      <button type="button" id="scan" hidden>补收当前页的书签</button>
+    </section>
+  </main>
+  <footer>
+    <div class="split"><span id="status" role="status" aria-live="polite">保存到本机 · 不自动调用 AI</span>
+      <button type="button" id="retry" hidden>重试</button></div>
+    <p id="progress" hidden></p>
+  </footer>
+</body>
+</html>

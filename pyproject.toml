@@ -1,0 +1,50 @@
+[project]
+name = "siftark"
+version = "0.1.0"
+description = "Local-first native AI knowledge vault and MCP memory for your clips"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastembed>=0.8.1",
+    "httpx>=0.27",
+    "jsonschema>=4.23",
+    "mcp>=1.2",
+    "pillow==12.3.0",
+    "pydantic-ai-harness==0.54.0",
+    "pydantic-ai-slim==2.54.0",
+    "readability-lxml>=0.9",
+    "sqlite-vec>=0.1.9",
+]
+
+[project.scripts]
+siftark = "siftark.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/siftark"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+    "live: Real network / external service tests, opt-in only (pytest -m live)",
+]
+addopts = ["-m", "not live"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]

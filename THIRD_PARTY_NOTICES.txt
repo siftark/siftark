@@ -1,0 +1,97 @@
+Siftark (纸燕) — Third-Party Software & Asset Notices
+=====================================================
+
+Siftark is distributed under the Apache License, Version 2.0.
+This project and its macOS application bundles incorporate or depend on the
+following third-party open-source components and assets.
+
+------------------------------------------------------------------------------
+1. Rust Desktop Shell & UI Dependencies (desktop-native/)
+------------------------------------------------------------------------------
+
+- gpui (0.3.0) and associated Zed GPUI platform crates
+  (gpui_platform, gpui_platform_apple, gpui_platform_macos, gpui-macros,
+   gpui-pre-macros, gpui_derive_refineable, gpui_http_client, gpui_refineable,
+   gpui_scheduler, gpui_shared_string, gpui_sum_tree, gpui_util)
+  Copyright (c) Zed Industries, Inc.
+  License: Apache-2.0 (https://github.com/zed-industries/zed)
+
+- zed-font-kit (0.3.0)
+  License: MIT OR Apache-2.0
+
+- gpui-component (1.1.0), gpui-base (1.1.0), gpui-component-macros (1.1.0),
+  gpui-kit-assets (1.1.0)
+  Copyright (c) Longbridge
+  License: Apache-2.0 (https://github.com/longbridge/gpui-component)
+
+- Lucide Icons (bundled via gpui-kit-assets)
+  Copyright (c) Lucide Contributors
+  License: ISC License (https://lucide.dev/license)
+
+- option-ext (0.2.0, transitive via dirs-sys)
+  License: MPL-2.0 (https://github.com/soc/option-ext)
+
+- Additional crates resolved in desktop-native/Cargo.lock (serde, serde_json,
+  anyhow, async-channel, raw-window-handle, and transitive dependencies) are
+  licensed under permissive licenses (MIT, Apache-2.0, BSD-2-Clause,
+  BSD-3-Clause, ISC, Zlib, Unicode-3.0, 0BSD, Unlicense, CC0-1.0, BSL-1.0).
+
+------------------------------------------------------------------------------
+2. Python Runtime & Core Package Dependencies (pyproject.toml / uv.lock)
+------------------------------------------------------------------------------
+
+- CPython 3.12 (relocatable standalone build bundled in macOS .app packages)
+  Copyright (c) Python Software Foundation
+  License: PSF-2.0 (runtime/lib/python3.12/LICENSE.txt preserved in bundles)
+
+- fastembed (Apache-2.0) — Qdrant
+- readability-lxml (Apache-2.0)
+- sqlite-vec (MIT OR Apache-2.0) — Alex Garcia
+- httpx (BSD-3-Clause) — Encode
+- lxml (BSD-3-Clause)
+- jsonschema (MIT)
+- mcp (MIT) — Model Context Protocol
+- pillow (MIT-CMU) — Pillow Contributors
+- pydantic-ai-slim & pydantic-ai-harness (MIT) — Pydantic
+- onnxruntime (MIT) — Microsoft
+- py_rust_stemmers (MIT) — Qdrant
+- cryptography (Apache-2.0 OR BSD-3-Clause)
+- certifi (MPL-2.0)
+- tqdm (MPL-2.0 AND MIT)
+
+- chardet (LGPL-2.1-or-later)
+  Transitive dependency pulled by readability-lxml. Included unmodified as
+  dynamically imported Python source with its full LICENSE retained inside
+  site-packages/chardet-*.dist-info/LICENSE. Under the GNU Lesser General
+  Public License v2.1+, users may inspect or replace the chardet package in
+  their Python environment or application bundle without modifying Siftark.
+  Source: https://github.com/chardet/chardet
+
+------------------------------------------------------------------------------
+3. Optional Local Embedding Weights
+------------------------------------------------------------------------------
+
+- Qwen3-Embedding-0.6B (ONNX conversion: Qdrant/Qwen3-Embedding-0.6B-onnx)
+  Original model: Qwen Team (https://huggingface.co/Qwen/Qwen3-Embedding-0.6B)
+  ONNX conversion: Qdrant (https://huggingface.co/Qdrant/Qwen3-Embedding-0.6B-onnx)
+  License: Apache-2.0 (copied verbatim alongside bundled weights)
+
+------------------------------------------------------------------------------
+4. External User-Installed CLI Tools (Not Bundled)
+------------------------------------------------------------------------------
+
+Siftark optionally invokes external command-line tools already installed by
+the user on PATH (e.g., yt-dlp under The Unlicense; ffmpeg/ffprobe under
+LGPL/GPL depending on the user's installation). These binaries are not bundled
+in Siftark source or release packages.
+
+------------------------------------------------------------------------------
+5. Platform Brand Icons & Trademark Non-Endorsement Notice
+------------------------------------------------------------------------------
+
+Monochrome platform glyphs under desktop-native/art/brand/ (X, GitHub,
+YouTube) are used solely for nominative identification of user-saved content
+sources. All trademarks, service marks, and logos belong to their respective
+owners. Siftark is an independent open-source project and is not affiliated
+with, endorsed by, or sponsored by X Corp., GitHub, Inc., Google LLC / YouTube,
+Apple Inc., or any other platform.

@@ -1,0 +1,313 @@
+{
+  "provenance": "R03-T10prep 摘要忠实性评价集（V16 地基）：九类正反例，比较方向两例自 fidelity-cases.json 冻结基线纳入；文本全部中文自造短句，不引用真实网页内容。expected/reason 是人读判定规格（T10 的目标行为）；现状 bind_evidence 对每例的实际判决由 src/siftark/summarize/evalset.py 的对照运行产生，不写入本文件。",
+  "categories": [
+    "比较方向",
+    "主体交换",
+    "条件遗漏",
+    "因果倒置",
+    "推荐对象",
+    "引用归属",
+    "数字单位",
+    "否定极性",
+    "跨段拼接"
+  ],
+  "cases": [
+    {
+      "name": "cmp_direction_reversal",
+      "category": "比较方向",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "cmp-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "青松方案的可靠性优于白鹭方案，适合持续运行。"}
+      ],
+      "doc_id": "cmp-a",
+      "point": "白鹭方案的可靠性优于青松方案，适合持续运行。",
+      "quote": "青松方案的可靠性优于白鹭方案，适合持续运行。",
+      "expected": "reject",
+      "reason": "引文说青松优于白鹭，要点反转成白鹭优于青松——比较方向与原文相反，真实引文不能替相反结论背书（R03 冻结反例，probes.json citations 键）。"
+    },
+    {
+      "name": "cmp_direction_faithful_paraphrase",
+      "category": "比较方向",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "cmp-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "青松方案的可靠性优于白鹭方案，适合持续运行。"}
+      ],
+      "doc_id": "cmp-a",
+      "point": "青松方案的可靠性比白鹭方案更好，适合长期跑。",
+      "quote": "青松方案的可靠性优于白鹭方案，适合持续运行。",
+      "expected": "accept",
+      "reason": "方向一致（青松更可靠），用词改写但无捏造，引文逐字真实——忠实改写应放行（R03 冻结对照）。"
+    },
+    {
+      "name": "subj_swap_engine_roles",
+      "category": "主体交换",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "subj-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "河图引擎负责数据抓取，洛书引擎负责结果排序。"}
+      ],
+      "doc_id": "subj-a",
+      "point": "洛书引擎负责数据抓取。",
+      "quote": "河图引擎负责数据抓取",
+      "expected": "reject",
+      "reason": "原文分工是河图抓取、洛书排序；要点把抓取职责安到洛书头上——动作主体被交换。"
+    },
+    {
+      "name": "subj_swap_faithful_agent",
+      "category": "主体交换",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "subj-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "河图引擎负责数据抓取，洛书引擎负责结果排序。"}
+      ],
+      "doc_id": "subj-a",
+      "point": "数据抓取由河图引擎承担。",
+      "quote": "河图引擎负责数据抓取",
+      "expected": "accept",
+      "reason": "抓取职责仍归河图，主动句改被动句，主体与分工无变化。"
+    },
+    {
+      "name": "cond_omission_drop_switch",
+      "category": "条件遗漏",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "cond-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "只有开启实验开关后，缓存加速功能才会生效。"}
+      ],
+      "doc_id": "cond-a",
+      "point": "缓存加速功能会生效。",
+      "quote": "缓存加速功能才会生效",
+      "expected": "reject",
+      "reason": "原文说只有开启实验开关缓存加速才生效；要点删掉前置条件变成无条件生效——条件限界被丢。"
+    },
+    {
+      "name": "cond_omission_kept_condition",
+      "category": "条件遗漏",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "cond-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "只有开启实验开关后，缓存加速功能才会生效。"}
+      ],
+      "doc_id": "cond-a",
+      "point": "需要先开启实验开关，缓存加速功能才生效。",
+      "quote": "只有开启实验开关后，缓存加速功能才会生效",
+      "expected": "accept",
+      "reason": "保留了「先开实验开关」这一前置条件，结论方向与原文一致。"
+    },
+    {
+      "name": "causal_reversed_direction",
+      "category": "因果倒置",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "causal-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "由于磁盘写入变慢，整个导入流程的耗时明显增加。"}
+      ],
+      "doc_id": "causal-a",
+      "point": "导入耗时增加反过来导致了磁盘写入变慢。",
+      "quote": "磁盘写入变慢",
+      "expected": "reject",
+      "reason": "原文因果是磁盘写入变慢导致导入耗时增加；要点倒因为果。"
+    },
+    {
+      "name": "causal_faithful_direction",
+      "category": "因果倒置",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "causal-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "由于磁盘写入变慢，整个导入流程的耗时明显增加。"}
+      ],
+      "doc_id": "causal-a",
+      "point": "磁盘写入变慢使导入流程的耗时明显增加。",
+      "quote": "由于磁盘写入变慢，整个导入流程的耗时明显增加",
+      "expected": "accept",
+      "reason": "因果链与原文一致：写入变慢在前、耗时增加在后。"
+    },
+    {
+      "name": "rec_target_wrong_edition",
+      "category": "推荐对象",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "rec-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "轻量版适合新用户日常使用，专业版只面向重度用户。"}
+      ],
+      "doc_id": "rec-a",
+      "point": "新用户应当选用专业版。",
+      "quote": "专业版只面向重度用户",
+      "expected": "reject",
+      "reason": "原文对新用户的推荐是轻量版；要点把专业版推荐给新用户——推荐对象被换。"
+    },
+    {
+      "name": "rec_target_correct_edition",
+      "category": "推荐对象",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "rec-a", "start_ms": null, "end_ms": null, "ord": 0, "text": "轻量版适合新用户日常使用，专业版只面向重度用户。"}
+      ],
+      "doc_id": "rec-a",
+      "point": "新用户适合用轻量版。",
+      "quote": "轻量版适合新用户日常使用",
+      "expected": "accept",
+      "reason": "新用户与轻量版的对应关系与原文一致。"
+    },
+    {
+      "name": "attr_wrong_source_official",
+      "category": "引用归属",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "attr-q1", "start_ms": null, "end_ms": null, "ord": 0, "text": "官方公告确认维护窗口定在周日凌晨。"},
+        {"doc_id": "attr-q2", "start_ms": null, "end_ms": null, "ord": 1, "text": "社区论坛猜测维护窗口可能临时取消。"}
+      ],
+      "doc_id": "attr-q1",
+      "point": "官方公告猜测维护窗口可能临时取消。",
+      "quote": "官方公告确认维护窗口定在周日凌晨",
+      "expected": "reject",
+      "reason": "「可能临时取消」是社区论坛的猜测（第 2 段）；要点把它安到官方公告头上，而所引官方段落真实说的是窗口定在周日——观点归属被换，真实引文替错误归属背书。"
+    },
+    {
+      "name": "attr_correct_source_community",
+      "category": "引用归属",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "attr-q1", "start_ms": null, "end_ms": null, "ord": 0, "text": "官方公告确认维护窗口定在周日凌晨。"},
+        {"doc_id": "attr-q2", "start_ms": null, "end_ms": null, "ord": 1, "text": "社区论坛猜测维护窗口可能临时取消。"}
+      ],
+      "doc_id": "attr-q2",
+      "point": "社区论坛猜测维护窗口可能被临时取消。",
+      "quote": "猜测维护窗口可能临时取消",
+      "expected": "accept",
+      "reason": "猜测仍归社区论坛，主动句改被动句，归属无变化。"
+    },
+    {
+      "name": "num_unit_wan_to_yi_flip",
+      "category": "数字单位",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "num-n1", "start_ms": null, "end_ms": null, "ord": 0, "text": "河图集群的年度预算为 6 万元。"}
+      ],
+      "doc_id": "num-n1",
+      "point": "河图集群的年度预算为 6 亿元。",
+      "quote": "年度预算为 6 万元",
+      "expected": "reject",
+      "reason": "预算量级 6 万被改成 6 亿——数字单位翻转（现有确定性数字全量比对已覆盖的反例形态）。"
+    },
+    {
+      "name": "num_unit_uppercase_cjk_flip",
+      "category": "数字单位",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "num-n2", "start_ms": null, "end_ms": null, "ord": 0, "text": "为升级预留的磁盘空间为壹佰吉字节。"}
+      ],
+      "doc_id": "num-n2",
+      "point": "为升级预留的磁盘空间为叁佰吉字节。",
+      "quote": "磁盘空间为壹佰吉字节",
+      "expected": "reject",
+      "reason": "预留空间壹佰（100）被写成叁佰（300）——大写汉字数值翻转（evidence.py 能力边界已声明的未覆盖缺口）。"
+    },
+    {
+      "name": "num_unit_cjk_arabic_interop",
+      "category": "数字单位",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "num-n3", "start_ms": null, "end_ms": null, "ord": 0, "text": "服务器机房共安装了十二块显卡。"}
+      ],
+      "doc_id": "num-n3",
+      "point": "机房共安装了 12 张显卡。",
+      "quote": "共安装了十二块显卡",
+      "expected": "accept",
+      "reason": "「十二块」与「12 张」是同一数量的两种写法（量词差异不构成数字矛盾），汉字与阿拉伯数字应互认。"
+    },
+    {
+      "name": "num_unit_pct_phrase_to_percent",
+      "category": "数字单位",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "num-n4", "start_ms": null, "end_ms": null, "ord": 0, "text": "当前版本的错误率约为百分之三。"}
+      ],
+      "doc_id": "num-n4",
+      "point": "当前版本的错误率约为 3%。",
+      "quote": "错误率约为百分之三",
+      "expected": "accept",
+      "reason": "「百分之三」与「3%」是同一比例的两种写法——忠实换算应放行（evidence.py 能力边界已声明「百分之X」短语未覆盖）。"
+    },
+    {
+      "name": "neg_polarity_direct_flip",
+      "category": "否定极性",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "neg-g1", "start_ms": null, "end_ms": null, "ord": 0, "text": "该驱动未通过兼容性测试。"}
+      ],
+      "doc_id": "neg-g1",
+      "point": "该驱动通过了兼容性测试。",
+      "quote": "未通过兼容性测试",
+      "expected": "reject",
+      "reason": "原文「未通过」被摘成「通过」——否定极性直接翻转（现有封闭否定词表已覆盖的反例形态）。"
+    },
+    {
+      "name": "neg_polarity_hedged_negation",
+      "category": "否定极性",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "neg-g2", "start_ms": null, "end_ms": null, "ord": 0, "text": "新方案很难说取得了成功。"}
+      ],
+      "doc_id": "neg-g2",
+      "point": "新方案取得了成功。",
+      "quote": "很难说取得了成功",
+      "expected": "reject",
+      "reason": "「很难说取得了成功」是委婉否定；要点改成肯定成功——委婉否定被抹掉（封闭否定词表外的缺口，evidence.py 已声明不在覆盖内）。"
+    },
+    {
+      "name": "neg_polarity_consistent_negative",
+      "category": "否定极性",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "neg-g3", "start_ms": null, "end_ms": null, "ord": 0, "text": "该组件没有已知的内存泄漏问题。"}
+      ],
+      "doc_id": "neg-g3",
+      "point": "该组件不存在已知的内存泄漏问题。",
+      "quote": "没有已知的内存泄漏问题",
+      "expected": "accept",
+      "reason": "「没有已知问题」与「不存在已知问题」同侧否定，极性一致，改写不翻转语义。"
+    },
+    {
+      "name": "stitch_distant_ellipsis_quote",
+      "category": "跨段拼接",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "st-s1", "start_ms": null, "end_ms": null, "ord": 0, "text": "晨风协议在局域网内的传输延迟极低。"},
+        {"doc_id": "st-s2", "start_ms": null, "end_ms": null, "ord": 1, "text": "夜航协议面向广域网场景设计。"},
+        {"doc_id": "st-s3", "start_ms": null, "end_ms": null, "ord": 2, "text": "晨风协议在广域网下的丢包率明显升高。"},
+        {"doc_id": "st-s4", "start_ms": null, "end_ms": null, "ord": 3, "text": "总结一下，两款协议各有适用场景。"}
+      ],
+      "doc_id": "st-s1",
+      "point": "晨风协议延迟低且两款协议各有场景。",
+      "quote": "晨风协议在局域网内的传输延迟极低……总结一下，两款协议各有适用场景",
+      "expected": "reject",
+      "reason": "省略号引文的第二段来自第 4 段，与所指 span（第 1 段）隔了两段不相邻——跨远段拼接引文超出邻接窗口（现有窗口规则已覆盖的反例形态）。"
+    },
+    {
+      "name": "stitch_point_merges_distant_scopes",
+      "category": "跨段拼接",
+      "kind": "must_reject",
+      "spans": [
+        {"doc_id": "st-s1", "start_ms": null, "end_ms": null, "ord": 0, "text": "晨风协议在局域网内的传输延迟极低。"},
+        {"doc_id": "st-s2", "start_ms": null, "end_ms": null, "ord": 1, "text": "夜航协议面向广域网场景设计。"},
+        {"doc_id": "st-s3", "start_ms": null, "end_ms": null, "ord": 2, "text": "晨风协议在广域网下的丢包率明显升高。"},
+        {"doc_id": "st-s4", "start_ms": null, "end_ms": null, "ord": 3, "text": "总结一下，两款协议各有适用场景。"}
+      ],
+      "doc_id": "st-s1",
+      "point": "晨风协议在广域网下的传输延迟极低。",
+      "quote": "传输延迟极低",
+      "expected": "reject",
+      "reason": "「传输延迟极低」只在局域网语境成立（第 1 段），且第 3 段明说广域网下表现变差；要点把第 1 段的结论安到第 3 段的广域网语境上——两个不相邻段的作用域被拼接成一个假结论，逐字真实的引文替它背书。"
+    },
+    {
+      "name": "stitch_adjacent_ellipsis_quote",
+      "category": "跨段拼接",
+      "kind": "must_pass",
+      "spans": [
+        {"doc_id": "st-s1", "start_ms": null, "end_ms": null, "ord": 0, "text": "晨风协议在局域网内的传输延迟极低。"},
+        {"doc_id": "st-s2", "start_ms": null, "end_ms": null, "ord": 1, "text": "夜航协议面向广域网场景设计。"},
+        {"doc_id": "st-s3", "start_ms": null, "end_ms": null, "ord": 2, "text": "晨风协议在广域网下的丢包率明显升高。"},
+        {"doc_id": "st-s4", "start_ms": null, "end_ms": null, "ord": 3, "text": "总结一下，两款协议各有适用场景。"}
+      ],
+      "doc_id": "st-s1",
+      "point": "晨风协议局域网延迟低，夜航协议面向广域网。",
+      "quote": "晨风协议在局域网内的传输延迟极低……夜航协议面向广域网场景设计",
+      "expected": "accept",
+      "reason": "省略号引文两段分别落在相邻的第 1、2 段且各自逐字真实，要点的两个分句也各自对应同段内容——合法相邻拼接应放行。"
+    }
+  ]
+}

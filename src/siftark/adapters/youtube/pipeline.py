@@ -1,0 +1,579 @@
+r"""YouTube capture 编排器（任务卡 R02-S01）：yt-dlp 元信息 + 平台字幕 → 资料包。
+
+对照 adapters/bilibili/pipeline.py 的编排模式（幂等重入 / 半成品纪律 / 单事务
+catalog 登记），主线::
+
+    queued → probing → (dump-single-json → 属性判定 → 字幕下载 → 资料包落盘
+    → catalog 登记) → metadata_saved → content_saved → completed
+
+单条限制（任务卡「限制单条」）：native_id 必须是 11 字符视频号；播放列表
+token（identity 层把纯 list URL 解析为平台 native_id）→ needs_client
+如实挡（next_action 提示打开具体视频页，见 PLAYLIST_NEEDS_VIDEO_ACTION）。
+``watch?v=X&list=Y`` 形态 identity 层已按视频号定身份 + ``--no-playlist``
+双重保证只取当前视频。
+
+失败映射（runner 的脱敏 reason → 状态/last_error；类别全部在
+jobs.states.ERROR_CATEGORIES 内）：
+
+=====================  ==========================  ==================
+reason                 落点                          last_error
+=====================  ==========================  ==================
+private_video          unavailable                  upstream_gone
+video_removed          unavailable                  upstream_gone
+geo_blocked            unavailable                  cdn_refused
+age_restricted         unavailable                  policy_refused
+rate_limited           retryable_failure             rate_limited
+network_error          retryable_failure             network_error
+ytdlp_missing          unavailable                  internal_error
+ytdlp_failed           retryable_failure             internal_error
+subtitle_not_found\*   retryable_failure             internal_error
+=====================  ==========================  ==================
+
+\* 下载阶段：探测到轨但产物缺失，可能是轨道列表过期——重试有修复可能。
+
+不绕过访问权限（铁律）：私有/删除/区域 → unavailable 如实挡；年龄验证
+墙 → unavailable/policy_refused（本适配器零凭证——不注入登录态、不碰
+cookie，无从绕过也不尝试）。直播/首播（live 标记）→ unavailable
+（直播没有稳定的可获取字幕轨）。
+
+无字幕轨 → **awaiting_deep_read**（与 bilibili 同款 D4 语义：无字幕视频
+默认停等待深读授权，禁止自动降级语音转写；本管道不含任何语音转写调用
+路径，测试 grep 断言为程序化证据）。资料包只落 metadata
+（coverage.mode=metadata_only，missing=["subtitle"]）。
+
+已知边界（如实记录，不包装）：本卡不含媒体下载管道——无字幕视频停在
+awaiting_deep_read 后，approve 深读会因无本地媒体如实落 needs_file
+（深读媒体补取当前只接 bilibili，等后续卡扩平台）。
+
+凭证纪律：YouTube 公开内容零凭证（任务卡拍板）——本管道不接受任何
+secrets 引用，access_state 恒 public。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import sqlite3
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from siftark.adapters.capture import (
+    CaptureOutcome,
+    capture_timestamp,
+    completed_capture,
+    record_capture_failure,
+)
+from siftark.adapters.video_catalog import register_video_capture
+from siftark.adapters.video_completeness import check as check_coverage
+from siftark.adapters.video_cover import download_video_cover
+from siftark.adapters.youtube.extract import (
+    YtProbe,
+    is_video_id,
+    parse_dump_json,
+    select_subtitle_track,
+    watch_url,
+)
+from siftark.adapters.youtube.runner import YtDlpCallError, YtDlpRunner
+from siftark.adapters.youtube.subtitles import (
+    SubtitleFormatError,
+    parse_cues,
+    read_payload,
+    to_readable_markdown,
+)
+from siftark.jobs import IllegalTransition, JobNotFound, JobState
+from siftark.jobs.queue import JobQueue
+from siftark.jobs.ulid import new_ulid
+from siftark.objects.manifest import ManifestInvalid, manifest_permissions
+from siftark.objects.writer import CaptureIntegrityError, CaptureWriter
+from siftark.policy.engine import Policy
+from siftark.policy.network import NetworkGuard
+
+__all__ = [
+    "ADAPTER_NAME",
+    "COVERAGE_METADATA_ONLY",
+    "COVERAGE_PLATFORM_SUBTITLE",
+    "METHOD_BY_SUBTITLE_KIND",
+    "PLAYLIST_NEEDS_VIDEO_ACTION",
+    "capture_youtube_video",
+]
+
+#: provenance.adapter / captures.adapter 取值
+ADAPTER_NAME = "youtube"
+
+#: coverage.mode 取值（manifest schema §3.2 既有枚举）
+COVERAGE_PLATFORM_SUBTITLE = "platform_subtitle"
+COVERAGE_METADATA_ONLY = "metadata_only"
+
+#: 字幕属性 → provenance.method 编码（决策同 bilibili：method 编码属性，不加字段）
+METHOD_BY_SUBTITLE_KIND: dict[str, str] = {
+    "manual": "platform_subtitle_manual",
+    "auto_generated": "platform_subtitle_auto",
+    "machine_translated": "platform_subtitle_translated",
+}
+
+#: 字幕属性 → documents.origin（契约 §2.2；T16 同 bilibili）
+ORIGIN_BY_SUBTITLE_KIND: dict[str, str] = {
+    "manual": "manual_subtitle",
+    "auto_generated": "ai_subtitle",
+    "machine_translated": "ai_subtitle",
+}
+
+#: 播放列表资源 needs_client 时给用户的下一步文案（只描述动作，零凭证字样）
+PLAYLIST_NEEDS_VIDEO_ACTION = (
+    "YouTube 仅支持单条视频获取：请打开具体视频页"
+    "（watch?v= 或 youtu.be/<id>）后提交该视频链接"
+)
+
+#: runner reason → (状态, 脱敏类别)；探测与下载阶段共用（类别集不重叠）
+_LANDINGS: dict[str, tuple[JobState, str]] = {
+    "private_video": (JobState.UNAVAILABLE, "upstream_gone"),
+    "video_removed": (JobState.UNAVAILABLE, "upstream_gone"),
+    "geo_blocked": (JobState.UNAVAILABLE, "cdn_refused"),
+    "age_restricted": (JobState.UNAVAILABLE, "policy_refused"),
+    "rate_limited": (JobState.RETRYABLE_FAILURE, "rate_limited"),
+    "network_error": (JobState.RETRYABLE_FAILURE, "network_error"),
+    "ytdlp_missing": (JobState.UNAVAILABLE, "internal_error"),
+    "ytdlp_failed": (JobState.RETRYABLE_FAILURE, "internal_error"),
+    "subtitle_not_found": (JobState.RETRYABLE_FAILURE, "internal_error"),
+}
+
+
+def _adapter_revision(runner: YtDlpRunner) -> str:
+    """runner 报告的 yt-dlp 实际版本 → provenance.adapter_revision。"""
+    try:
+        return f"yt-dlp {runner.version()}"
+    except YtDlpCallError:
+        return "yt-dlp (version_probe_failed)"
+
+
+# ---------------------------------------------------------------------------
+# manifest 组装与 catalog 登记（单事务：captures + artifacts + 回填 + jobs）
+# ---------------------------------------------------------------------------
+
+
+def _build_manifest(
+    *,
+    resource_id: str,
+    capture_id: str,
+    submitted_url: str,
+    resolved_page_url: str,
+    native_id: str,
+    captured_at: str,
+    adapter_revision: str,
+    method: str,
+    coverage_mode: str,
+    coverage_complete: bool,
+    missing: list[str],
+    permissions_json: str,
+    writer: CaptureWriter,
+) -> dict[str, Any]:
+    """§3.2 manifest。published_at=None：上游 upload_date 无时区，不虚构
+    （bilibili 同口径）；access_state 恒 public（零凭证适配器）。"""
+    return {
+        "schema_version": 1,
+        "resource_id": resource_id,
+        "capture_id": capture_id,
+        "submitted_url": submitted_url,
+        "resolved_page_url": resolved_page_url,
+        "canonical_identity": {
+            "platform": ADAPTER_NAME,
+            "native_id": native_id,
+            "part_id": None,
+        },
+        "content_type": "video",
+        "access_state": "public",
+        "captured_at": captured_at,
+        "published_at": None,
+        "provenance": {
+            "adapter": ADAPTER_NAME,
+            "adapter_revision": adapter_revision,
+            "method": method,
+        },
+        "coverage": {
+            "mode": coverage_mode,
+            "complete": coverage_complete,
+            "missing": missing,
+        },
+        "permissions": manifest_permissions(permissions_json),
+        "artifacts": [dataclasses.asdict(record) for record in writer.artifacts],
+        "relations": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 主入口
+# ---------------------------------------------------------------------------
+
+
+def capture_youtube_video(
+    conn: sqlite3.Connection,
+    queue: JobQueue,
+    job_id: str,
+    *,
+    library_root: str | Path,
+    runner: YtDlpRunner | None = None,
+    submitted_url: str | None = None,
+    policy: Policy | None = None,
+    cover_guard: NetworkGuard | None = None,
+    cover_transport: httpx.BaseTransport | None = None,
+) -> CaptureOutcome:
+    """对处于 queued 的 youtube 平台 capture job 执行元信息探测与字幕获取。
+
+    只探测与平台字幕获取，**不含任何授权敏感调用点与媒体下载**（无字幕
+    默认停 awaiting_deep_read；深读属独立管道且需明示授权）。零凭证：
+    不读 policy secrets（公开内容探测不需要；年龄墙如实 unavailable）。
+
+    :param conn: catalog 连接（siftark.catalog.connect/init_db 产出）
+    :param queue: 同一连接上的 JobQueue
+    :param library_root: 库根（资料包写 ``objects/<rid>/``，manifest 落 resource 级）
+    :param runner: yt-dlp 包装（None → 自建 YtDlpRunner；测试注入 fake）
+    :param submitted_url: 用户提交的原始 URL 串（原样存档，不清洗）
+    :raises JobNotFound: job_id 不存在
+    :raises IllegalTransition: job 不在 queued（completed 的幂等重入除外）
+    :raises ValueError: 资源不是 youtube 平台（误路由是编程错误）
+    """
+    job = queue.get(job_id)
+    if job is None:
+        raise JobNotFound(job_id)
+    if job.state is JobState.COMPLETED:
+        return completed_capture(conn, job, library_root)
+    if job.state is not JobState.QUEUED:
+        raise IllegalTransition(
+            f"capture_youtube_video 要求 job 处于 queued（当前 {job.state.value}；"
+            "completed 之外的中间态请先 recover/retry 回 queued）"
+        )
+
+    resource_row = conn.execute(
+        "SELECT platform, native_id, content_type FROM resources WHERE resource_id=?",
+        (job.resource_id,),
+    ).fetchone()
+    if resource_row is None:
+        raise RuntimeError("job 指向的 resource 行不存在（catalog 状态不一致）")
+    if resource_row["platform"] != "youtube":
+        raise ValueError(
+            f"youtube adapter 只处理 platform=youtube 的资源"
+            f"（收到 {resource_row['platform']!r}）"
+        )
+    resource_id = job.resource_id
+    native_id: str = resource_row["native_id"]
+
+    # 单条限制：播放列表 token 不是视频号（identity 层把纯 list URL 解析为
+    # 平台 native_id）→ 如实 needs_client，零探测零 capture
+    if not is_video_id(native_id):
+        return record_capture_failure(
+            queue,
+            job_id,
+            JobState.NEEDS_CLIENT,
+            "needs_client",
+            resource_id=resource_id,
+            capture_dir=None,
+        )
+
+    video_url = watch_url(native_id)
+    archive_submitted_url = submitted_url if submitted_url is not None else video_url
+    queue.transition(job_id, JobState.PROBING)
+
+    # ------------------------------------------------------- 元信息探测
+    try:
+        if runner is None:
+            runner = YtDlpRunner()
+        raw_meta = runner.dump_single_json(video_url)
+    except YtDlpCallError as exc:
+        state, category = _LANDINGS.get(
+            exc.reason, (JobState.RETRYABLE_FAILURE, "internal_error")
+        )
+        return record_capture_failure(
+            queue, job_id, state, category, resource_id=resource_id, capture_dir=None
+        )
+
+    meta = parse_dump_json(raw_meta)
+    if meta.is_live:
+        # 直播/首播没有稳定的可获取字幕轨 → 如实 unavailable（不等待不猜）
+        return record_capture_failure(
+            queue,
+            job_id,
+            JobState.UNAVAILABLE,
+            "upstream_gone",
+            resource_id=resource_id,
+            capture_dir=None,
+        )
+
+    track = select_subtitle_track(meta.tracks)
+    captured_at = capture_timestamp()
+    adapter_revision = _adapter_revision(runner)
+
+    if track is None:
+        return _capture_metadata_only(
+            conn,
+            queue,
+            job_id,
+            resource_id=resource_id,
+            native_id=native_id,
+            library_root=library_root,
+            submitted_url=archive_submitted_url,
+            video_url=video_url,
+            captured_at=captured_at,
+            adapter_revision=adapter_revision,
+            permissions_json=job.permissions,
+            meta=meta,
+            policy=policy,
+            cover_guard=cover_guard,
+            cover_transport=cover_transport,
+        )
+
+    return _capture_with_subtitle(
+        conn,
+        queue,
+        job_id,
+        resource_id=resource_id,
+        native_id=native_id,
+        library_root=library_root,
+        runner=runner,
+        video_url=video_url,
+        submitted_url=archive_submitted_url,
+        track_lang=track.lang_key,
+        track_auto=(track.kind != "manual"),
+        track_kind=track.kind,
+        captured_at=captured_at,
+        adapter_revision=adapter_revision,
+        permissions_json=job.permissions,
+        meta=meta,
+        policy=policy,
+        cover_guard=cover_guard,
+        cover_transport=cover_transport,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 无字幕轨：停深读授权门（metadata_only 资料包 → awaiting_deep_read）
+# ---------------------------------------------------------------------------
+
+
+def _capture_metadata_only(
+    conn: sqlite3.Connection,
+    queue: JobQueue,
+    job_id: str,
+    *,
+    resource_id: str,
+    native_id: str,
+    library_root: str | Path,
+    submitted_url: str,
+    video_url: str,
+    captured_at: str,
+    adapter_revision: str,
+    permissions_json: str,
+    meta: YtProbe,
+    policy: Policy | None = None,
+    cover_guard: NetworkGuard | None = None,
+    cover_transport: httpx.BaseTransport | None = None,
+) -> CaptureOutcome:
+    """无可用字幕轨：metadata_only 资料包（零字幕 artifact，可选封面 + resource 级
+    manifest）→ metadata_saved → awaiting_deep_read。
+
+    本路径**不含任何语音转写调用**（无字幕视频默认停等待深读授权，禁止
+    自动降级）；后续深读经 approve_deep_read 授权后由深读管道执行。
+    """
+    capture_id = new_ulid()
+    writer = CaptureWriter(library_root, resource_id, capture_id)
+    try:
+        missing = ["subtitle"]
+        if policy is not None:
+            _cover, cover_err = download_video_cover(
+                "youtube",
+                meta.thumbnail_urls,
+                writer,
+                policy=policy,
+                guard=cover_guard,
+                transport=cover_transport,
+            )
+            if cover_err:
+                missing.append(f"video_cover:{cover_err}")
+        manifest = _build_manifest(
+            resource_id=resource_id,
+            capture_id=capture_id,
+            submitted_url=submitted_url,
+            resolved_page_url=video_url,
+            native_id=native_id,
+            captured_at=captured_at,
+            adapter_revision=adapter_revision,
+            method="metadata_probe",
+            coverage_mode=COVERAGE_METADATA_ONLY,
+            coverage_complete=False,
+            missing=missing,
+            permissions_json=permissions_json,
+            writer=writer,
+        )
+        writer.write_manifest(manifest)
+        writer.finish()
+        register_video_capture(
+            conn,
+            job_id=job_id,
+            manifest=manifest,
+            title=meta.title,
+            author=meta.uploader,
+        )
+    except ManifestInvalid:
+        return record_capture_failure(
+            queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
+        )
+    except Exception:  # CaptureIntegrityError / catalog 写失败等：半成品保留不登记
+        return record_capture_failure(
+            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
+        )
+
+    queue.transition(job_id, JobState.METADATA_SAVED)
+    final = queue.transition(job_id, JobState.AWAITING_DEEP_READ)
+    return CaptureOutcome(
+        job_id=job_id,
+        resource_id=resource_id,
+        capture_id=capture_id,
+        state=final.state,
+        coverage_mode=COVERAGE_METADATA_ONLY,
+        capture_dir=writer.capture_dir,
+        error_category=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 有字幕轨：下载 → 双存（原文 + 可读版）→ cue 落 documents → completed
+# ---------------------------------------------------------------------------
+
+
+def _capture_with_subtitle(
+    conn: sqlite3.Connection,
+    queue: JobQueue,
+    job_id: str,
+    *,
+    resource_id: str,
+    native_id: str,
+    library_root: str | Path,
+    runner: YtDlpRunner,
+    video_url: str,
+    submitted_url: str,
+    track_lang: str,
+    track_auto: bool,
+    track_kind: str,
+    captured_at: str,
+    adapter_revision: str,
+    permissions_json: str,
+    meta: YtProbe,
+    policy: Policy | None = None,
+    cover_guard: NetworkGuard | None = None,
+    cover_transport: httpx.BaseTransport | None = None,
+) -> CaptureOutcome:
+    queue.transition(job_id, JobState.METADATA_SAVED)
+    capture_id = new_ulid()
+    writer = CaptureWriter(library_root, resource_id, capture_id)
+    try:
+        # 临时目录承接下载产物；库内文件一律经 CaptureWriter（绕道即违规）
+        with tempfile.TemporaryDirectory(prefix="clip-yt-subtitle-") as tmpdir:
+            dest = Path(tmpdir) / "subtitle"
+            downloaded = runner.download_subtitle(
+                video_url, track_lang, auto=track_auto, dest=dest
+            )
+            raw_text, fmt = read_payload(downloaded)
+        mime = "application/json" if fmt == "json3" else "text/vtt"
+        writer.write_artifact(
+            kind="subtitle_raw",
+            filename=f"subtitle.raw.{fmt}",
+            data=raw_text,
+            mime=mime,
+        )
+        cues = parse_cues(raw_text, fmt)
+        if not cues:
+            # 判型通过但零 cue（空字幕/解析不出的形态）：如实按内部错误
+            # 处理重试，不落空壳 completed
+            raise SubtitleFormatError("no parsable cues in subtitle payload")
+        readable = to_readable_markdown(cues, subtitle_kind=track_kind)
+        writer.write_artifact(
+            kind="transcript_readable",
+            filename="transcript.readable.md",
+            data=readable,
+            mime="text/markdown",
+        )
+        # 完整性核验（同 bilibili P2-B2 语义）：时长 vs 字幕覆盖。dump-json
+        # 缺 duration（直播结束初期等）→ meta.duration_s=0.0 按「时长未知」
+        # 如实标注，不猜。missing 非空不阻塞 completed（内容已取得）。
+        coverage = check_coverage(
+            meta.duration_s if meta.duration_s > 0 else None,
+            [(cue.start_ms / 1000, cue.end_ms / 1000) for cue in cues],
+        )
+        # 封面失败独立记录，不降级已有字幕完整性判定。
+        coverage_complete = not coverage.missing
+        missing = list(coverage.missing)
+        if policy is not None:
+            _cover, cover_err = download_video_cover(
+                "youtube",
+                meta.thumbnail_urls,
+                writer,
+                policy=policy,
+                guard=cover_guard,
+                transport=cover_transport,
+            )
+            if cover_err:
+                missing.append(f"video_cover:{cover_err}")
+        manifest = _build_manifest(
+            resource_id=resource_id,
+            capture_id=capture_id,
+            submitted_url=submitted_url,
+            resolved_page_url=video_url,
+            native_id=native_id,
+            captured_at=captured_at,
+            adapter_revision=adapter_revision,
+            method=METHOD_BY_SUBTITLE_KIND[track_kind],
+            coverage_mode=COVERAGE_PLATFORM_SUBTITLE,
+            coverage_complete=coverage_complete,
+            missing=missing,
+            permissions_json=permissions_json,
+            writer=writer,
+        )
+        writer.write_manifest(manifest)
+        writer.finish()
+        register_video_capture(
+            conn,
+            job_id=job_id,
+            manifest=manifest,
+            title=meta.title,
+            author=meta.uploader,
+            subtitle_spans=tuple((cue.start_ms, cue.end_ms, cue.text) for cue in cues),
+            origin=ORIGIN_BY_SUBTITLE_KIND[track_kind],
+        )
+    except YtDlpCallError as exc:
+        state, category = _LANDINGS.get(
+            exc.reason, (JobState.RETRYABLE_FAILURE, "internal_error")
+        )
+        return record_capture_failure(
+            queue, job_id, state, category, resource_id=resource_id, capture_dir=writer.capture_dir
+        )
+    except (SubtitleFormatError, CaptureIntegrityError):
+        return record_capture_failure(
+            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
+        )
+    except ManifestInvalid:
+        return record_capture_failure(
+            queue, job_id, JobState.UNAVAILABLE, "schema_mismatch",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
+        )
+    except Exception:
+        # 未预期异常（磁盘写失败等）：旁路态如实上报；半成品保留不登记
+        return record_capture_failure(
+            queue, job_id, JobState.RETRYABLE_FAILURE, "internal_error",
+            resource_id=resource_id, capture_dir=writer.capture_dir,
+        )
+
+    queue.transition(job_id, JobState.CONTENT_SAVED)
+    final = queue.transition(job_id, JobState.COMPLETED)
+    return CaptureOutcome(
+        job_id=job_id,
+        resource_id=resource_id,
+        capture_id=capture_id,
+        state=final.state,
+        coverage_mode=COVERAGE_PLATFORM_SUBTITLE,
+        capture_dir=writer.capture_dir,
+        error_category=None,
+    )

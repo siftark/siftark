@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>API 用量计算器</title>
+</head>
+<body>
+<main>
+<h1>API 用量计算器</h1>
+<p>本页是脚本驱动的交互计算器：输入单价与请求量，页面脚本即时算出月成本。以下为归档时可见的输入与结果快照；计算程序本身不在离线重现范围内，请回原页操作。</p>
+<form id="calc" action="/calc" method="get">
+  <p><label>单价（美元/百万 tokens）<input type="text" name="unit_price" value="0.003"></label></p>
+  <p><label>月请求量（百万 tokens）<input type="text" name="volume" value="800"></label></p>
+  <p><label>缓存命中折扣系数<input type="text" name="cache_discount" value="0.5"></label></p>
+  <button type="button">重新计算</button>
+</form>
+<p class="result">按当前输入，月成本 = 1.20 美元（缓存读按折扣系数计入）。</p>
+<table id="rates">
+  <tr><th>计费项</th><th>口径</th></tr>
+  <tr><td>缓存读</td><td>$0.003/M tokens</td></tr>
+  <tr><td>标准输入</td><td>$0.30/M tokens</td></tr>
+</table>
+</main>
+</body>
+</html>

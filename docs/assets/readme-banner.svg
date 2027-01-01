@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" fill="none">
+  <title>Siftark · 纸燕 — Local-First Native AI Knowledge Vault &amp; MCP Memory for macOS</title>
+  <defs>
+    <linearGradient id="paperBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8F5EE"/>
+      <stop offset="55%" stop-color="#F4EFE4"/>
+      <stop offset="100%" stop-color="#EDE6D8"/>
+    </linearGradient>
+    <linearGradient id="ruleFade" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#CFC6B4" stop-opacity="0.95"/>
+      <stop offset="72%" stop-color="#CFC6B4" stop-opacity="0.50"/>
+      <stop offset="100%" stop-color="#CFC6B4" stop-opacity="0.0"/>
+    </linearGradient>
+    <clipPath id="bannerClip">
+      <rect x="1" y="1" width="1278" height="418" rx="18"/>
+    </clipPath>
+
+    <linearGradient id="bnr_vesselBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2A2724"/>
+      <stop offset="48%" stop-color="#1C1A17"/>
+      <stop offset="100%" stop-color="#12110F"/>
+    </linearGradient>
+    <linearGradient id="bnr_vesselRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#57524C" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#38342F" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#2C2925" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryWing" x1="10%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#FBF8F1"/>
+      <stop offset="100%" stop-color="#ECE4D4"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2EBDC"/>
+      <stop offset="100%" stop-color="#DDD4C2"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryBright" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FCF9F3"/>
+      <stop offset="100%" stop-color="#F3EDE0"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryTorsoMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5EFE3"/>
+      <stop offset="100%" stop-color="#E5DDD0"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryNeck" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EFE8D9"/>
+      <stop offset="100%" stop-color="#DED5C4"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryHead" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FAF6ED"/>
+      <stop offset="100%" stop-color="#EAE2D2"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryBelly" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F3ECE0"/>
+      <stop offset="100%" stop-color="#DFD6C5"/>
+    </linearGradient>
+    <linearGradient id="bnr_ivoryTailLower" x1="50%" y1="0%" x2="30%" y2="100%">
+      <stop offset="0%" stop-color="#CFC6B4"/>
+      <stop offset="35%" stop-color="#E7DFCE"/>
+      <stop offset="100%" stop-color="#EFE8DA"/>
+    </linearGradient>
+    <linearGradient id="bnr_vermilion" x1="30%" y1="0%" x2="65%" y2="100%">
+      <stop offset="0%" stop-color="#DF4735"/>
+      <stop offset="52%" stop-color="#C93B2B"/>
+      <stop offset="100%" stop-color="#A62A1D"/>
+    </linearGradient>
+
+  </defs>
+
+  <!-- Warm archival ivory card canvas -->
+  <g clip-path="url(#bannerClip)">
+    <rect x="0" y="0" width="1280" height="420" fill="url(#paperBg)"/>
+
+    <!-- Subtle editorial architectural fold lines -->
+    <line x1="0" y1="54" x2="1280" y2="54" stroke="#E5DEC9" stroke-width="1" opacity="0.55"/>
+    <line x1="0" y1="366" x2="1280" y2="366" stroke="#E5DEC9" stroke-width="1" opacity="0.55"/>
+    <line x1="888" y1="0" x2="1084" y2="420" stroke="#E2DAC8" stroke-width="1" opacity="0.55"/>
+    <line x1="992" y1="0" x2="778" y2="420" stroke="#E2DAC8" stroke-width="1" opacity="0.35"/>
+
+    <!-- Whisper-faint geometric Origami Swallow echo on right -->
+<g transform="translate(925.0,-36.0) scale(0.500)" opacity="0.52">
+  <polygon points="330.0,130.0 576.0,266.0 495.0,300.0 392.0,276.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="495.0,300.0 576.0,266.0 528.0,340.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="576.0,266.0 644.0,396.0 604.0,428.0 528.0,340.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="335.0,716.0 457.0,671.0 300.0,875.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="132.0,215.0 495.0,300.0 390.0,464.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="495.0,300.0 451.0,540.0 390.0,464.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="495.0,300.0 604.0,428.0 451.0,540.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="451.0,540.0 604.0,428.0 726.0,570.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="604.0,428.0 706.0,350.0 726.0,570.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="451.0,540.0 726.0,570.0 368.0,705.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="451.0,540.0 368.0,705.0 132.0,782.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="706.0,350.0 800.0,358.0 773.0,444.0 726.0,570.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="800.0,358.0 820.0,390.0 773.0,444.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="820.0,390.0 868.0,410.0 773.0,444.0" fill="#ECE5D6" fill-opacity="0.38" stroke="#DDD4C2" stroke-width="2.2" stroke-linejoin="miter"/>
+  <polygon points="495,300 451,540 390,464" fill="#C93B2B" fill-opacity="0.065" stroke="#C93B2B" stroke-opacity="0.18" stroke-width="2.0"/>
+</g>
+  </g>
+
+  <!-- Crisp 1px archival border (keeps edges clear on both GitHub Light & Dark) -->
+  <rect x="1" y="1" width="1278" height="418" rx="18" fill="none" stroke="#DDD4C2" stroke-width="1.5"/>
+
+  <!-- Left Anchor: Origami Swallow macOS Squircle Mark -->
+  <path d="M 163.034,113.500 L 232.966,113.500 C 261.840,113.500 283.456,113.500 295.261,128.239 C 310.000,140.044 310.000,161.660 310.000,190.534 L 310.000,260.466 C 310.000,289.340 310.000,310.956 295.261,322.761 C 283.456,337.500 261.840,337.500 232.966,337.500 L 163.034,337.500 C 134.160,337.500 112.544,337.500 100.739,322.761 C 86.000,310.956 86.000,289.340 86.000,260.466 L 86.000,190.534 C 86.000,161.660 86.000,140.044 100.739,128.239 C 112.544,113.500 134.160,113.500 163.034,113.500 Z" fill="#1A1816" fill-opacity="0.018"/>
+  <path d="M 163.970,113.450 L 232.030,113.450 C 260.130,113.450 281.167,113.450 292.656,127.794 C 307.000,139.283 307.000,160.320 307.000,188.420 L 307.000,256.480 C 307.000,284.580 307.000,305.617 292.656,317.106 C 281.167,331.450 260.130,331.450 232.030,331.450 L 163.970,331.450 C 135.870,331.450 114.833,331.450 103.344,317.106 C 89.000,305.617 89.000,284.580 89.000,256.480 L 89.000,188.420 C 89.000,160.320 89.000,139.283 103.344,127.794 C 114.833,113.450 135.870,113.450 163.970,113.450 Z" fill="#1A1816" fill-opacity="0.024"/>
+  <path d="M 164.751,113.075 L 231.249,113.075 C 258.705,113.075 279.260,113.075 290.485,127.090 C 304.500,138.315 304.500,158.870 304.500,186.326 L 304.500,252.824 C 304.500,280.280 304.500,300.834 290.485,312.060 C 279.260,326.075 258.705,326.075 231.249,326.075 L 164.751,326.075 C 137.295,326.075 116.740,326.075 105.515,312.060 C 91.500,300.834 91.500,280.280 91.500,252.824 L 91.500,186.326 C 91.500,158.870 91.500,138.315 105.515,127.090 C 116.740,113.075 137.295,113.075 164.751,113.075 Z" fill="#1A1816" fill-opacity="0.030"/>
+  <path d="M 165.375,112.375 L 230.625,112.375 C 257.565,112.375 277.733,112.375 288.748,126.127 C 302.500,137.142 302.500,157.310 302.500,184.250 L 302.500,249.500 C 302.500,276.440 302.500,296.608 288.748,307.623 C 277.733,321.375 257.565,321.375 230.625,321.375 L 165.375,321.375 C 138.435,321.375 118.266,321.375 107.252,307.623 C 93.500,296.608 93.500,276.440 93.500,249.500 L 93.500,184.250 C 93.500,157.310 93.500,137.142 107.252,126.127 C 118.266,112.375 138.435,112.375 165.375,112.375 Z" fill="#1A1816" fill-opacity="0.036"/>
+  <path d="M 165.843,111.350 L 230.157,111.350 C 256.710,111.350 276.589,111.350 287.445,124.905 C 301.000,135.761 301.000,155.640 301.000,182.193 L 301.000,246.507 C 301.000,273.060 301.000,292.939 287.445,303.795 C 276.589,317.350 256.710,317.350 230.157,317.350 L 165.843,317.350 C 139.290,317.350 119.411,317.350 108.555,303.795 C 95.000,292.939 95.000,273.060 95.000,246.507 L 95.000,182.193 C 95.000,155.640 95.000,135.761 108.555,124.905 C 119.411,111.350 139.290,111.350 165.843,111.350 Z" fill="#1A1816" fill-opacity="0.042"/>
+  <path d="M 166.312,110.825 L 229.688,110.825 C 255.855,110.825 275.445,110.825 286.143,124.182 C 299.500,134.881 299.500,154.470 299.500,180.637 L 299.500,244.013 C 299.500,270.180 299.500,289.769 286.143,300.468 C 275.445,313.825 255.855,313.825 229.688,313.825 L 166.312,313.825 C 140.145,313.825 120.555,313.825 109.857,300.468 C 96.500,289.769 96.500,270.180 96.500,244.013 L 96.500,180.637 C 96.500,154.470 96.500,134.881 109.857,124.182 C 120.555,110.825 140.145,110.825 166.312,110.825 Z" fill="#1A1816" fill-opacity="0.048"/>
+  <g>
+    <path d="M 166.156,108.000 L 229.844,108.000 C 256.140,108.000 275.826,108.000 286.577,121.423 C 300.000,132.174 300.000,151.860 300.000,178.156 L 300.000,241.844 C 300.000,268.140 300.000,287.826 286.577,298.577 C 275.826,312.000 256.140,312.000 229.844,312.000 L 166.156,312.000 C 139.860,312.000 120.174,312.000 109.423,298.577 C 96.000,287.826 96.000,268.140 96.000,241.844 L 96.000,178.156 C 96.000,151.860 96.000,132.174 109.423,121.423 C 120.174,108.000 139.860,108.000 166.156,108.000 Z" fill="url(#bnr_vesselBg)"/>
+    <path d="M 166.905,110.400 L 229.095,110.400 C 254.772,110.400 273.995,110.400 284.493,123.507 C 297.600,134.005 297.600,153.228 297.600,178.905 L 297.600,241.095 C 297.600,266.772 297.600,285.995 284.493,296.493 C 273.995,309.600 254.772,309.600 229.095,309.600 L 166.905,309.600 C 141.228,309.600 122.005,309.600 111.507,296.493 C 98.400,285.995 98.400,266.772 98.400,241.095 L 98.400,178.905 C 98.400,153.228 98.400,134.005 111.507,123.507 C 122.005,110.400 141.228,110.400 166.905,110.400 Z" fill="none" stroke="url(#bnr_vesselRim)" stroke-width="1.8"/>
+<g transform="translate(102.12,113.64) scale(0.191760)">
+  <polygon points="132.0,215.0 392.0,276.0 330.0,130.0 576.0,266.0 644.0,396.0 706.0,350.0 800.0,358.0 820.0,390.0 868.0,410.0 773.0,444.0 726.0,570.0 457.0,671.0 300.0,875.0 335.0,716.0 132.0,782.0 451.0,540.0 390.0,464.0" fill="#070605" fill-opacity="0.42" transform="translate(8,14)"/>
+  <polygon id="bnr_back-wing-upper" points="330.0,130.0 576.0,266.0 495.0,300.0 392.0,276.0" fill="url(#bnr_ivoryBack)" stroke="url(#bnr_ivoryBack)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_back-wing-crease" points="495.0,300.0 576.0,266.0 528.0,340.0" fill="#C7BDA9" stroke="#C7BDA9" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_back-wing-lower" points="576.0,266.0 644.0,396.0 604.0,428.0 528.0,340.0" fill="#DDD4C2" stroke="#DDD4C2" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_tail-lower" points="335.0,716.0 457.0,671.0 300.0,875.0" fill="url(#bnr_ivoryTailLower)" stroke="url(#bnr_ivoryTailLower)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_front-wing-main" points="132.0,215.0 495.0,300.0 390.0,464.0" fill="url(#bnr_ivoryWing)" stroke="url(#bnr_ivoryWing)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_vermilion-fold" points="495.0,300.0 451.0,540.0 390.0,464.0" fill="url(#bnr_vermilion)" stroke="url(#bnr_vermilion)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_torso-upper" points="495.0,300.0 604.0,428.0 451.0,540.0" fill="url(#bnr_ivoryTorsoMid)" stroke="url(#bnr_ivoryTorsoMid)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_torso-chest" points="451.0,540.0 604.0,428.0 726.0,570.0" fill="url(#bnr_ivoryBright)" stroke="url(#bnr_ivoryBright)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_torso-neck" points="604.0,428.0 706.0,350.0 726.0,570.0" fill="url(#bnr_ivoryNeck)" stroke="url(#bnr_ivoryNeck)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_underbelly" points="451.0,540.0 726.0,570.0 368.0,705.0" fill="url(#bnr_ivoryBelly)" stroke="url(#bnr_ivoryBelly)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_tail-upper" points="451.0,540.0 368.0,705.0 132.0,782.0" fill="url(#bnr_ivoryBright)" stroke="url(#bnr_ivoryBright)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_head-cheek" points="706.0,350.0 800.0,358.0 773.0,444.0 726.0,570.0" fill="url(#bnr_ivoryHead)" stroke="url(#bnr_ivoryHead)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_beak-shadow" points="800.0,358.0 820.0,390.0 773.0,444.0" fill="#CBC1AE" stroke="#CBC1AE" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="bnr_beak-tip" points="820.0,390.0 868.0,410.0 773.0,444.0" fill="#F4EFE4" stroke="#F4EFE4" stroke-width="1.2" stroke-linejoin="miter"/>
+  <line x1="495.0" y1="300.0" x2="451.0" y2="540.0" stroke="#9B2518" stroke-width="1.2" stroke-linecap="round" opacity="0.55"/>
+  <line x1="495.0" y1="300.0" x2="390.0" y2="464.0" stroke="#A62B1E" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="604.0" y2="428.0" stroke="#D6CDBC" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="726.0" y2="570.0" stroke="#D1C7B5" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  <line x1="604.0" y1="428.0" x2="726.0" y2="570.0" stroke="#CFC5B2" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+  <line x1="706.0" y1="350.0" x2="726.0" y2="570.0" stroke="#C9BFAC" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="368.0" y2="705.0" stroke="#CFC5B2" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+</g>
+  </g>
+
+  <!-- Right: Calm Bilingual Editorial Typography -->
+  <!-- Eyebrow -->
+  <rect x="356" y="120" width="8" height="8" rx="1.2" fill="#C93B2B"/>
+  <text x="376" y="129" font-family="Avenir Next, Helvetica Neue, sans-serif" font-size="13" font-weight="600" letter-spacing="2.4" fill="#777065">LOCAL-FIRST&#160;&#160;·&#160;&#160;MACOS NATIVE&#160;&#160;·&#160;&#160;APACHE-2.0</text>
+
+  <!-- Primary Lockup: Siftark · 纸燕 -->
+  <text x="354" y="210" font-family="Avenir Next, Helvetica Neue, sans-serif" font-size="68" font-weight="600" letter-spacing="-1.2" fill="#1A1816">Siftark</text>
+  <circle cx="596" cy="186" r="5" fill="#C93B2B"/>
+  <text x="622" y="208" font-family="Songti SC, Noto Serif SC, serif" font-size="64" font-weight="700" letter-spacing="4" fill="#1A1816">纸燕</text>
+
+  <!-- Crisp Subtitle -->
+  <text x="356" y="258" font-family="Avenir Next, Helvetica Neue, sans-serif" font-size="22.5" font-weight="500" fill="#46413A">Local-First Native AI Knowledge Vault &amp; MCP Memory for macOS</text>
+
+  <!-- Editorial Hairline Divider -->
+  <rect x="356" y="286" width="600" height="1.2" fill="url(#ruleFade)"/>
+
+  <!-- Understated Architecture & Trust Signals -->
+  <text x="356" y="318" font-family="Avenir Next, Helvetica Neue, sans-serif" font-size="14.5" font-weight="500" letter-spacing="0.3" fill="#6F685E">Rust + GPUI&#160;&#160;&#160;<tspan fill="#C93B2B">·</tspan>&#160;&#160;&#160;Hybrid Semantic Search&#160;&#160;&#160;<tspan fill="#C93B2B">·</tspan>&#160;&#160;&#160;Grounded Citations&#160;&#160;&#160;<tspan fill="#C93B2B">·</tspan>&#160;&#160;&#160;Human-in-the-Loop MCP</text>
+</svg>

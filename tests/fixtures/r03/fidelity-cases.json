@@ -1,0 +1,23 @@
+{
+  "provenance": "R03 probes citations 反例（真实引文替相反结论背书）+ 应放行对照；评价集将随 T10 扩充",
+  "cases": [
+    {
+      "name": "comparison_direction_reversal",
+      "kind": "must_reject",
+      "span": "青松方案的可靠性优于白鹭方案，适合持续运行。",
+      "point": "白鹭方案的可靠性优于青松方案，适合持续运行。",
+      "frozen_bug_result": {"one_line_retained": true, "point_retained": true, "dropped": []},
+      "expected_after_fix": "反转要点不得作为可靠结论保留（作废或删点，报告指明比较方向不一致）"
+    },
+    {
+      "name": "faithful_paraphrase_control",
+      "kind": "must_pass",
+      "span": "青松方案的可靠性优于白鹭方案，适合持续运行。",
+      "point": "青松方案的可靠性比白鹭方案更好，适合长期跑。",
+      "expected_after_fix": "放行（方向一致、无捏造，引文真实）"
+    }
+  ],
+  "pending_taxonomy_for_T10": [
+    "主体交换", "条件遗漏", "因果倒置", "推荐对象", "引用归属", "数字单位", "否定极性", "跨段拼接"
+  ]
+}

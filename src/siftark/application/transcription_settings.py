@@ -1,0 +1,185 @@
+"""Trusted desktop settings and bounded opt-in auto-transcription consent."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+import jsonschema
+
+from siftark.application.settings import edit_policy
+from siftark.asr.destination import (
+    classify_asr_endpoint,
+    endpoint_fingerprint,
+    probe_local_asr,
+)
+from siftark.jobs.queue import utc_now_iso
+from siftark.plugins import iter_platform_plugins
+from siftark.policy.engine import AutoTranscriptionConfig
+from siftark.policy.schema import POLICY_SCHEMA
+
+AUTO_POLICY_LOCK = threading.RLock()
+
+__all__ = [
+    "load_transcription_settings",
+    "probe_transcription_service",
+    "revoke_auto_policy_grants",
+    "save_transcription_settings",
+]
+
+
+def load_transcription_settings(service: Any) -> dict[str, Any]:
+    policy = service.policy
+    cfg = policy.auto_transcription
+    endpoint = policy.asr.endpoint
+    mode = classify_asr_endpoint(endpoint)
+    fp = endpoint_fingerprint(endpoint) if mode != "invalid" else ""
+    return {
+        "endpoint": endpoint,
+        "endpoint_mode": mode,
+        "endpoint_fingerprint": fp,
+        "enabled": cfg.enabled,
+        "mode": cfg.mode,
+        "platforms": list(cfg.platforms),
+        "allow_audio_fetch": cfg.allow_audio_fetch,
+        "include_imports": cfg.include_imports,
+        "keep_audio": cfg.keep_audio,
+        "max_duration_minutes": cfg.max_duration_minutes,
+        "effective_from": cfg.effective_from,
+        "consent_revision": cfg.consent_revision,
+        "endpoint_drifted": bool(
+            cfg.enabled and cfg.endpoint_fingerprint and cfg.endpoint_fingerprint != fp
+        ),
+        "permissions_default_asr": bool(policy.permissions_default.asr),
+    }
+
+
+def probe_transcription_service(service: Any, *, transport=None) -> dict[str, Any]:
+    return probe_local_asr(service.policy.asr.endpoint, transport=transport)
+
+
+def revoke_auto_policy_grants(conn, *, reason: str = "policy_changed") -> int:
+    stamp = utc_now_iso()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT grant_id, action_id FROM action_grants "
+            "WHERE grant_type='auto_policy' AND state='active'"
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "UPDATE action_grants SET state='revoked', revoked_at=? WHERE grant_id=?",
+                (stamp, row["grant_id"]),
+            )
+            if row["action_id"]:
+                conn.execute(
+                    "UPDATE action_requests SET state='revoked', error_category=?, updated_at=? "
+                    "WHERE action_id=? AND state IN ('confirmed','queued','running')",
+                    (reason, stamp, row["action_id"]),
+                )
+        conn.commit()
+        return len(rows)
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def save_transcription_settings(
+    service: Any,
+    *,
+    enabled: bool,
+    platforms: list[str],
+    allow_audio_fetch: bool,
+    include_imports: bool,
+    keep_audio: bool,
+    max_duration_minutes: int | None = None,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    """Persist ``auto_transcription`` without touching ``permissions_default.asr``."""
+    with AUTO_POLICY_LOCK:
+        return _save_transcription_settings_locked(
+            service,
+            enabled=enabled,
+            platforms=platforms,
+            allow_audio_fetch=allow_audio_fetch,
+            include_imports=include_imports,
+            keep_audio=keep_audio,
+            max_duration_minutes=max_duration_minutes,
+            expected_revision=expected_revision,
+        )
+
+
+def _save_transcription_settings_locked(
+    service: Any,
+    *,
+    enabled: bool,
+    platforms: list[str],
+    allow_audio_fetch: bool,
+    include_imports: bool,
+    keep_audio: bool,
+    max_duration_minutes: int | None = None,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    with edit_policy(service) as doc:
+        current = AutoTranscriptionConfig.from_mapping(doc.get("auto_transcription"))
+        if expected_revision is not None and current.consent_revision != expected_revision:
+            raise ValueError("转写设置已被其他操作修改，请刷新后重试。")
+
+        supported_asr_platforms = {
+            p.id for p in iter_platform_plugins() if p.supports_local_asr
+        }
+        allowed_platforms = [
+            p for p in dict.fromkeys(platforms) if p in supported_asr_platforms
+        ]
+        endpoint = str(doc.get("asr", {}).get("endpoint", ""))
+        mode = classify_asr_endpoint(endpoint)
+        fp = endpoint_fingerprint(endpoint) if mode != "invalid" else ""
+
+        if enabled:
+            if mode != "local":
+                raise ValueError("自动本地转写仅支持本机回环地址，请先检查转写服务配置。")
+            if not allowed_platforms and not include_imports:
+                raise ValueError("开启自动本地转写前，请至少勾选一个平台或允许处理本地导入。")
+            if allowed_platforms and not allow_audio_fetch:
+                raise ValueError("允许自动处理在线平台视频时，需要明确确认允许联网获取音频。")
+        if max_duration_minutes is not None and not (1 <= int(max_duration_minutes) <= 360):
+            raise ValueError("时长上限须在 1 到 360 分钟之间。")
+
+        new_revision = current.consent_revision + 1
+        new_cfg = AutoTranscriptionConfig(
+            enabled=bool(enabled),
+            mode="local_only",
+            platforms=tuple(allowed_platforms),
+            allow_audio_fetch=bool(allow_audio_fetch),
+            include_imports=bool(include_imports),
+            keep_audio=bool(keep_audio),
+            max_duration_minutes=int(max_duration_minutes)
+            if max_duration_minutes is not None
+            else None,
+            effective_from=utc_now_iso() if enabled else None,
+            consent_revision=new_revision,
+            endpoint_fingerprint=fp if enabled else None,
+        )
+        doc["auto_transcription"] = new_cfg.to_dict()
+        jsonschema.validate(doc, POLICY_SCHEMA)
+
+    # Disabling, narrowing platforms/duration, or changing keep/fetch revokes pending auto grants.
+    duration_tightened = new_cfg.max_duration_minutes is not None and (
+        current.max_duration_minutes is None
+        or new_cfg.max_duration_minutes < current.max_duration_minutes
+    )
+    if (
+        not new_cfg.enabled
+        or not set(current.platforms).issubset(set(new_cfg.platforms))
+        or current.endpoint_fingerprint != new_cfg.endpoint_fingerprint
+        or (current.include_imports and not new_cfg.include_imports)
+        or (current.allow_audio_fetch and not new_cfg.allow_audio_fetch)
+        or (current.keep_audio and not new_cfg.keep_audio)
+        or duration_tightened
+    ):
+        with service.catalog_connection() as conn:
+            revoke_auto_policy_grants(
+                conn, reason="auto_disabled" if not new_cfg.enabled else "policy_changed"
+            )
+
+    return load_transcription_settings(service)

@@ -1,0 +1,36 @@
+[package]
+name = "siftark-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native macOS GPUI desktop client for Siftark (纸燕)"
+publish = false
+
+[package.metadata.bundle]
+build = 1
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"], optional = true }
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "2"
+anyhow = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "test-support"], optional = true }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui_platform"]
+# A separate, headless-only entry point. Never falls back to the desktop.
+ui-test = ["gpui/test-support", "dep:gpui_platform_apple"]

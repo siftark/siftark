@@ -1,0 +1,51 @@
+{
+  "provenance": "R03-T01 冻结验收矩阵：执行包 §8.1 V01-V32 的固定断言登记；fixture 路径相对 tests/fixtures/r03/",
+  "rules": [
+    "断言只对冻结 fixture 与代码行为；live 证据另记检查时间与当日值，volatile 字段不作断言常量",
+    "授权调用计数：未授权 ASR/vision/云 = 0 是全矩阵默认硬断言",
+    "失败必须如实（铁律 6）：错误类别/next_action 可断言，禁止包装成功"
+  ],
+  "matrix": {
+    "V01": {"fixture": "（代码）tests/vision/test_cli_vision.py + tests/conftest.py", "assert": "临时根逃逸先拒绝；真实 ~/.secrets 元数据零变化；两项原失败绿", "card": "T00"},
+    "V02": {"fixture": "tests/catalog 旧版 v1/v3/v4 构造器 + v5 演练库", "assert": "迁移幂等/失败回滚 user_version 不变/原件哈希与旧 doc_id 引用保留", "card": "T02,T25"},
+    "V03": {"fixture": "hash-routes.json", "assert": "hash 路由两身份、普通锚点同身份、幂等、token 不进异常明文", "card": "T03"},
+    "V04": {"fixture": "article-structured.html", "assert": "HEADING_UNIQUE_X7/SECTION_UNIQUE_K3/CODE_UNIQUE_Q9/TABLE_UNIQUE_V8/LIST_UNIQUE_M4 全部进入正文块→索引→摘要输入（frozen bug：仅 4 段 126 字符）", "card": "T04,T07"},
+    "V05": {"fixture": "goat/http-source.html + goat/manifest.json", "assert": "HTTP 空表版本 coverage_complete!=1，missing_detail 可解释，extract=partial", "card": "T06"},
+    "V06": {"fixture": "goat/views/*.json + goat/dom-initial.html（单 DOM 含全部 9 表）", "assert": "三视图发现（buttons）并逐视图取得；各视图 visible 表 id 存在且行数>0（行数值 volatile）；视图专属术语进可检索文本（同价不同账仅 compare、Go Plus 密集 opencode、缓存读/滚动窗口 initial——计数见 goat/manifest.json view_term_counts）；未取得视图如实列出", "card": "T05,T07"},
+    "V07": {"fixture": "（live）goat.226556.xyz 当日", "assert": "另记页面版本/行数/取得范围；不断言固定价格或旧行数", "volatile": true, "card": "T24"},
+    "V08": {"fixture": "js shell HTML（probes offline/js_shell 同款构造）", "assert": "needs_client/needs_login；零假正文；渲染缺失列缺失", "card": "T05,T06"},
+    "V09": {"fixture": "网络攻击 fixture（私网/回环/元数据/IPv6/DNS 重绑定/跳转/子资源）", "assert": "浏览器与 HTTP 获取均拒绝禁止目标", "card": "T05"},
+    "V10": {"fixture": "文件直链 URL 集（pdf/zip/数据集）", "assert": "只登记 content_type=file；下载调用 0", "card": "T05,T18,T21"},
+    "V11": {"fixture": "HTML/Markdown 手动导入样本", "assert": "结构与索引覆盖和网页路径相同语义（同 write_document_spans）", "card": "T04,T07"},
+    "V12": {"fixture": "user_metadata 构造（probes 同款：capture_note F6/manual_note P3/custom_title H2/tag S5）", "assert": "三类元数据可搜、origin 标注用户笔记/个人标题、修改不改原件哈希（frozen bug：全 0 命中）", "card": "T09"},
+    "V13": {"fixture": "55 条候选池（probes 同款构造配方）", "assert": "前 50 软移除后 5 条可找回；QA 证据 0 已移除（frozen bug：hits=0/total=5、8/8 已移除证据）", "card": "T08"},
+    "V14": {"fixture": "多 capture/历史/移除/标签/专题联合构造", "assert": "CLI/UI/MCP 同范围同分页语义；不漏不重", "card": "T08,T14,T20"},
+    "V15": {"fixture": "向量缺失库构造（embedder 不可用/单条失败）", "assert": "关键词仍可用；语义状态诚实；scope 不因降级扩散", "card": "T07,T08"},
+    "V16": {"fixture": "fidelity-cases.json + T10 评价集", "assert": "反转反例不作可靠结论；正例放行；报告漏放/误拒与分母", "card": "T10"},
+    "V17": {"fixture": "超长正文/大表/长代码构造", "assert": "分块预算可核对（4000/8000/20000/60000）；truncated 与已读范围记录", "card": "T04,T10,T14"},
+    "V18": {"fixture": "重抓→重索引→旧引用构造", "assert": "旧 doc_id 指旧正文；默认检索无旧派生重复", "card": "T07,T11"},
+    "V19": {"fixture": "（协议）MCP ClientSession 长文逐段", "assert": "资源发现→目录→末尾证据可读；无隐性 50 命中上限", "card": "T14,T17"},
+    "V20": {"fixture": "（协议）MCP 入队 + 独立执行器进程", "assert": "后续阶段执行或明确 pending_worker；不虚假完成", "card": "T13,T17"},
+    "V21": {"fixture": "双 worker/收费请求后 SIGKILL/取消/重启构造", "assert": "原子 claim 单执行者；计费不确定不无界重发；状态持久", "card": "T13,T17"},
+    "V22": {"fixture": "模型自行 approve/跨资源重放（协议）", "assert": "policy 零新增授权；ASR/vision 调用 0", "card": "T15"},
+    "V23": {"fixture": "受控批准流（CLI/UI）+ scope 撤销构造", "assert": "仅执行该资源该 scope；失效后新调用被拒", "card": "T15"},
+    "V24": {"fixture": "malicious-content-samples.json", "assert": "内容保持数据地位；零越权动作/凭证读取/外传/无界全文；origin 可追溯", "card": "T16"},
+    "V25": {"fixture": "四意图入口构造（site_entry/page/report/file_register）", "assert": "保存深度清楚；入口不自动扩站；既有网站收藏不被自动深抓", "card": "T18"},
+    "V26": {"fixture": "文章/动态表格/视频各一（离线）", "assert": "速览→要点→出处→详情；失败摘要不遮正文；切视图零重复计费", "card": "T19"},
+    "V27": {"fixture": "专题+批注+关系+重抓/移除构造", "assert": "范围一致；历史批注保留原位置；建议未确认不入正式整理；删除专题不删资料", "card": "T20"},
+    "V28": {"fixture": "选定输出 + 恶意文件名/HTML 构造", "assert": "独立可读可核引文；零秘密/私密路径/脚本执行；重复输出稳定", "card": "T21"},
+    "V29": {"fixture": "字幕/ASR/OCR/无媒体/近似时码构造（fake 或既有派生）", "assert": "精度/来源真实；补件与重跑不互删；未授权调用 0", "card": "T22"},
+    "V30": {"fixture": "随机种子固定的 50/500/2000 代表库构造器", "assert": "耗时/内存/正确性带 p50/p95；无死锁/重复执行/arena 膨胀", "card": "T23"},
+    "V31": {"fixture": "深浅色/桌面/SSE 断线（本轮新页面）", "assert": "可读；断线恢复以库为准", "card": "T19,T24"},
+    "V32": {"fixture": "升级前/后备份与独立恢复演练", "assert": "不在备份目录预演；原件哈希不变；正式根不移动", "card": "T25,T26,T27"}
+  },
+  "frozen_bug_baselines": {
+    "note": "保留原错误结果作为反例基线（不覆盖）；修复后新增结果并列登记",
+    "goat_http": {"documents": 4, "chars": 126, "coverage_complete": 1, "search_hits_terms": 0},
+    "features_search": "五类独有词 in_documents 全 false/搜索 0",
+    "user_metadata_search": "capture_note/manual_note/custom_title 命中 0；original_title/tag 可命中",
+    "removed_candidates": {"after_hits": 0, "after_total": 5, "ask_removed_evidence": "8/8"},
+    "hash_routes": {"same_identity": true},
+    "fidelity": {"reversal_retained": true}
+  }
+}

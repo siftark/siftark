@@ -1,0 +1,183 @@
+"""Tests for shared Pinned-IP safe_media downloader and raster verifier."""
+
+from __future__ import annotations
+
+import io
+
+import httpx
+from PIL import Image
+
+from siftark.media.safe_media import (
+    STATIC_RASTER_MIME,
+    WEB_RASTER_MIME,
+    MediaPolicy,
+    SafeMediaSession,
+    verify_raster_bytes,
+)
+from siftark.policy import load_policy
+from siftark.policy.network import NetworkGuard
+
+
+def _png_bytes(size=(4, 4), color=(10, 120, 220)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _animated_gif_bytes() -> bytes:
+    buf = io.BytesIO()
+    f1 = Image.new("RGB", (4, 4), (255, 0, 0))
+    f2 = Image.new("RGB", (4, 4), (0, 255, 0))
+    f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    return buf.getvalue()
+
+
+def _single_frame_gif_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (20, 180, 90)).save(buf, format="GIF")
+    return buf.getvalue()
+
+
+def _guard(tmp_path, ips=("93.184.216.34",)):
+    from siftark.policy.default import write_default_policy
+
+    policy_path = write_default_policy(tmp_path / "policy.json")
+    return NetworkGuard(load_policy(policy_path), resolver=lambda _host: list(ips))
+
+
+def test_strips_cookie_auth_and_applies_policy_referer(tmp_path):
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["cookie"] = req.headers.get("cookie")
+        seen["auth"] = req.headers.get("authorization")
+        seen["referer"] = req.headers.get("referer")
+        seen["enc"] = req.headers.get("accept-encoding")
+        return httpx.Response(200, content=_png_bytes(), headers={"Content-Type": "image/png"})
+
+    policy = MediaPolicy(
+        allowed_hosts=frozenset({"mmbiz.qpic.cn"}),
+        allowed_mime=STATIC_RASTER_MIME,
+        referer_for_url=lambda _u: "https://mp.weixin.qq.com/",
+    )
+    with SafeMediaSession(
+        _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+    ) as session:
+        res = session.fetch("https://mmbiz.qpic.cn/mmbiz_png/abc/640")
+    assert res.status == "saved"
+    assert seen["cookie"] is None
+    assert seen["auth"] is None
+    assert seen["referer"] == "https://mp.weixin.qq.com/"
+    assert seen["enc"] == "identity"
+
+
+def test_rejects_header_only_fake_png_and_compressed_encoding(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "fake" in str(req.url):
+            return httpx.Response(
+                200,
+                content=b"\x89PNG\r\n\x1a\nfake-body",
+                headers={"Content-Type": "image/png"},
+            )
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(_png_bytes()),
+            headers={"Content-Type": "image/png", "Content-Encoding": "gzip"},
+        )
+
+    policy = MediaPolicy(allowed_mime=STATIC_RASTER_MIME)
+    with SafeMediaSession(
+        _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+    ) as session:
+        fake = session.fetch("https://cdn.example.com/fake.png")
+        comp = session.fetch("https://cdn.example.com/comp.png")
+    assert fake.status == "failed" and fake.reason == "decode_failed"
+    assert comp.status == "failed" and comp.reason == "unsupported_encoding"
+
+
+def test_single_frame_gif_allowed_but_animated_rejected(tmp_path):
+    single = _single_frame_gif_bytes()
+    anim = _animated_gif_bytes()
+    meta = verify_raster_bytes(single, ".gif", allow_single_frame_gif=True)
+    assert meta.frames == 1 and meta.format == "GIF"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = anim if "anim" in str(req.url) else single
+        return httpx.Response(200, content=body, headers={"Content-Type": "image/gif"})
+
+    policy = MediaPolicy(allowed_mime=WEB_RASTER_MIME, allow_single_frame_gif=True)
+    with SafeMediaSession(
+        _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+    ) as session:
+        ok = session.fetch("https://cdn.example.com/single.gif")
+        bad = session.fetch("https://cdn.example.com/anim.gif")
+    assert ok.status == "saved" and ok.ext == ".gif"
+    assert bad.status == "failed" and bad.reason == "animated_image"
+
+
+def test_rejects_redirect_to_private_ip_and_streams_byte_cap(tmp_path):
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "redir" in str(req.url):
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1/secret.png"})
+        return httpx.Response(200, content=_png_bytes(), headers={"Content-Type": "image/png"})
+
+    policy = MediaPolicy(allowed_mime=STATIC_RASTER_MIME, max_total_bytes=32)
+    with SafeMediaSession(
+        _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+    ) as session:
+        r1 = session.fetch("https://cdn.example.com/redir.png")
+        r2 = session.fetch("https://cdn.example.com/big.png")
+    assert r1.status == "failed" and r1.reason == "forbidden_target"
+    assert r2.status == "failed" and r2.reason == "too_large"
+
+
+def test_streaming_deadline_aborts_slow_trickle_chunks_without_buffering(tmp_path, monkeypatch):
+    import siftark.media.safe_media as sm
+
+    now = [100.0]
+    yielded = [0]
+
+    class TrickleStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(10):
+                yielded[0] += 1
+                now[0] += 0.6
+                yield b"a" * 64
+
+    monkeypatch.setattr(sm.time, "monotonic", lambda: now[0])
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png"},
+            stream=TrickleStream(),
+        )
+
+    policy = MediaPolicy(allowed_mime=STATIC_RASTER_MIME, total_budget=1.0)
+    with SafeMediaSession(
+        _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+    ) as session:
+        res = session.fetch("https://cdn.example.com/slow.png")
+    assert res.status == "failed" and res.reason == "budget_exceeded"
+    assert yielded[0] <= 2
+
+
+def test_max_dimension_rejected_before_pixel_load(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from PIL.Image import Image as PilImage
+
+    big = _png_bytes(size=(600, 600))
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=big, headers={"Content-Type": "image/png"})
+
+    policy = MediaPolicy(allowed_mime=STATIC_RASTER_MIME, max_dimension=512)
+    with (
+        patch.object(PilImage, "load", side_effect=AssertionError("must not decode")),
+        SafeMediaSession(
+            _guard(tmp_path), policy, transport=httpx.MockTransport(handler)
+        ) as session,
+    ):
+        res = session.fetch("https://cdn.example.com/avatar.png")
+    assert res.status == "failed" and res.reason == "dimensions_exceeded"

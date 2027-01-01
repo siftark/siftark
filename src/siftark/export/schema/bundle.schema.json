@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clip-library.local/schemas/export-bundle-v1.json",
+  "title": "clip-library 输出 bundle（schema_version 1，契约 2026-10-06 §6）",
+  "description": "选定资料的结构化导出：items 逐字段携带资源/capture 身份、来源 URL、捕获时间、可选原文块、可选摘要、笔记、标签、引文（doc_id+逐字 quote）、附件（描述+哈希，永不写内容）、分层质量与缺失清单；missing_report 汇总排除/截断/缺原件原因。硬性纪律：零凭证、零 '~' 私密绝对路径、零脚本可执行内容、原始 HTML 仅作显式命名隔离附件、不因导出下载远端文件。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "generated_at", "scope", "items", "missing_report"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "generated_at": {"type": "string", "minLength": 1},
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "count", "description"],
+      "properties": {
+        "kind": {"enum": ["resources", "captures", "topic"]},
+        "resource_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "capture_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "topic_id": {"type": "string", "minLength": 1},
+        "topic_title": {"type": ["string", "null"]},
+        "count": {"type": "integer", "minimum": 0},
+        "description": {"type": "string", "minLength": 1}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "resources"}}, "required": ["kind"]},
+          "then": {"required": ["resource_ids"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "captures"}}, "required": ["kind"]},
+          "then": {"required": ["capture_ids"]}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "topic"}}, "required": ["kind"]},
+          "then": {"required": ["topic_id"]}
+        }
+      ]
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "resource_id",
+          "title",
+          "submitted_url",
+          "captured_at",
+          "notes",
+          "tags",
+          "citations",
+          "attachments",
+          "quality",
+          "missing"
+        ],
+        "properties": {
+          "resource_id": {"type": "string", "minLength": 1},
+          "capture_id": {"type": "string", "minLength": 1},
+          "title": {"type": ["string", "null"]},
+          "submitted_url": {"type": ["string", "null"]},
+          "captured_at": {"type": ["string", "null"]},
+          "origin_blocks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "doc_id",
+                "ord",
+                "kind",
+                "origin",
+                "section",
+                "anchor",
+                "start_ms",
+                "end_ms",
+                "timecode_precision",
+                "text"
+              ],
+              "properties": {
+                "doc_id": {"type": "string", "minLength": 1},
+                "ord": {"type": ["integer", "null"]},
+                "kind": {"type": "string", "minLength": 1},
+                "origin": {"type": "string", "minLength": 1},
+                "section": {"type": "array", "items": {"type": "string"}},
+                "anchor": {"type": ["string", "null"]},
+                "start_ms": {"type": ["integer", "null"]},
+                "end_ms": {"type": ["integer", "null"]},
+                "timecode_precision": {"type": ["string", "null"]},
+                "text": {"type": "string"}
+              }
+            }
+          },
+          "summary": {"type": ["string", "null"]},
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "note_id",
+                "kind",
+                "body",
+                "author",
+                "status",
+                "capture_id",
+                "doc_id",
+                "created_at"
+              ],
+              "properties": {
+                "note_id": {"type": "string", "minLength": 1},
+                "kind": {"type": "string", "minLength": 1},
+                "body": {"type": "string"},
+                "author": {"type": "string", "minLength": 1},
+                "status": {"type": "string", "minLength": 1},
+                "capture_id": {"type": ["string", "null"]},
+                "doc_id": {"type": ["string", "null"]},
+                "created_at": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "tags": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "citations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["doc_id", "quote", "section"],
+              "properties": {
+                "doc_id": {"type": "string", "minLength": 1},
+                "quote": {"type": "string", "minLength": 1},
+                "section": {"type": "array", "items": {"type": "string"}},
+                "timecode": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "artifact_id",
+                "capture_id",
+                "kind",
+                "path",
+                "mime",
+                "bytes",
+                "sha256",
+                "description",
+                "copied_file"
+              ],
+              "properties": {
+                "artifact_id": {"type": "string", "minLength": 1},
+                "capture_id": {"type": "string", "minLength": 1},
+                "kind": {"type": "string", "minLength": 1},
+                "path": {"type": "string"},
+                "mime": {"type": ["string", "null"]},
+                "bytes": {"type": ["integer", "null"], "minimum": 0},
+                "sha256": {"type": ["string", "null"]},
+                "description": {"type": "string", "minLength": 1},
+                "copied_file": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "quality": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": [
+              "fetch",
+              "extract",
+              "index_status",
+              "summary_status",
+              "sections_found",
+              "missing_detail",
+              "method",
+              "checked_at",
+              "confidence"
+            ],
+            "properties": {
+              "fetch": {"type": "string", "minLength": 1},
+              "extract": {"type": "string", "minLength": 1},
+              "index_status": {"type": "string", "minLength": 1},
+              "summary_status": {"type": "string", "minLength": 1},
+              "sections_found": {
+                "type": ["array", "null"],
+                "items": {"type": "object"}
+              },
+              "missing_detail": {"type": "array"},
+              "method": {"type": ["string", "null"]},
+              "checked_at": {"type": "string", "minLength": 1},
+              "confidence": {"type": "string", "minLength": 1}
+            }
+          },
+          "missing": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "missing_report": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["resource_id", "reason"],
+        "properties": {
+          "resource_id": {"type": "string", "minLength": 1},
+          "capture_id": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

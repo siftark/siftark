@@ -1,0 +1,44 @@
+{
+  "id": "dQw4w9WgXcQ",
+  "title": "本地优先收藏库设计谈（YouTube 期）",
+  "uploader": "示例科技频道",
+  "channel": "示例科技频道",
+  "duration": 28.0,
+  "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+  "description": "聊本地优先内容收藏的动机与架构（fixture：带人工字幕）。",
+  "upload_date": "20260918",
+  "is_live": false,
+  "live_status": "not_live",
+  "subtitles": {
+    "zh-Hans": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=zh-Hans",
+        "name": "中文（简体）"
+      }
+    ],
+    "en": [
+      {
+        "ext": "vtt",
+        "url": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en",
+        "name": "English"
+      }
+    ]
+  },
+  "automatic_captions": {
+    "en": [
+      {
+        "ext": "json3",
+        "url": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&kind=asr",
+        "name": "English (auto-generated)"
+      }
+    ],
+    "zh-Hans-en": [
+      {
+        "ext": "json3",
+        "url": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=zh-Hans&kind=asr&track=xx",
+        "name": "中文（简体，自动翻译）"
+      }
+    ]
+  }
+}

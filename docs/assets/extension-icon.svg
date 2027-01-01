@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <title>Siftark (纸燕) Browser Extension Icon</title>
+  <defs>
+
+    <linearGradient id="ext_vesselBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2A2724"/>
+      <stop offset="48%" stop-color="#1C1A17"/>
+      <stop offset="100%" stop-color="#12110F"/>
+    </linearGradient>
+    <linearGradient id="ext_vesselRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#57524C" stop-opacity="0.72"/>
+      <stop offset="45%" stop-color="#38342F" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#2C2925" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryWing" x1="10%" y1="15%" x2="90%" y2="85%">
+      <stop offset="0%" stop-color="#FBF8F1"/>
+      <stop offset="100%" stop-color="#ECE4D4"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryBack" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2EBDC"/>
+      <stop offset="100%" stop-color="#DDD4C2"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryBright" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FCF9F3"/>
+      <stop offset="100%" stop-color="#F3EDE0"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryTorsoMid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F5EFE3"/>
+      <stop offset="100%" stop-color="#E5DDD0"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryNeck" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EFE8D9"/>
+      <stop offset="100%" stop-color="#DED5C4"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryHead" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FAF6ED"/>
+      <stop offset="100%" stop-color="#EAE2D2"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryBelly" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F3ECE0"/>
+      <stop offset="100%" stop-color="#DFD6C5"/>
+    </linearGradient>
+    <linearGradient id="ext_ivoryTailLower" x1="50%" y1="0%" x2="30%" y2="100%">
+      <stop offset="0%" stop-color="#CFC6B4"/>
+      <stop offset="35%" stop-color="#E7DFCE"/>
+      <stop offset="100%" stop-color="#EFE8DA"/>
+    </linearGradient>
+    <linearGradient id="ext_vermilion" x1="30%" y1="0%" x2="65%" y2="100%">
+      <stop offset="0%" stop-color="#DF4735"/>
+      <stop offset="52%" stop-color="#C93B2B"/>
+      <stop offset="100%" stop-color="#A62A1D"/>
+    </linearGradient>
+
+  </defs>
+
+  <!-- Warm matte charcoal Apple-style continuous squircle -->
+  <path d="M 44.644,2.000 L 83.356,2.000 C 99.340,2.000 111.306,2.000 117.841,10.159 C 126.000,16.694 126.000,28.660 126.000,44.644 L 126.000,83.356 C 126.000,99.340 126.000,111.306 117.841,117.841 C 111.306,126.000 99.340,126.000 83.356,126.000 L 44.644,126.000 C 28.660,126.000 16.694,126.000 10.159,117.841 C 2.000,111.306 2.000,99.340 2.000,83.356 L 2.000,44.644 C 2.000,28.660 2.000,16.694 10.159,10.159 C 16.694,2.000 28.660,2.000 44.644,2.000 Z" fill="url(#ext_vesselBg)"/>
+  <path d="M 45.112,3.500 L 82.888,3.500 C 98.485,3.500 110.162,3.500 116.538,11.462 C 124.500,17.838 124.500,29.515 124.500,45.112 L 124.500,82.888 C 124.500,98.485 124.500,110.162 116.538,116.538 C 110.162,124.500 98.485,124.500 82.888,124.500 L 45.112,124.500 C 29.515,124.500 17.838,124.500 11.462,116.538 C 3.500,110.162 3.500,98.485 3.500,82.888 L 3.500,45.112 C 3.500,29.515 3.500,17.838 11.462,11.462 C 17.838,3.500 29.515,3.500 45.112,3.500 Z" fill="none" stroke="url(#ext_vesselRim)" stroke-width="1.2" opacity="0.68"/>
+
+  <!-- Origami Swallow with Vermilion Cinnabar Wing Fold -->
+<g transform="translate(-5.20,-6.35) scale(0.140000)">
+  <polygon points="132.0,215.0 392.0,276.0 330.0,130.0 576.0,266.0 644.0,396.0 706.0,350.0 800.0,358.0 820.0,390.0 868.0,410.0 773.0,444.0 726.0,570.0 457.0,671.0 300.0,875.0 335.0,716.0 132.0,782.0 451.0,540.0 390.0,464.0" fill="#070605" fill-opacity="0.42" transform="translate(8,14)"/>
+  <polygon id="ext_back-wing-upper" points="330.0,130.0 576.0,266.0 495.0,300.0 392.0,276.0" fill="url(#ext_ivoryBack)" stroke="url(#ext_ivoryBack)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_back-wing-crease" points="495.0,300.0 576.0,266.0 528.0,340.0" fill="#C7BDA9" stroke="#C7BDA9" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_back-wing-lower" points="576.0,266.0 644.0,396.0 604.0,428.0 528.0,340.0" fill="#DDD4C2" stroke="#DDD4C2" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_tail-lower" points="335.0,716.0 457.0,671.0 300.0,875.0" fill="url(#ext_ivoryTailLower)" stroke="url(#ext_ivoryTailLower)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_front-wing-main" points="132.0,215.0 495.0,294.0 376.0,456.0" fill="url(#ext_ivoryWing)" stroke="url(#ext_ivoryWing)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_vermilion-fold" points="495.0,294.0 451.0,542.0 376.0,456.0" fill="url(#ext_vermilion)" stroke="url(#ext_vermilion)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_torso-upper" points="495.0,300.0 604.0,428.0 451.0,540.0" fill="url(#ext_ivoryTorsoMid)" stroke="url(#ext_ivoryTorsoMid)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_torso-chest" points="451.0,540.0 604.0,428.0 726.0,570.0" fill="url(#ext_ivoryBright)" stroke="url(#ext_ivoryBright)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_torso-neck" points="604.0,428.0 706.0,350.0 726.0,570.0" fill="url(#ext_ivoryNeck)" stroke="url(#ext_ivoryNeck)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_underbelly" points="451.0,540.0 726.0,570.0 368.0,705.0" fill="url(#ext_ivoryBelly)" stroke="url(#ext_ivoryBelly)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_tail-upper" points="451.0,540.0 368.0,705.0 132.0,782.0" fill="url(#ext_ivoryBright)" stroke="url(#ext_ivoryBright)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_head-cheek" points="706.0,350.0 800.0,358.0 773.0,444.0 726.0,570.0" fill="url(#ext_ivoryHead)" stroke="url(#ext_ivoryHead)" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_beak-shadow" points="800.0,358.0 820.0,390.0 773.0,444.0" fill="#CBC1AE" stroke="#CBC1AE" stroke-width="1.2" stroke-linejoin="miter"/>
+  <polygon id="ext_beak-tip" points="820.0,390.0 868.0,410.0 773.0,444.0" fill="#F4EFE4" stroke="#F4EFE4" stroke-width="1.2" stroke-linejoin="miter"/>
+  <line x1="495.0" y1="300.0" x2="451.0" y2="540.0" stroke="#9B2518" stroke-width="1.2" stroke-linecap="round" opacity="0.55"/>
+  <line x1="495.0" y1="300.0" x2="390.0" y2="464.0" stroke="#A62B1E" stroke-width="0.9" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="604.0" y2="428.0" stroke="#D6CDBC" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="726.0" y2="570.0" stroke="#D1C7B5" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  <line x1="604.0" y1="428.0" x2="726.0" y2="570.0" stroke="#CFC5B2" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+  <line x1="706.0" y1="350.0" x2="726.0" y2="570.0" stroke="#C9BFAC" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/>
+  <line x1="451.0" y1="540.0" x2="368.0" y2="705.0" stroke="#CFC5B2" stroke-width="1.0" stroke-linecap="round" opacity="0.55"/>
+</g>
+</svg>

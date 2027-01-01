@@ -1,0 +1,851 @@
+"""Bundle the locked native renderer and its own relocatable uv CPython runtime."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import plistlib
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+import offline_model
+from versioning import git_release_metadata, read_bundle_version, sha256_file
+
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parents[1]
+NATIVE = PROJECT / "desktop-native"
+DEFAULT_APP_NAME = "Siftark"
+DEFAULT_BUNDLE_ID = "app.siftark.desktop"
+DEFAULT_HOST_NAME = "app.siftark.clipper"
+LEGAL_RESOURCE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
+EXTENSION_LEGAL_FILES = ("LICENSE", "NOTICE")
+NEUTRAL_RUNTIME_PREFIX = "/opt/siftark-runtime"
+
+_SAFE_ICON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_LAUNCHER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}-host$")
+_SAFE_CLI_CMD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_DNS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$")
+# Aligned with Chromium Native Messaging and siftark.desktop.native_host.is_valid_host_name.
+_SAFE_HOST_NAME_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
+_FORBIDDEN_PACKAGED_CLI = frozenset(
+    {
+        "approve",
+        "approve-request",
+        "deep-read",
+        "vision-sample",
+        "backup",
+        "restore-backup",
+        "import-file",
+        "import-video",
+        "native",
+        "ui",
+        "worker",
+    }
+)
+_FORBIDDEN_SITE_PATTERNS = ("pywebview", "webview", "pyobjc", "objc", "AppKit", "WebKit")
+
+
+def run(*args: str | Path, cwd: Path = PROJECT, env: dict[str, str] | None = None) -> None:
+    subprocess.run(args, cwd=cwd, env=env, check=True)
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug or "custom"
+
+
+def is_valid_host_name(value: str) -> bool:
+    return len(value) <= 128 and bool(_SAFE_HOST_NAME_RE.fullmatch(value))
+
+
+def resolve_archive_targets(
+    *,
+    out: Path,
+    version: str,
+    app_name: str,
+    host_name: str,
+    has_extension_overlay: bool,
+    build_dmg: bool,
+    dmg_out: Path | None,
+    build_ext_zip: bool,
+    ext_zip_out: Path | None,
+    overwrite_artifacts: bool,
+) -> tuple[Path | None, Path | None, str]:
+    """Compute and validate DMG/ZIP output paths, preventing collisions and overwrites."""
+    dmg_target: Path | None = None
+    if build_dmg:
+        dmg_target = (
+            dmg_out.expanduser().resolve()
+            if dmg_out is not None
+            else (out.parent / f"{app_name}-{version}-arm64.dmg").resolve()
+        )
+
+    ext_zip_target: Path | None = None
+    ext_archive_dir = "siftark-browser-extension"
+    if build_ext_zip:
+        if ext_zip_out is not None:
+            ext_zip_target = ext_zip_out.expanduser().resolve()
+        elif app_name.lower() != DEFAULT_APP_NAME.lower():
+            slug = _slugify(app_name)
+            ext_archive_dir = f"{slug}-browser-extension"
+            ext_zip_target = (out.parent / f"{slug}-browser-extension-{version}.zip").resolve()
+        elif has_extension_overlay or host_name != DEFAULT_HOST_NAME:
+            ext_archive_dir = "siftark-custom-browser-extension"
+            ext_zip_target = (
+                out.parent / f"siftark-custom-browser-extension-{version}.zip"
+            ).resolve()
+        else:
+            ext_zip_target = (out.parent / f"siftark-browser-extension-{version}.zip").resolve()
+
+    if (
+        dmg_target is not None
+        and ext_zip_target is not None
+        and str(dmg_target).lower() == str(ext_zip_target).lower()
+    ):
+        raise SystemExit(
+            "--dmg-out and --extension-zip-out must not resolve to the same path: "
+            f"{dmg_target}"
+        )
+
+    if dmg_target is not None and dmg_target.exists() and not overwrite_artifacts:
+        raise SystemExit(
+            f"{dmg_target.name} already exists; pass --overwrite-artifacts or --dmg-out."
+        )
+    if ext_zip_target is not None and ext_zip_target.exists() and not overwrite_artifacts:
+        raise SystemExit(
+            f"{ext_zip_target.name} already exists; "
+            "pass --overwrite-artifacts or --extension-zip-out."
+        )
+    return dmg_target, ext_zip_target, ext_archive_dir
+
+
+def _assert_no_legacy_gui_packages(packages: Path) -> None:
+    for entry in packages.iterdir():
+        lowered = entry.name.lower()
+        for forbidden in _FORBIDDEN_SITE_PATTERNS:
+            fl = forbidden.lower()
+            if (
+                lowered == fl
+                or lowered == f"{fl}.py"
+                or lowered.startswith(f"{fl}-")
+                or lowered.startswith(f"{fl}_")
+            ):
+                raise RuntimeError(
+                    f"Bundled site-packages must not contain legacy GUI dep: {entry.name}"
+                )
+
+
+def _remove_pycache(root: Path) -> None:
+    for cache_dir in list(root.rglob("__pycache__")):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir)
+    for pyc in list(root.rglob("*.pyc")):
+        if pyc.is_file():
+            pyc.unlink()
+
+
+def _scrub_runtime_host_paths(target: Path, base_prefix: Path) -> None:
+    """Remove build-machine paths from staged dylib install names, sysconfig, and dist-info."""
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    dylib = target / "lib" / f"lib{version}.dylib"
+    if dylib.is_file() and not dylib.is_symlink():
+        dylib.chmod(dylib.stat().st_mode | 0o200)
+        run("install_name_tool", "-id", f"@rpath/lib{version}.dylib", dylib, cwd=target)
+        run("codesign", "--force", "--sign", "-", "--timestamp=none", dylib, cwd=target)
+
+    packages = target / "lib" / version / "site-packages"
+    bin_dir = packages / "bin"
+    if bin_dir.exists():
+        shutil.rmtree(bin_dir)
+    for direct_url in packages.glob("*.dist-info/direct_url.json"):
+        direct_url.unlink(missing_ok=True)
+
+    home = Path.home().resolve()
+    replacements = sorted(
+        {
+            str(base_prefix.resolve()): NEUTRAL_RUNTIME_PREFIX,
+            str(base_prefix): NEUTRAL_RUNTIME_PREFIX,
+            str(PROJECT.resolve()): "/siftark-src",
+            str(home): "/siftark-build",
+        }.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    stdlib_dir = target / "lib" / version
+    text_candidates = [
+        *stdlib_dir.glob("_sysconfigdata*.py"),
+        *(stdlib_dir.glob("config-*/Makefile")),
+    ]
+    for path in text_candidates:
+        if not path.is_file() or path.is_symlink():
+            continue
+        original = path.read_text(encoding="utf-8", errors="surrogateescape")
+        updated = original
+        for old, new in replacements:
+            if old:
+                updated = updated.replace(old, new)
+        if updated != original:
+            path.write_text(updated, encoding="utf-8", errors="surrogateescape")
+            if path.suffix == ".py":
+                relative = path.relative_to(target)
+                py_compile.compile(
+                    str(path),
+                    dfile=f"runtime/{relative}",
+                    doraise=True,
+                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+                )
+
+
+def _cargo_release_env() -> dict[str, str]:
+    """Build deterministic Cargo/Rust/Clang environment remapping host paths out of binaries."""
+    env = os.environ.copy()
+    home = Path.home().resolve()
+    cargo_home = Path(env.get("CARGO_HOME") or (home / ".cargo")).expanduser().resolve()
+    rustup_home = Path(env.get("RUSTUP_HOME") or (home / ".rustup")).expanduser().resolve()
+    sysroot_proc = subprocess.run(
+        ["rustc", "--print", "sysroot"],
+        cwd=NATIVE,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sysroot = Path(sysroot_proc.stdout.strip()).resolve()
+
+    # rustc checks --remap-path-prefix in reverse order (last matching prefix wins),
+    # so list broader prefixes first and more specific subdirectories last.
+    remaps = [
+        (str(home), "/siftark-build"),
+        (str(cargo_home), "/cargo"),
+        (str(rustup_home), "/rustup"),
+        (str(sysroot), "/rustc-sysroot"),
+        (str(PROJECT.resolve()), "/siftark-src"),
+    ]
+    remap_flags = [f"--remap-path-prefix={src}={dst}" for src, dst in remaps]
+    existing_rustflags = env.get("RUSTFLAGS", "").strip().split()
+    env["RUSTFLAGS"] = " ".join([*existing_rustflags, *remap_flags])
+
+    c_remaps = [
+        f"-fdebug-prefix-map={PROJECT.resolve()}=/siftark-src",
+        f"-fmacro-prefix-map={PROJECT.resolve()}=/siftark-src",
+        f"-fdebug-prefix-map={home}=/siftark-build",
+        f"-fmacro-prefix-map={home}=/siftark-build",
+    ]
+    for var in ("CFLAGS", "OBJCFLAGS"):
+        prev = env.get(var, "").strip()
+        env[var] = " ".join([*(prev.split() if prev else []), *c_remaps])
+    return env
+
+
+def _assert_no_host_path_leaks(root: Path) -> None:
+    """Fail the build if any staged bundle file leaks the build-machine home path or username."""
+    home = Path.home().resolve()
+    user = home.name
+    home_bytes = str(home).encode("utf-8")
+    user_path_bytes = f"/Users/{user}".encode()
+    generic_users = {"runner", "admin", "user", "root", "build", "ci", "macos", "ubuntu"}
+    check_bare_user = len(user) >= 4 and user.lower() not in generic_users
+    bare_user_bytes = user.encode("utf-8") if check_bare_user else b""
+
+    leaks: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        data = path.read_bytes()
+        rel = path.relative_to(root).as_posix()
+        home_hits = data.count(home_bytes) + data.count(user_path_bytes)
+        bare_hits = data.count(bare_user_bytes) if bare_user_bytes else 0
+        if home_hits or bare_hits:
+            leaks.append(f"{rel} (home_path={home_hits}, username={bare_hits})")
+    if leaks:
+        summary = "\n  ".join(leaks[:20])
+        raise RuntimeError(
+            f"Staged bundle leaks build-machine host paths ({len(leaks)} file(s)):\n  {summary}"
+        )
+
+
+def bundle_runtime(
+    target: Path,
+    staging: Path,
+    extra_packages: list[Path],
+) -> None:
+    prefix = Path(sys.base_prefix)
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if not (prefix / "lib" / f"lib{version}.dylib").is_file():
+        raise SystemExit("Please build using a relocatable uv-managed CPython runtime.")
+    (target / "bin").mkdir(parents=True)
+    shutil.copy2(prefix / "bin" / version, target / "bin" / "python3")
+    shutil.copytree(
+        prefix / "lib",
+        target / "lib",
+        symlinks=True,
+        ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", "pkgconfig"),
+    )
+    packages = target / "lib" / version / "site-packages"
+    lock = staging / "requirements.txt"
+    with lock.open("w", encoding="utf-8") as output:
+        subprocess.run(
+            ["uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--no-editable"],
+            cwd=PROJECT,
+            stdout=output,
+            check=True,
+        )
+    run(
+        "uv",
+        "pip",
+        "install",
+        "--no-deps",
+        "--require-hashes",
+        "--link-mode",
+        "copy",
+        "--python",
+        sys.executable,
+        "--target",
+        packages,
+        "-r",
+        lock,
+    )
+    shutil.copytree(
+        PROJECT / "src" / "siftark",
+        packages / "siftark",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+    )
+    for extra_pkg in extra_packages:
+        resolved_pkg = extra_pkg.expanduser().resolve()
+        if not resolved_pkg.exists():
+            raise SystemExit(f"--extra-package not found: {resolved_pkg}")
+        run(
+            "uv",
+            "pip",
+            "install",
+            "--no-deps",
+            "--link-mode",
+            "copy",
+            "--python",
+            sys.executable,
+            "--target",
+            packages,
+            str(resolved_pkg),
+        )
+    _remove_pycache(packages)
+    _scrub_runtime_host_paths(target, prefix)
+    _assert_no_legacy_gui_packages(packages)
+    for path in target.rglob("*"):
+        if path.is_symlink() and not path.resolve().is_relative_to(target):
+            raise ValueError(f"Bundled runtime contains external symlink: {path}")
+    run(
+        target / "bin" / "python3",
+        "-I",
+        "-B",
+        HERE / "prepare_runtime.py",
+        target,
+        cwd=staging,
+    )
+
+
+def inspect_staged_plugins(
+    runtime: Path,
+    staging: Path,
+    *,
+    strict_extra_packages: bool = False,
+) -> dict[str, list[str]]:
+    """Query the staged isolated runtime for installed plugins, failing fast on load errors."""
+    probe = (
+        "import importlib.metadata, json, sys\n"
+        "from siftark.plugins import ENTRY_POINT_GROUP, Plugin\n"
+        "strict = sys.argv[1] == '1'\n"
+        "eps = list(importlib.metadata.entry_points(group=ENTRY_POINT_GROUP))\n"
+        "if strict and not eps:\n"
+        "    raise SystemExit(\n"
+        "        'ERROR: --extra-package supplied but no siftark.plugins entry points found'\n"
+        "    )\n"
+        "plugins = []\n"
+        "for ep in eps:\n"
+        "    obj = ep.load()\n"
+        "    plugin = obj() if callable(obj) and not isinstance(obj, Plugin) else obj\n"
+        "    if not isinstance(plugin, Plugin):\n"
+        "        raise SystemExit(\n"
+        "            f'ERROR: plugin entry point {ep.name!r} returned '\n"
+        "            f'{type(plugin).__name__}, expected Plugin'\n"
+        "        )\n"
+        "    plugins.append(plugin)\n"
+        "cli_cmds = sorted(\n"
+        "    {c.split(':', 1)[0] for p in plugins for c in p.packaged_cli_commands if c}\n"
+        ")\n"
+        "print(json.dumps({\n"
+        "    'plugins': [p.name for p in plugins],\n"
+        "    'launchers': sorted({b.launcher_name for p in plugins for b in p.browsers}),\n"
+        "    'cli_commands': cli_cmds,\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [
+            str(runtime / "bin" / "python3"),
+            "-IB",
+            "-c",
+            probe,
+            "1" if strict_extra_packages else "0",
+        ],
+        cwd=staging,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SystemExit(f"Staged plugin verification failed:\n{detail}")
+    data = json.loads(proc.stdout)
+    launchers = [
+        name
+        for name in data.get("launchers", [])
+        if name != "host" and _SAFE_LAUNCHER_RE.fullmatch(name)
+    ]
+    cli_commands = [
+        cmd
+        for cmd in data.get("cli_commands", [])
+        if _SAFE_CLI_CMD_RE.fullmatch(cmd) and cmd not in _FORBIDDEN_PACKAGED_CLI
+    ]
+    return {
+        "plugins": list(data.get("plugins", [])),
+        "launchers": launchers,
+        "cli_commands": cli_commands,
+    }
+
+
+def _copy_extension_overlay(overlay_dirs: list[Path], target_ext: Path) -> None:
+    skip_names = {".DS_Store", "__pycache__", "node_modules"}
+    for raw_dir in overlay_dirs:
+        overlay_root = raw_dir.expanduser().resolve()
+        if not overlay_root.is_dir():
+            raise SystemExit(f"--extension-overlay directory not found: {overlay_root}")
+        for src in sorted(overlay_root.rglob("*")):
+            rel = src.relative_to(overlay_root)
+            if any(part in skip_names for part in rel.parts) or src.suffix == ".map":
+                continue
+            if src.is_symlink():
+                resolved = src.resolve()
+                if not resolved.is_relative_to(overlay_root):
+                    raise ValueError(f"Extension overlay symlink escapes root: {src}")
+                src = resolved
+            if not src.is_file():
+                continue
+            dest = target_ext / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+
+
+def _copy_icons_overlay(overlay_dirs: list[Path], target_icons: Path) -> list[str]:
+    copied: list[str] = []
+    for raw_dir in overlay_dirs:
+        overlay_root = raw_dir.expanduser().resolve()
+        if not overlay_root.is_dir():
+            raise SystemExit(f"--icons-overlay directory not found: {overlay_root}")
+        for src in sorted(overlay_root.iterdir()):
+            if src.suffix.lower() != ".svg":
+                continue
+            if src.is_symlink() or not src.is_file():
+                raise ValueError(f"Plugin icon must be a regular SVG file (no symlinks): {src}")
+            if not _SAFE_ICON_KEY_RE.fullmatch(src.stem):
+                raise ValueError(f"Unsafe plugin icon key: {src.name}")
+            target_icons.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target_icons / src.name)
+            copied.append(src.name)
+    return copied
+
+
+def _install_cli_wrapper(dest: Path, extra_commands: list[str]) -> None:
+    text = (HERE / "siftark").read_text(encoding="utf-8")
+    if extra_commands:
+        base_cmds = (
+            "version|capabilities|doctor|resources|video|actions|jobs|search|documents|"
+            "capture|summary|translate|index|mcp|embeddings"
+        )
+        extras = [cmd for cmd in extra_commands if cmd not in base_cmds.split("|")]
+        if extras:
+            joined = "|".join([base_cmds, *extras])
+            if f"    {base_cmds}) ;;" not in text:
+                raise RuntimeError("Unexpected packaging/macos/siftark allowlist format.")
+            text = text.replace(f"    {base_cmds}) ;;", f"    {joined}) ;;", 1)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    dest.chmod(0o755)
+
+
+def _build_dmg(app_bundle: Path, dmg_path: Path, volume_name: str) -> Path:
+    dmg_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dmg_path.parent, prefix=".dmg-") as temp:
+        stage = Path(temp) / "root"
+        stage.mkdir()
+        run("ditto", app_bundle, stage / app_bundle.name, cwd=dmg_path.parent)
+        # Standard macOS drag-to-Applications symlink inside the read-only DMG image.
+        os.symlink(Path("/") / "Applications", stage / "Applications")
+        run(
+            "hdiutil",
+            "create",
+            "-volname",
+            volume_name,
+            "-srcfolder",
+            stage,
+            "-ov",
+            "-format",
+            "UDZO",
+            dmg_path,
+            cwd=dmg_path.parent,
+        )
+    return dmg_path
+
+
+def _build_extension_zip(extension_dir: Path, zip_path: Path, *, archive_dir: str) -> Path:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    top_dir = Path(archive_dir)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for file_path in sorted(extension_dir.rglob("*")):
+            if not file_path.is_file() or file_path.name == ".DS_Store":
+                continue
+            arcname = (top_dir / file_path.relative_to(extension_dir)).as_posix()
+            info = zipfile.ZipInfo(arcname, date_time=(2026, 12, 31, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, file_path.read_bytes())
+        for legal_name in EXTENSION_LEGAL_FILES:
+            legal_src = PROJECT / legal_name
+            arcname = (top_dir / legal_name).as_posix()
+            info = zipfile.ZipInfo(arcname, date_time=(2026, 12, 31, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, legal_src.read_bytes())
+    return zip_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Build Siftark macOS .app bundles, DMG installer, and extension archive.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--sample-only", action="store_true")
+    parser.add_argument(
+        "--allow-dirty", action="store_true", help="Allow building from a dirty tree"
+    )
+    parser.add_argument(
+        "--overwrite-artifacts",
+        action="store_true",
+        help="Allow overwriting existing --dmg or --extension-zip output archives",
+    )
+    parser.add_argument(
+        "--app-name",
+        default=DEFAULT_APP_NAME,
+        help="macOS .app bundle display name (default: Siftark)",
+    )
+    parser.add_argument(
+        "--bundle-id",
+        default=DEFAULT_BUNDLE_ID,
+        help="macOS CFBundleIdentifier (default: app.siftark.desktop)",
+    )
+    parser.add_argument(
+        "--host-name",
+        default=DEFAULT_HOST_NAME,
+        help="Native Messaging host name (default: app.siftark.clipper)",
+    )
+    parser.add_argument(
+        "--extra-package",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Install an extra wheel or Python package directory into the bundled runtime"
+            " (repeatable)"
+        ),
+    )
+    parser.add_argument(
+        "--extension-overlay",
+        type=Path,
+        action="append",
+        default=[],
+        help="Overlay additional files into Contents/Resources/browser/extension/ (repeatable)",
+    )
+    parser.add_argument(
+        "--icons-overlay",
+        type=Path,
+        action="append",
+        default=[],
+        help="Copy plugin <key>.svg files into Contents/Resources/plugins/icons/ (repeatable)",
+    )
+    parser.add_argument(
+        "--dmg",
+        action="store_true",
+        help="Package the main .app bundle into a compressed UDZO .dmg",
+    )
+    parser.add_argument(
+        "--dmg-out",
+        type=Path,
+        default=None,
+        help="Explicit output path for the .dmg (implies --dmg)",
+    )
+    parser.add_argument(
+        "--extension-zip",
+        action="store_true",
+        help="Package the browser extension into a ZIP archive",
+    )
+    parser.add_argument(
+        "--extension-zip-out",
+        type=Path,
+        default=None,
+        help="Explicit output path for the extension ZIP (implies --extension-zip)",
+    )
+    model = parser.add_mutually_exclusive_group()
+    model.add_argument(
+        "--without-embeddings",
+        action="store_true",
+        help="Build lean bundle without offline embedding weights (default)",
+    )
+    model.add_argument(
+        "--with-embeddings",
+        "--download-embeddings",
+        dest="download_embeddings",
+        action="store_true",
+        help="Download and bundle the pinned offline Qwen3 embedding weights",
+    )
+    model.add_argument(
+        "--embedding-cache",
+        type=Path,
+        help="Bundle a pre-downloaded verified offline Qwen3 embedding snapshot",
+    )
+    args = parser.parse_args()
+
+    app_name = args.app_name.strip()
+    if not app_name or "/" in app_name or app_name in (".", ".."):
+        parser.error(f"Invalid --app-name: {args.app_name!r}")
+    if not _SAFE_DNS_ID_RE.fullmatch(args.bundle_id):
+        parser.error(f"Invalid --bundle-id: {args.bundle_id!r}")
+    if not is_valid_host_name(args.host_name):
+        parser.error(
+            f"Invalid --host-name: {args.host_name!r} "
+            "(expected lowercase dot-separated ASCII/digits/underscores, <=128 chars)"
+        )
+    if args.sample_only and (args.embedding_cache or args.download_embeddings):
+        parser.error("Sample-only bundle uses keyword search and does not bundle embeddings.")
+
+    build_dmg = args.dmg or args.dmg_out is not None
+    build_ext_zip = args.extension_zip or args.extension_zip_out is not None
+    if args.sample_only and (build_dmg or build_ext_zip):
+        parser.error("--dmg and --extension-zip require the full app build (not --sample-only).")
+
+    version, build = read_bundle_version(NATIVE / "Cargo.toml")
+    default_out = (
+        (PROJECT / "dist" / f"Siftark-{version}")
+        if app_name == DEFAULT_APP_NAME
+        else (PROJECT / "dist" / f"{app_name}-{version}")
+    )
+    out = args.out.expanduser().resolve() if args.out is not None else default_out.resolve()
+
+    dmg_target, ext_zip_target, ext_archive_dir = resolve_archive_targets(
+        out=out,
+        version=version,
+        app_name=app_name,
+        host_name=args.host_name,
+        has_extension_overlay=bool(args.extension_overlay),
+        build_dmg=build_dmg,
+        dmg_out=args.dmg_out,
+        build_ext_zip=build_ext_zip,
+        ext_zip_out=args.extension_zip_out,
+        overwrite_artifacts=args.overwrite_artifacts,
+    )
+
+    out.mkdir(parents=True, exist_ok=True)
+
+    meta = git_release_metadata(PROJECT)
+    if meta["dirty"] and not args.allow_dirty:
+        raise SystemExit(
+            "Working tree has uncommitted changes; commit first or pass --allow-dirty for previews."
+        )
+    built_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    demo_name = f"{app_name} Demo"
+    names = [demo_name] if args.sample_only else [demo_name, app_name]
+    for name in names:
+        if (out / f"{name}.app").exists():
+            raise SystemExit(f"{name}.app already exists; choose a fresh directory via --out.")
+    extension_dir = out / "Siftark Clipper"
+    if not args.sample_only and extension_dir.exists():
+        raise SystemExit(
+            f"{extension_dir.name} already exists; choose a fresh directory via --out."
+        )
+    version_manifest = out / "VERSION.json"
+    if version_manifest.exists():
+        raise SystemExit("VERSION.json already exists; choose a fresh directory via --out.")
+
+    icon = HERE / "AppIcon.icns"
+    if not icon.is_file():
+        raise SystemExit(f"Missing macOS AppIcon.icns at {icon}")
+    for legal_name in LEGAL_RESOURCE_FILES:
+        if not (PROJECT / legal_name).is_file():
+            raise SystemExit(f"Missing required legal notice file: {PROJECT / legal_name}")
+
+    snapshot = None
+    if args.embedding_cache:
+        snapshot = (
+            args.embedding_cache.expanduser()
+            / offline_model.FOLDER
+            / "snapshots"
+            / offline_model.REVISION
+        )
+    elif args.download_embeddings:
+        snapshot = offline_model.download()
+
+    run("cargo", "build", "--release", "--locked", cwd=NATIVE, env=_cargo_release_env())
+    binary = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release" / "siftark-desktop"
+    if not binary.is_absolute():
+        binary = NATIVE / binary
+    if not binary.is_file():
+        raise SystemExit(f"Expected compiled Rust binary at {binary}")
+
+    with tempfile.TemporaryDirectory(dir=out, prefix=".native-") as temp:
+        staging = Path(temp)
+        bundle_runtime(staging / "runtime", staging, args.extra_package)
+        plugin_info = inspect_staged_plugins(
+            staging / "runtime",
+            staging,
+            strict_extra_packages=bool(args.extra_package),
+        )
+
+        apps_manifest: dict[str, dict[str, object]] = {}
+        copied_icons: list[str] = []
+        for name in names:
+            demo = name == demo_name
+            bundle = staging / f"{name}.app"
+            contents = bundle / "Contents"
+            resources = contents / "Resources"
+            resources.mkdir(parents=True)
+            (contents / "MacOS").mkdir()
+            exe = "SiftarkDemo" if demo else "Siftark"
+            bundle_id = f"{args.bundle_id}.demo" if demo else args.bundle_id
+            info = {
+                "CFBundleDevelopmentRegion": "en",
+                "CFBundlePackageType": "APPL",
+                "CFBundleInfoDictionaryVersion": "6.0",
+                "CFBundleIconFile": "AppIcon",
+                "LSApplicationCategoryType": "public.app-category.productivity",
+                "LSMinimumSystemVersion": "14.0",
+                "NSHighResolutionCapable": True,
+                "CFBundleName": name,
+                "CFBundleDisplayName": name,
+                "CFBundleExecutable": exe,
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleVersion": build,
+                "CFBundleShortVersionString": version,
+                "SiftarkGitCommit": meta["commit"],
+                "SiftarkBuildDate": built_at,
+                "SiftarkNativeHost": args.host_name,
+                "NSPrincipalClass": "NSApplication",
+            }
+            (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+            shutil.copy2(binary, contents / "MacOS" / exe)
+            shutil.copy2(icon, resources / icon.name)
+            for legal_name in LEGAL_RESOURCE_FILES:
+                shutil.copy2(PROJECT / legal_name, resources / legal_name)
+            shutil.copytree(staging / "runtime", resources / "runtime", symlinks=True)
+            if args.icons_overlay:
+                copied_icons = _copy_icons_overlay(
+                    args.icons_overlay, resources / "plugins" / "icons"
+                )
+            if not demo:
+                _install_cli_wrapper(resources / "bin" / "siftark", plugin_info["cli_commands"])
+                browser = resources / "browser"
+                ext_target = browser / "extension"
+                shutil.copytree(
+                    PROJECT / "browser-extension",
+                    ext_target,
+                    ignore=shutil.ignore_patterns(".DS_Store", "*.map", "node_modules"),
+                )
+                if args.extension_overlay:
+                    _copy_extension_overlay(args.extension_overlay, ext_target)
+                if args.host_name != DEFAULT_HOST_NAME:
+                    (ext_target / "host_config.js").write_text(
+                        f"export const HOST_NAME = {json.dumps(args.host_name)};\n",
+                        encoding="utf-8",
+                    )
+                host_dest = browser / "host"
+                shutil.copy2(HERE / "browser-host", host_dest)
+                host_dest.chmod(0o755)
+                for launcher_name in plugin_info["launchers"]:
+                    extra_host = browser / launcher_name
+                    shutil.copy2(HERE / "browser-host", extra_host)
+                    extra_host.chmod(0o755)
+            if not demo and snapshot is not None:
+                offline_model.bundle(snapshot, resources / "embeddings")
+            run("codesign", "--force", "--sign", "-", "--timestamp=none", bundle)
+            run("codesign", "--verify", "--deep", "--strict", bundle)
+            _assert_no_host_path_leaks(bundle)
+            apps_manifest[f"{name}.app"] = {
+                "bundle_id": bundle_id,
+                "executable": exe,
+                "executable_sha256": sha256_file(contents / "MacOS" / exe),
+                "codesign_verified": True,
+            }
+
+        if not args.sample_only:
+            packaged = staging / f"{app_name}.app" / "Contents/Resources/browser/extension"
+            shutil.copytree(packaged, staging / extension_dir.name)
+
+        dmg_artifact: dict[str, object] | None = None
+        if dmg_target is not None:
+            _build_dmg(staging / f"{app_name}.app", dmg_target, app_name)
+            dmg_artifact = {
+                "file": dmg_target.name,
+                "bytes": dmg_target.stat().st_size,
+                "sha256": sha256_file(dmg_target),
+            }
+            print(dmg_target)
+
+        ext_zip_artifact: dict[str, object] | None = None
+        if ext_zip_target is not None:
+            _build_extension_zip(
+                staging / extension_dir.name, ext_zip_target, archive_dir=ext_archive_dir
+            )
+            ext_zip_artifact = {
+                "file": ext_zip_target.name,
+                "bytes": ext_zip_target.stat().st_size,
+                "sha256": sha256_file(ext_zip_target),
+            }
+            print(ext_zip_target)
+
+        manifest = {
+            "version": version,
+            "build": int(build),
+            "app_name": app_name,
+            "bundle_id": args.bundle_id,
+            "host_name": args.host_name,
+            "git_commit": meta["commit"],
+            "git_branch": meta["branch"],
+            "git_dirty": meta["dirty"],
+            "built_at": built_at,
+            "embeddings_revision": offline_model.REVISION if snapshot is not None else None,
+            "plugins": plugin_info["plugins"],
+            "plugin_launchers": plugin_info["launchers"],
+            "plugin_icons": copied_icons,
+            "apps": apps_manifest,
+            "dmg": dmg_artifact,
+            "extension_zip": ext_zip_artifact,
+        }
+        (staging / "VERSION.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        if not args.sample_only:
+            (staging / extension_dir.name).rename(extension_dir)
+        for name in names:
+            destination = out / f"{name}.app"
+            (staging / destination.name).rename(destination)
+            print(destination)
+        (staging / "VERSION.json").rename(version_manifest)
+
+
+if __name__ == "__main__":
+    main()

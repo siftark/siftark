@@ -1,0 +1,286 @@
+{
+  "url": "https://goat.226556.xyz/",
+  "title": "双 $10 订阅对决 · Command Code GOAT × OpenCode Go · 2026-10-06",
+  "bodyText": "$70 credits\n×7 multiplier\n62/85 models\ncache hit ~98%\n595,000/月\n$0.003/M cache read\n861× spread\n速度分全站撤回\nOx Alpha = GLM-5.3 Flash\nno codes, no toggles\n$14 / 5h window\n$35 / week\nMiMo $67→$20 · 让位\n800 in / 50K cached\nMuse 1.3C · 90,900/月\nSol · $70 满额\nV4 Flash −32%\nrolling window\n$20 = 2× your money\nLongCat · $50 转付费\nLing Sante · 100 req/day\nGemini deal ended\npeak Mon–Fri\nweekend off-peak\nV4.1 $60 未回落\ndeal auto-updates\ntaste-1\n$10 → $100+ usage\nSonnet 5.5 · iq 56\nGLM-5.3 Flash · 性价比首选\nfree ×3 · −Canary −Bunny\nFlashX · 速度变体\nQwen 3.8 Flash 8-27\nGrok 回落 · 降档 $20\nSol 五折一日游\ncodingIndex 77.4\ncontext 1M\nGLM-5.3 Flash · +50%\niq 三轮普降 · K2.6 跌 4.3\nOC Go · $60 额度\nMuse 1.3C · 226,600/月\n28 模型重叠\n订阅对决 GOAT × OpenCode Go · 都是 $10/月\nCommand Code GOAT\nOpenCode Go\n对比 · 谁的 $10 更值\n机制月请求全景聪明×量大陷阱峰谷时钟模拟器打法总表附录\nCOMMAND CODE · GOAT PLAN · 数据快照 2026-10-06（官网实时抓取）\n62 个模型塞进 $10，\n谁值得花、谁是个坑\n\nGOAT 的玩法是 $10 月费换 $70 额度（7 倍），但这份额度不是一锅饭，而是按模型分档发放：旗舰能拿满 $70，速度变体只有 $10——同一个 $10，花在不同模型上能跑的月请求量最多差 861 倍。本报告全部基于官网实时数据，把 62 个模型逐个算清楚。\n\n$70\n月额度（$10 买入）\n= 7× 倍率\n62\n模型总数\n59 计量 + 3 免费\n59.5K\n跑量王 Jev\n只按输入计费 · $20 档\n861×\n最值 vs 最坑相差\n595,000 vs 691 次/月\n56\n评分王 Sonnet 5.5\n速度分已全站撤回\n旗舰白嫖 GPT-5.6 Sol · 唯一拿满 $70 的旗舰\n跑量冠军 Jev · 595,000 次/月（只按输入计费）\n性价比首选 GLM-5.3 Flash · 41.8 分 × 35,400 次\n隐藏宝石 Muse Spark 1.3C · 90,900 次/月 · 评分暂缺\n只想知道 $10 该买哪家？直接看「对比」页 →\n01先看懂账本 · HOW IT BILLS\n$10 不是一份额度，是 59 份按模型发放的额度\n\n这个套餐有两层限制：一层是全局滚动窗口——不管你用哪个模型，任意 5 小时内最多花 $14、任意 7 天最多 $35、一个月最多 $70；另一层是每个模型自己的月额度——那才是你在这个模型上真正能花到的钱。新上架的模型一律 $20 起步（仍是 $10 月费的 2 倍价值），等官方和厂商谈下折扣，额度会自动上调——没有促销码、也不用开开关。[1]\n\n全局滚动窗口（所有模型共享）\n任意 5 小时内\n$14 用量\n任意 7 天内\n$35 用量\n任意月内\n$70 用量\n\n窗口只约束订阅 credits；随时可加购的按量 credits 不受窗口限制、滚存永不过期，并解锁全部模型（含 GOAT 外的 premium）。[2]\n\n一次请求怎么折成钱？官方按「典型 agent 请求」估算：约 800 个输入 token + 约 50,000 个缓存读 token + 125–200 个输出 token（随模型家族略有不同）。开销大头是缓存读——所以缓存读的单价几乎决定了你能跑多少量。[3]\n\n按模型月额度阶梯（59 个计量模型 + 3 免费 · Ling 3.1 限免）\n$707×\n×4\nGPT-5.6 Sol · GLM-5.2 · Tencent Hy3 · Qwen 3.8 27B\n$606×\n×6\nDeepSeek V4 / V4.1 Flash / V4.1 Flash Fast · Kimi K2.7 Code / K3 · GLM-5.3 Flash（10-02 额度上调 50%）\n$505×\n×1\nLongCat 2.0（免费转付费 · 5 倍）\n$474.7×\n×1\nMiniMax M3\n$404×\n×2\nGemini 3.8 / 3.7 Flash\n$333.3×\n×3\nQwen 3.7 Max / Plus · 3.6 Plus\n$303×\n×1\nMiMo V2.5\n$202×\n×39\n39 个：新模型起步档 + 速度变体 + 旧代默认（9-25 MiMo V2.6 Flash 降至 $20、10-01 Grok 4.7 回落降档进来 / Kimi K3 升 $60 出去）\n$101×\n×2\nMiMo UltraSpeed + Claude Sonnet 5.5（GOAT 专属 · 均为 1 倍）\n免费∞\n×3\nLaguna S 2.1（容量内常驻）· Ling 3.0 Flash Sante（限时 · 每日 100 次）· Ling 3.1 Flash（inclusionAI 限免 · 262K ctx · 9-28 上架）\n新模型 → $20 起步\ndeal 谈成后\n自动上调\n额度，无需任何操作。\"no codes, no toggles\"\n速度变体独立计价\n不继承底档额度，一律 $20 档。GLM-5.2 Fast / K2.7 HS\n免费模型不占额度\n限时或限容量发放，$0 计费。\nGOAT 在套餐矩阵里的位置出处：官方 Pricing & Limits\n套餐\t月费\t月 credits\t5h / 周 窗口\t模型数\tAPI\t备注\nGo\t$1\t$10\t$3 / $6\t40\t无\t入门档 · credits 永不过期\nGOAT ←本报告\t$10\t$70\t$14 / $35\t62\t有\t每 $1 换 $7 · 官方宣传 ~75K 请求/月 · deal 叠加可超 $100\nPro\t$20\t$80\t$16 / $40\t57\t有\t+Claude Sonnet/Haiku、GPT 其余、Gemini\nProvider\t$15\t按量\t—\t全部\t有\t裸 API 网关 · 零加价 · 永不过期\nMax 10x\t$100\t$150\t$45 / $90\t全部\t有\tstandard+premium 双池\nMax 20x\t$200\t$300\t$90 / $180\t全部\t有\t双池 $300/$200\n02月请求预算全景 · REQUEST BUDGET\n同一个 $10，月请求量差 861 倍\n\n按官方「典型请求」口径，把每个模型的月额度换算成一个月能发多少次请求（横轴为对数刻度，每格差 10 倍）。DeepSeek 四个模型分高峰 / 低谷两种价（低谷价便宜一半）：实心条 = 全按低谷价算出的量，红色斜纹段 = 北京工作日高峰时段（09–12 / 14–18）会损失掉的量。\n\n$70 满额 ×4\n$67\n$60 ×3\n$50\n$47\n$40\n$35\n$33 ×3\n$30\n$20 ×37（新模型/旧代默认）\n$10 速度变体\n高峰时段损失\nE 估算（官方未给出，本报告推算）\nLaguna S 2.1\nPoolside · 容量范围内免费\n∞ 不占额度$0 计费\nLing 3.0 Flash Sante\ninclusionAI · 限时免费 · 每日上限 100 次\n∞ 不占额度$0 计费\nLing 3.1 Flash\ninclusionAI · Free while it lasts · 每次请求 $0 计费\n∞ 不占额度$0 计费\n1K\n3K\n10K\n30K\n100K\nJevGOAT专属\nTypeSafe · $20\n595,000\nDeepSeek V4 Flash (latest)\nDeepSeek · $60\n峰时×2\n154,000 峰 77,000\nDeepSeek V4.1 Flash\nDeepSeek · $60\n峰时×2\n154,000 峰 77,000\nMiMo V2.5\nXiaomi · $30 · 98% off\n97,400\nMuse Spark 1.3 Contributor\nMeta · $20\n90,900\nMuse Spark 1.2 Contributor\nMeta · $20\n90,900\nMiMo V2.6 Flash\nXiaomi · $20\n64,900\nLongCat 2.0\nMeituan · $50\n64,100\nDeepSeek V4.1 Flash Fast\nDeepSeek · $60\n峰时×2\n57,500 峰 28,750\nQwen 3.7 FlashE\nAlibaba · $20\n57,143 E\nDeepSeek V4 Flash Vision (exp)\nDeepSeek · $20\n峰时×2\n51,300 峰 25,650\nTencent Hy3\nTencent · $70\n35,400\nGLM-5.3 Flash\nZ AI · $60\n35,400\nGPT-6 Luna\nOpenAI · $20\n30,300\nMiMo V2.5 Pro\nXiaomi · $20 · 99% off\n28,500\nMiMo V2.6 Pro\nXiaomi · $20\n28,500\nQwen 3.8 27B\nAlibaba · $70\n24,000\nQwen 3.8 Omni Flash\nAlibaba · $20\n19,700\nQwen 3.8 Flash\nAlibaba · $20\n19,600\nStep 3.5 Flash\nStepFun · $20\n17,700\nGPT-5.6 Luna\nOpenAI · $20\n14,800\nMiniMax M3\nMiniMax · $47 · 50% off\n13,900\nMiniMax M2.5E\nMiniMax · $20\n10,101 E\nDeepSeek V4 Pro (latest)\nDeepSeek · $20\n峰时×2\n9,880 峰 4,940\nStep 3.7 Flash\nStepFun · $20\n8,370\nQwen 3.7 Plus\nAlibaba · $33\n7,110\nTencent Hy4 Preview\nTencent · $20\n6,120\nMiniMax M2.7E\nMiniMax · $20\n5,747 E\nQwen 3.6 Plus\nAlibaba · $33\n5,500\nKimi K2.7 Code\nMoonshot AI · $60\n5,420\nDeepSeek V4 Flash Fast\nDeepSeek · $20\n5,210\nStep 5 Preview\nStepFun · $20\n5,210\nGLM-5.2\nZ AI · $70\n4,740\nGLM-5.3 FlashX\nZ AI · $20\n4,720\nGemini 3.8 FlashGOAT专属\nGoogle · $40\n3,920\nGemini 3.7 FlashGOAT专属\nGoogle · $40\n3,920\nInkling Small\nThinking Machines · $20\n3,550\nKimi K2.5E\nMoonshot AI · $20\n3,289 E\nKimi K3\nMoonshot AI · $60\n2,940\nNemotron 3 Ultra\nNVIDIA · $20\n2,870\nMuse Spark 1.3GOAT专属\nMeta · $20\n2,140\nMuse Spark 1.2GOAT专属\nMeta · $20\n2,140\nKimi K2.6E\nMoonshot AI · $20\n2,092 E\nGPT-5.6 SolGOAT专属\nOpenAI · $70\n2,070\nInkling\nThinking Machines · $20\n1,980\nGLM-5E\nZ AI · $20\n1,748 E\nMiMo V2.6 Pro UltraSpeedGOAT专属\nXiaomi · $10\n1,420\nGLM-5.3\nZ AI · $20\n1,350\nGLM-5.1E\nZ AI · $20\n1,333 E\nQwen 3.8 Max 0902\nAlibaba · $20\n1,310\nQwen 3.8 Max\nAlibaba · $20\n1,310\nQwen 3.6 Max PreviewE\nAlibaba · $20\n1,282 E\nQwen 3.7 Max\nAlibaba · $33\n1,160\nKimi K2.7 Code HighSpeed\nMoonshot AI · $20\n904\nClaude Sonnet 5.5GOAT专属\nAnthropic · $10\n746\nGrok 4.6GOAT专属\nxAI · $20\n719\nGrok 4.5\nxAI · $20\n719\nGrok 4.7GOAT专属\nxAI · $20\n719\nGLM-5.2 Fast\nZ AI · $20\n691\n\n官网几乎周周在变（降价、上新、额度调整、评分重算、免费档进进出出），上面这张图和总表永远是最新口径，放心照着选；近一个月的大事白话时间线收在下面，点开才展开，逐日技术档案在附录。\n\n注：近一个月的关键变化，按时间线用白话捋一遍（完整逐日技术档案在附录）。9 月初免费区收缩到只剩 Laguna 一款；9-03 LongCat 2.0 进免费区；9-10 Ling 3.0 Flash Sante 进免费区（每天限 100 次）。9-11 DeepSeek V4 Flash 降价 32%（$0.22/$0.66/$0.007 → $0.15/$0.60/$0.003），月请求从 91,200 涨到 153,800、登上跑量冠军；同日上架同价同档、带视觉的 V4.1 Flash（$60 限时加成 9-20 到期后没有回落、直接转正）。9-19 LongCat 免费结束转付费——开出全新 $50 档（5 倍倍率 · 64,102 次/月），免费区回到 2 个。9-20~23 四天上了七个新模型：Step 5 Preview（$20 · 9-20）、Grok 4.7（GOAT 专属 $35 档 · 费率四折至 9-27 · 9-21）、MiMo V2.6 家族三连发（9-22：V2.6 Flash 配 $67 新档加 V2.5 同款低价费率，拿下 217,500 次/月的新跑量冠军；V2.6 Pro $20；UltraSpeed 开出 $10 全目录最低档；三款都不带推理）、Jev（免费至 9-24 · 只能 headless / Provider API 调用）、GPT-6 Luna（$20 · 缓存写 $0.125 全目录最低 · 9-23）。9-24 Space Bunny Alpha 上免费档（内测预览期免费 · 1M 上下文 · 视觉+推理 · 未评分），免费区 3→4；同一天官方第三轮全站重评——智能分普降 0.1~0.4，速度冠军换成 Gemini 3.8 Flash（342.8，Muse 1.3 系从 418 腰斩到 247.5），五个 9-20 后的新模型首次获评。9-25 Jev 免费到期转付费计量（输入 $0.042/百万 token、输出与缓存读 $0，额度档当时未公布），免费区 4→3；同日 MiMo V2.6 Flash 月额度 $67→$20（费率没动），月请求 217,532→64,935——跑量冠军宝座回到 V4 Flash，全榜最大差距从 315 倍缩到 223 倍；Step 3.5 Flash 输入价 $0.10→$0.09、上下文 1M→256K。9-26 Pixel Canary 上免费档（Stealth 第二款 · 网页/手机端编码 · 262K 上下文 · 视觉+推理 · 无固定截止日），免费区 3→4；Jev 的 $20 额度档落地（费率不变 · 只按输入 $0.042 计费）——按请求数算 595,238 次/月，成为新的跑量冠军，全榜最大差距拉到 861 倍；同日 GOAT 外 22 个模型补齐评分——编码分全量首挂，Opus 5.5（57.6）/ Fable 5.1（53.4）/ GPT-6 Astra（52.7）首次获评、拿下全目录前三，全目录最高分从 Opus 5（50.7）换成 Opus 5.5（57.6）。9-28：Grok 4.7 的四折 9-27 名义到期、费率却没有回落（仍按四折计费——第三例「到期≠回落」；10-01 才真正回落，见下）。9-29 两款 9-28 上架的新模型入列：DeepSeek V4.1 Flash Fast（$60 档 · 低谷价 $0.16/$0.58/$0.016 · 高峰 ×2 · 官方月请求 57,500）与 Claude Sonnet 5.5（GOAT 专属 $10 档 · $2/$10/$0.2 · 官方月请求 746）——GOAT 回到 63 个模型（59 计量 + 4 免费）、目录 85。10-01 五件事（9-30 定时任务没跑，这一轮覆盖两天）：Ling 3.1 Flash 上免费档（inclusionAI · 262K 上下文 · Free while it lasts · 9-28 上架），免费区 4→5；Grok 4.7 终于回落到 $2/$6/$0.5、额度档 $35→$20（月请求 1,259→719 · $35 档清空）；Kimi K3 额度 $20→$60 三倍上调（月请求 980→2,940）；Sonnet 5.5 获评 56 分——GOAT 内新的评分第一、全目录第二（另 MiMo V2.6 Flash 获评 37.9）；官方把速度 / 延迟分整站撤下（数据接口里已无这两个字段，9-24 的 342.8 成为最后一任速度冠军）+ GOAT 外新增 GPT-6.1 Sol（Max 档 · 智能分 51.8）——GOAT 64 个模型（59 计量 + 5 免费）、目录 87。10-02：Pixel Canary 结束内测下架（免费区 5→4、目录 86）、GLM-5.3 Flash 额度上调 50% 到 $60 档、官方把估算表数字全部取整（跑量冠军记 595,000、估算标记清账到只剩 8 个）。10-02 晚双订阅又补记四件：OpenCode 文档页把 MiMo V2.5 的 Plus 月额度从 $180 改成 $120（与量倍数拉平），并给只在文档页列出的 Kimi K2.6 补上了 $240 的 Plus 月额度；Command Code 把 Muse Spark 1.3 / 1.2 两个贡献者版的官方评分撤下（普通版评分保留），两款模型暂回「暂未评分」名单，OpenCode 对比页借用它们的评分同步显示为无。10-06 两站 Space Bunny 同日变动：Command Code 把 Space Bunny Alpha 下架（9-23 上架的 stealth preview 结束，未移档其他套餐）——免费区 4→3、GOAT 63→62、目录 86→85；OpenCode 则把 Space Bunny Free 转正为付费模型（更名 Space Bunny，输入 $0.15 / 输出 $0.60 / 缓存读 $0.03，Go 月额度 $30、Go Plus $120）——免费区 2→1，仅剩 LongCat 2.5 Preview Free 一款。「GOAT 专属」= $1 Go 档不含、GOAT 起步才有的十个模型。官方月请求数一律按全程低谷价计算；DeepSeek 高峰时段全部单价 ×2（含缓存读，仅工作日），月请求相应减半。[4]\n\n展开近一个月完整时间线 ▾\n03聪明 × 量大 · SMART × PLENTY\n挑模型就两个维度：够不够聪明，够不够用\n\n横轴 = 月请求量（官方口径，对数刻度），纵轴 = 官方 Intelligence / Coding 评分。金圈 = 性价比首选区（智能分 ≥42 / 编码分 ≥65，且每月至少 2 万次）。越靠右上角越是「又聪明又能跑」；左上角是聪明但量少的旗舰，要省着用。\n\n智能分 Intelligence\n编码分 Coding\n$70\n$67\n$60\n$50\n$47\n$40\n$35\n$33\n$30\n$20\n$10\n1K\n3K\n10K\n30K\n100K\n20\n30\n40\n50\n又聪明又能跑（性价比首选区）→\n← 聪明但稀缺（省着用）\n量大管饱（跑量区）→\n左下：不推荐\nLongCat 2.0\nMiMo V2.5\nDS V4 Flash\nDeepSeek V4.1 Flash\nTencent Hy3\nDS V4 Flash Vision\nMiMo V2.5 Pro\nQwen 3.8 27B\nGLM-5.3 Flash\nStep 3.5 Flash\nGPT-5.6 Luna\nMiniMax M3\nMiniMax M2.5\nDeepSeek V4 Pro\nStep 3.7 Flash\nQwen 3.7 Plus\nMiniMax M2.7\nQwen 3.6 Plus\nKimi K2.7 Code\nGLM-5.2\nGemini 3.8 Flash\nGemini 3.7 Flash\nInkling Small\nKimi K2.5\nNemotron 3 Ultra\nMuse Spark 1.3\nMuse Spark 1.2\nKimi K2.6\nGPT-5.6 Sol\nInkling\nGLM-5\nGLM-5.3\nGLM-5.1\nQwen 3.8 Max 0902\nQwen 3.8 Max\nQwen 3.6 Max Preview\nQwen 3.7 Max\nKimi K3\nGrok 4.6\nGrok 4.5\nMiMo V2.6 Flash\nGrok 4.7\nGPT-6 Luna\nMiMo V2.6 Pro\nClaude Sonnet 5.5\nStep 5 Preview\n月请求量（官方口径 · 对数刻度）\n官方 Intelligence 评分\n\n共 46 个模型入图（13 个官方暂未评分未收录，见总表）；金环 = 甜点区（智能分 ≥42 且 ≥20,000 次/月）。虚线 = 中位数。悬停查看详情。\n\n04官方明写的坑 · READ THE FOOTNOTES\n两个速度变体，量直接砍到 1/7\n\n速度变体是独立模型、独立 $20 额度，而且单价还更贵——名字里带 Fast / HighSpeed 的，月请求量反而断崖式下跌。这是 GOAT 页脚注原文明确警告的唯一一类坑。\n\nZ.ai：GLM-5.2 → GLM-5.2 Fast×6.9 ↓\n单价反而从 $1.40/$4.40 涨到 $3.00/$10.25（约 2.2×）\nGLM-5.2\n$70 档 · $1.40/$4.40\n4,740 次/月\nGLM-5.2 Fast\n$20 档 · $3.00/$10.25\n691 次/月\n月之暗面：K2.7 Code → K2.7 Code HighSpeed×6.0 ↓\n单价翻倍（$0.95/$4.00 → $1.90/$8.00），额度从 $60 掉到 $20\nKimi K2.7 Code\n$60 档 · $0.95/$4.00\n5,420 次/月\nK2.7 Code HighSpeed\n$20 档 · $1.90/$8.00\n904 次/月\n坑 3DeepSeek 高峰全项 ×2 —— 包括缓存读\n\n北京工作日 09:00–12:00 / 14:00–18:00 为高峰（周末全天低谷价，9-11 起官方定为 Mon–Fri），输入/输出/缓存读全部 ×2，月请求直接减半。V4 Flash 低谷 153,800 次 → 高峰 76,900 次。你的 CLI 默认模型就是它。\n\n\"Rates shown are off-peak — 17h of every Mon–Fri, and all day Sat–Sun. Peak is 01–04 & 06–10 UTC, Mon–Fri (7h/day).\"\n坑 4聪明 ≠ 量大：旗舰要省着用\n\nGrok 4.6 评分 44.3 但月请求只有 719 次；Kimi K3（43.6 分）980 次；GLM-5.3（44.8 分）1,350 次。最扎心的是 Muse Spark 1.3：GOAT 最高 48.1 分，普通版月请求只有 2,140 次——同费率同量的 1.3C 贡献者版却有 90,900 次（评分 10-02 起官方撤回）。它们都在「聪明但量少」象限——留给难题，别拿来跑量。\n\n坑 5Claude 高端系不在 GOAT 里\n\nOpus / Fable 要 $100+ 的 Max，Sonnet 5 / Haiku 要 $20 的 Pro——但 Sonnet 5.5 在 GOAT 里（$10 档）。全目录评分天花板是 Opus 5.5（57.6 · Max），第二名正是 Sonnet 5.5（56 · 10-01 获评 · GOAT 专属 $10 档）。想要「最聪明的 Claude」又只有 $10，GOAT 就是唯一能摸到它的地方。\n\n坑 6免费与 deal 都会提前收摊\n\n免费档和限时 deal 都会提前收摊：MiniMax 免费变体提前下架、Gemini 3.7 五折提前结束；Grok 4.7 的四折 9-27 名义到期、实际 10-01 才回落（$2/$6/$0.5、额度档 $35→$20）；V4.1 Flash 的 $60 限时加成到期后干脆没回落、直接转正。一句话：「到期」不等于「回落」，一切以官网实时页面为准。免费区这个月进进出出 6 次，最新一幕是 10-06 Space Bunny Alpha 结束 stealth preview 下架（回到 3 个）；现役限时款只剩 Ling 3.1 Flash。\n\n05DeepSeek 峰谷时钟 · OFF-PEAK ARBITRAGE\n把重活挪到谷时，量直接翻倍\n\nDeepSeek 四个 GOAT 模型按北京时间分高峰 / 低谷两种价。同样的月额度，低谷时段的用量是高峰时段的整整两倍——高峰只在工作日，周末全天都是低谷价。下面是实时表盘和下一个高峰的倒计时。\n\n00\n03\n06\n09\n12\n15\n18\n21\n高峰 09–12\n高峰 14–18\n全项 ×2 计价\n高峰 PEAK\n北京时间 16:58 · 距换到低谷 01:01:13\nDeepSeek V4 FlashCLI 默认模型 · 缓存读 $0.003/M（谷）全目录最便宜档 · 9-11 起 V4.1 Flash 同价同档（带视觉）\n低谷 月请求\n153,800\n$60 额度\n⇄\n高峰 月请求\n76,900\n全项 ×2\nDeepSeek V4 Flash Vision实验版 · 支持视觉 · $20 档 · 9-14 跟进同款降价\n低谷 月请求\n51,282\n$20 额度\n⇄\n高峰 月请求\n25,641\n全项 ×2\nDeepSeek V4 Pro旗舰版 · 编码分 68.8 · $20 档\n低谷 月请求\n9,880\n$20 额度\n⇄\n高峰 月请求\n4,940\n全项 ×2\n\"Off-peak rates are half of the peak rates.\" —— 官方 API 文档。高峰 / 低谷时段：UTC 01–04 & 06–10 Mon–Fri，即北京工作日 09–12 & 14–18；周六周日全天低谷价（9-11 起官方明确）。[4]\n06用量模拟器 · WILL IT LAST\n按你的节奏，每个模型能撑几天\n\n拖动滑杆设置「每天请求次数」，看各模型的月额度折算成天数能撑多久。黑线 = 30 天（撑过整月 = 绿，撑不满 = 红）。勾选峰时模拟 DeepSeek 全在峰时用的最坏情况。\n\n你的用量画像\n500 次请求 / 天\n20 轻探索\n800 主力\n2000 重度\nDeepSeek 全在高峰时段（最坏情况 ×2）\n每天 500 次：20 个模型能撑满 30 天。最耐用：LongCat 2.0（99+ 天）。\nLongCat 2.0 $50\n99+ 天\nMiMo V2.5 $30\n99+ 天\nDeepSeek V4 Flash (latest) $60\n99+ 天\nDeepSeek V4.1 Flash $60\n99+ 天\nDeepSeek V4.1 Flash Fast $60\n99+ 天\nMuse Spark 1.3 Contributor $20\n99+ 天\nMuse Spark 1.2 Contributor $20\n99+ 天\nQwen 3.7 Flash $20\n99+ 天\nDeepSeek V4 Flash Vision (exp) $20\n99+ 天\nMiMo V2.6 Flash $20\n99+ 天\nJev $20\n99+ 天\nTencent Hy3 $70\n70 天\nGLM-5.3 Flash $60\n70 天\nGPT-6 Luna $20\n58 天\nMiMo V2.5 Pro $20\n56 天\nMiMo V2.6 Pro $20\n56 天\nQwen 3.8 27B $70\n47 天\nQwen 3.8 Omni Flash $20\n39 天\nQwen 3.8 Flash $20\n39 天\nStep 3.5 Flash $20\n35 天\nGPT-5.6 Luna $20\n29 天\nMiniMax M3 $47\n27 天\nMiniMax M2.5 $20\n20 天\nDeepSeek V4 Pro (latest) $20\n19 天\nStep 3.7 Flash $20\n16 天\nQwen 3.7 Plus $33\n14 天\nTencent Hy4 Preview $20\n12 天\nMiniMax M2.7 $20\n11 天\nQwen 3.6 Plus $33\n11 天\nKimi K2.7 Code $60\n10 天\nDeepSeek V4 Flash Fast $20\n10 天\nStep 5 Preview $20\n10 天\nGLM-5.2 $70\n9.5 天\nGLM-5.3 FlashX $20\n9.3 天\nGemini 3.8 Flash $40\n7.8 天\nGemini 3.7 Flash $40\n7.8 天\nInkling Small $20\n7.1 天\nKimi K2.5 $20\n6.6 天\nKimi K3 $60\n5.9 天\nNemotron 3 Ultra $20\n5.7 天\nMuse Spark 1.3 $20\n4.3 天\nMuse Spark 1.2 $20\n4.3 天\nKimi K2.6 $20\n4.2 天\nGPT-5.6 Sol $70\n4.1 天\nInkling $20\n4.0 天\nGLM-5 $20\n3.5 天\nMiMo V2.6 Pro UltraSpeed $10\n2.8 天\nGLM-5.3 $20\n2.7 天\nGLM-5.1 $20\n2.7 天\nQwen 3.8 Max 0902 $20\n2.6 天\nQwen 3.8 Max $20\n2.6 天\nQwen 3.6 Max Preview $20\n2.6 天\nQwen 3.7 Max $33\n2.3 天\nKimi K2.7 Code HighSpeed $20\n1.8 天\nClaude Sonnet 5.5 $10\n1.5 天\nGrok 4.7 $20\n1.4 天\nGrok 4.6 $20\n1.4 天\nGrok 4.5 $20\n1.4 天\nGLM-5.2 Fast $20\n1.4 天\n算法：能撑天数 = 模型月额度 ÷（单次请求成本 × 每天次数）；DeepSeek 勾选高峰后单次请求成本 ×2。免费模型不占额度、不参与模拟。「30 天」= 撑满一个计费月。\n07六套组合拳 · THE PLAYBOOK\n$10 的正确花法\n\n按「难题用旗舰、跑量用便宜、白嫖用免费」分层调度，五十九个模型就不再是一个平面，而是一套梯队。\n\nPLAY 01 · 旗舰重锤\nGPT-5.6 Sol 满额白嫖\n\n唯一拿满 $70 的旗舰：智能分 47（GOAT 第二）、编码分 77.4（GOAT 第一）。架构级难题、最终 review 留给它，别拿来跑量。\n\n$70 满额 · 2,070 次/月\n$10 买 $70 的旗舰用量 = 7×\nPLAY 02 · 低谷跑量冠军\nDeepSeek V4 Flash 跑量\n\nCLI 默认模型，缓存读 $0.003/M 全目录最便宜档，低谷 154,000 次/月，日常编码跑量就靠它。批量重构、跑测挪到工作日 18:00 后 + 午休 + 周末（都是低谷价）。Jev 按请求数虽是全榜第一，但它是只按输入计费的路由模型，干编码活还是 V4 Flash 划算。\n\n谷 154,000 ⇄ 峰 77,000 次/月\n聪明 34.3 分（够用）× 量大\nPLAY 03 · 性价比双雄\nGLM-5.3 Flash + Muse Contributor\n\n日常开发主力：前者 41.8 分 × 35,400 次，后者 90,900 次/月、缓存读 $0.002/M 全场最低。质量接近旗舰、量接近免费。注意 Muse Contributor 的超低价是用「允许拿你的提示训练 Meta 未来模型」换的（OpenCode 文档页明写），公司代码慎用。\n\nGLM-5.3 Flash：编码 71.5 分\nMuse 1.3C：90,900 次/月\nPLAY 04 · 速度优先\n速度分全站撤回：选型改看价格与评分\n\n官方已撤下全部速度 / 延迟分（末代速度王是 Gemini 3.8 Flash 的 342.8 tok/s）。交互式补全现在按评分与价格选：要质量选 Gemini 3.8 Flash（编码王 76.3 分 · GOAT 专属 $40 档），要量选 Muse 1.3C（90,900 次/月）。\n\n末代速度王 342.8 · Gemini 3.8 Flash\n现按智能/编码分选型 · 编码王 76.3\nPLAY 05 · 免费沙盒\n三免费档零额度消耗\n\n三款 $0 计费、不占任何额度：Laguna S 2.1（容量内常驻）、Ling 3.0 Flash Sante（医疗调优 · 每天限 100 次）、Ling 3.1 Flash（限时免费）。试验、脚本、prompt 调试先在这里跑通，再上正式模型。\n\n$0 计费 · 不占滚动窗口\nLaguna + Ling Sante + Ling 3.1\nPLAY 06 · 稀缺旗舰省着用\nGrok 4.6 / Kimi K3 / GLM-5.3\n\n三个高分新模型都只有 $20 档、量很少：Grok 4.6（44.3 分）719 次/月、K3（43.6）980 次、GLM-5.3（44.8）1,350 次。当「第二意见」用——Sol 用完或想交叉验证时轮换，deal 谈成额度会自动涨。\n\n719 / 980 / 1,350 次/月\n额度自动跟随 deal 上调\n08全模型目录 · FULL CATALOG\n62 个模型，一张表算清\n\n点表头排序，点胶囊过滤。价格为每 100 万 token（DeepSeek 显示低谷价）；「单请求」= 额度 ÷ 月请求；E = 官方没给出数字、本报告按同一套方法估算；GOAT 专属 = $1 Go 档不含。\n\n全部\n免费\n$70\n$60\n$47\n$40\n$33\n$30\n$20 新/旧默认\n有 deal\nGOAT 专属\n模型 ▾\t厂商\t额度\t月请求(谷)\t峰时月请求\t单请求\t入 $/M\t出 $/M\t缓存读 $/M\t智能\t编码\ttok/s\t上下文\tdeal / 备注\nJevone calibrated yes/no, choice or score a script can branch on; answers with probabilities, never textGOAT专属\tTypeSafe\t$20\t595,000\t—\t$0.0000\t$0.042\t$0\t$0\t—\t—\t—\t32K\t\nDeepSeek V4 Flash (latest)fast hybrid-attention reasoning推理\tDeepSeek\t$60\t154,000\t77,000\t$0.0004\t$0.15\t$0.6\t$0.003\t34.3\t69.1\t—\t1M\t峰谷计价\nDeepSeek V4.1 FlashV4.1 hybrid-attention reasoning with vision视觉推理\tDeepSeek\t$60\t154,000\t77,000\t$0.0004\t$0.15\t$0.6\t$0.003\t39.5\t—\t—\t1M\t峰谷计价\nMiMo V2.5efficient long-context agentic coding视觉\tXiaomi\t$30\t97,400\t—\t$0.0003\t$0.14\t$0.28\t$0.0028\t25.2\t56.8\t—\t1M\t98% off\nMuse Spark 1.3 ContributorMuse Spark 1.3 contributor edition视觉推理\tMeta\t$20\t90,900\t—\t$0.0002\t$0.1\t$0.2\t$0.002\t—\t—\t—\t1.048576M\t\nMuse Spark 1.2 ContributorMuse Spark 1.2 at ~95% off视觉推理\tMeta\t$20\t90,900\t—\t$0.0002\t$0.1\t$0.2\t$0.002\t—\t—\t—\t1.048576M\t\nMiMo V2.6 Flashefficient multimodal agentic coding with 1M context视觉\tXiaomi\t$20\t64,900\t—\t$0.0003\t$0.14\t$0.28\t$0.0028\t37.9\t—\t—\t1.048576M\t\nLongCat 2.0trillion-parameter agentic coding with 1M context推理\tMeituan\t$50\t64,100\t—\t$0.0008\t$0.3\t$1.2\t$0.006\t19.1\t45.3\t—\t1.048576M\t\nDeepSeek V4.1 Flash FastHigh throughput V4.1 Flash视觉推理\tDeepSeek\t$60\t57,500\t28,750\t$0.0010\t$0.16\t$0.58\t$0.016\t—\t—\t—\t1M\t峰谷计价\nQwen 3.7 Flashfast low-cost agentic coding & reasoning视觉推理E\tAlibaba\t$20\t57,143E\t—\t$0.0003\t$0.03\t$0.13\t$0.006\t—\t—\t—\t1M\t\nDeepSeek V4 Flash Vision (exp)fast hybrid-attention reasoning with vision视觉推理\tDeepSeek\t$20\t51,300\t25,650\t$0.0004\t$0.15\t$0.6\t$0.003\t34.8\t65\t—\t1M\t峰谷计价\nTencent Hy3sparse-MoE reasoning & agentic tool use推理\tTencent\t$70\t35,400\t—\t$0.0020\t$0.14\t$0.58\t$0.035\t25.3\t58.8\t—\t262.144K\t\nGLM-5.3 Flashfast, affordable GLM coding with 1M context视觉推理\tZ AI\t$60\t35,400\t—\t$0.0017\t$0.15\t$0.5\t$0.03\t41.8\t71.5\t—\t1.048576M\t\nGPT-6 Lunamost efficient OpenAI model for focused, high-volume tasks视觉推理\tOpenAI\t$20\t30,300\t—\t$0.0007\t$0.1\t$0.5\t$0.01\t37.3\t—\t—\t1.05M\t\nMiMo V2.5 Prohigh-capability long-context agentic coding\tXiaomi\t$20\t28,500\t—\t$0.0007\t$0.435\t$0.87\t$0.0036\t26\t60.2\t—\t1M\t99% off\nMiMo V2.6 Proflagship multimodal agentic coding with 1M context视觉\tXiaomi\t$20\t28,500\t—\t$0.0007\t$0.435\t$0.87\t$0.0036\t46.3\t—\t—\t1.048576M\t\nQwen 3.8 27Bcompact vision-language coding & agentic work视觉推理\tAlibaba\t$70\t24,000\t—\t$0.0029\t$0.4\t$3\t$0.04\t33.7\t68.1\t—\t262.144K\t\nQwen 3.8 Omni Flashomni-modal understanding & multimedia agentic work视觉推理\tAlibaba\t$20\t19,700\t—\t$0.0010\t$0.15\t$0.47\t$0.016\t—\t—\t—\t1M\t\nQwen 3.8 Flashfast low-cost agentic coding & reasoning视觉推理\tAlibaba\t$20\t19,600\t—\t$0.0010\t$0.16\t$0.47\t$0.016\t—\t—\t—\t1M\t\nStep 3.5 Flashfast sparse-MoE agentic reasoning推理\tStepFun\t$20\t17,700\t—\t$0.0011\t$0.09\t$0.3\t$0.02\t17\t—\t—\t262.144K\t\nGPT-5.6 Lunaoptimized for cost-sensitive workloads视觉推理\tOpenAI\t$20\t14,800\t—\t$0.0014\t$0.2\t$1.2\t$0.02\t37.3\t71.4\t—\t1.05M\t\nMiniMax M3frontier coding, agents & native multimodality视觉推理\tMiniMax\t$47\t13,900\t—\t$0.0034\t$0.3\t$1.2\t$0.06\t29.2\t58.6\t—\t1M\t50% off\nMiniMax M2.5cross-platform full-stack agentic devE\tMiniMax\t$20\t10,101E\t—\t$0.0020\t$0.3\t$1.2\t$0.03\t22.8\t—\t—\t200K\t\nDeepSeek V4 Pro (latest)hybrid-attention long-context reasoning推理\tDeepSeek\t$20\t9,880\t4,940\t$0.0020\t$0.66\t$1.98\t$0.022\t36\t68.8\t—\t1M\t峰谷计价\nStep 3.7 Flashmultimodal sparse-MoE reasoning视觉推理\tStepFun\t$20\t8,370\t—\t$0.0024\t$0.2\t$1.15\t$0.04\t19.5\t39.6\t—\t256K\t\nQwen 3.7 Plusagentic coding & reasoning at lower cost视觉推理\tAlibaba\t$33\t7,110\t—\t$0.0046\t$0.4\t$1.6\t$0.08\t25.2\t55.9\t—\t1M\t\nTencent Hy4 Previewagentic coding & sustained multi-step tool use推理\tTencent\t$20\t6,120\t—\t$0.0033\t$0.834\t$2.501\t$0.042\t—\t—\t—\t1.048576M\t\nMiniMax M2.7end-to-end software engineering agentE\tMiniMax\t$20\t5,747E\t—\t$0.0035\t$0.3\t$1.2\t$0.06\t22.8\t52.6\t—\t200K\t\nQwen 3.6 Plusagentic coding & reasoning视觉推理\tAlibaba\t$33\t5,500\t—\t$0.0060\t$0.5\t$3\t$0.1\t27\t54.5\t—\t200K\t\nKimi K2.7 Codeimproved long-horizon coding with vision视觉推理\tMoonshot AI\t$60\t5,420\t—\t$0.0111\t$0.95\t$4\t$0.19\t25.8\t60.8\t—\t256K\t\nDeepSeek V4 Flash Fasthigh-throughput DeepSeek V4 Flash variant推理\tDeepSeek\t$20\t5,210\t—\t$0.0038\t$0.28\t$0.56\t$0.07\t—\t—\t—\t1M\t\nStep 5 Preview600B sparse-MoE agentic coding with 1M context视觉推理\tStepFun\t$20\t5,210\t—\t$0.0038\t$1\t$2.7\t$0.05\t43.7\t—\t—\t1M\t\nGLM-5.2powerful coding with 1M context and long-horizon tasks推理\tZ AI\t$70\t4,740\t—\t$0.0148\t$1.4\t$4.4\t$0.26\t33.7\t68.8\t—\t1M\t\nGLM-5.3 FlashXhigh-speed GLM-5.3 Flash with 1M context视觉推理\tZ AI\t$20\t4,720\t—\t$0.0043\t$0.37\t$1.25\t$0.075\t—\t—\t—\t1M\t\nGemini 3.8 Flashnew-gen Gemini Flash: coding & agentic workflows视觉推理GOAT专属\tGoogle\t$40\t3,920\t—\t$0.0102\t$1.5\t$7.5\t$0.15\t40.9\t76.3\t—\t1M\t\nGemini 3.7 Flashhigher-quality coding & agentic workflows, fewer tokens视觉推理GOAT专属\tGoogle\t$40\t3,920\t—\t$0.0102\t$1.5\t$7.5\t$0.15\t39.1\t76.1\t—\t1.048576M\t\nInkling Smalllightweight MoE reasoning at lower cost and latency视觉推理\tThinking Machines\t$20\t3,550\t—\t$0.0056\t$0.5\t$1.2\t$0.1\t27.8\t52.9\t—\t1M\t\nKimi K2.5multimodal frontend coding视觉E\tMoonshot AI\t$20\t3,289E\t—\t$0.0061\t$0.6\t$3\t$0.1\t23.5\t46.8\t—\t256K\t\nKimi K3long-horizon coding & knowledge work with 1M context视觉推理\tMoonshot AI\t$60\t2,940\t—\t$0.0204\t$3\t$15\t$0.3\t43.6\t76.2\t—\t1M\t\nNemotron 3 Ultraopen reasoning model for long-horizon autonomous agents推理\tNVIDIA\t$20\t2,870\t—\t$0.0070\t$0.6\t$2.4\t$0.12\t22.9\t49.3\t—\t1M\t\nMuse Spark 1.3coding-optimized for agentic workflows and large codebases视觉推理GOAT专属\tMeta\t$20\t2,140\t—\t$0.0093\t$1.25\t$4.25\t$0.15\t48.1\t75.8\t—\t1.048576M\t\nMuse Spark 1.2coding-optimized for agentic workflows and large codebases视觉推理GOAT专属\tMeta\t$20\t2,140\t—\t$0.0093\t$1.25\t$4.25\t$0.15\t39.6\t72.2\t—\t1.048576M\t\nKimi K2.6long-horizon coding with vision视觉E\tMoonshot AI\t$20\t2,092E\t—\t$0.0096\t$0.95\t$4\t$0.16\t27\t61.8\t—\t256K\t\nGPT-5.6 Solfrontier model for complex professional work视觉推理GOAT专属\tOpenAI\t$70\t2,070\t—\t$0.0338\t$5\t$30\t$0.5\t47\t77.4\t—\t1.05M\t\nInklingmultimodal MoE reasoning视觉推理\tThinking Machines\t$20\t1,980\t—\t$0.0101\t$1\t$4.05\t$0.17\t25\t52.1\t—\t256K\t\nGLM-5multi-mode thinking & long-range planningE\tZ AI\t$20\t1,748E\t—\t$0.0114\t$1\t$3.2\t$0.2\t27.9\t—\t—\t200K\t\nMiMo V2.6 Pro UltraSpeedlow-latency serving tier of MiMo V2.6 Pro视觉GOAT专属\tXiaomi\t$10\t1,420\t—\t$0.0070\t$4.35\t$8.7\t$0.036\t—\t—\t—\t1.048576M\t\nGLM-5.3frontier coding with emergent cyber capabilities推理\tZ AI\t$20\t1,350\t—\t$0.0148\t$1.4\t$4.4\t$0.26\t44.8\t74.8\t—\t1M\t\nGLM-5.1long-horizon autonomous coding agentE\tZ AI\t$20\t1,333E\t—\t$0.0150\t$1.4\t$4.4\t$0.26\t26.1\t55.8\t—\t200K\t\nQwen 3.8 Max 0902upgraded Qwen 3.8 Max: stronger coding & agentic tool use视觉推理\tAlibaba\t$20\t1,310\t—\t$0.0153\t$2\t$6\t$0.25\t45.4\t76.2\t—\t1M\t\nQwen 3.8 Maxautonomous long-horizon coding & professional work视觉推理\tAlibaba\t$20\t1,310\t—\t$0.0153\t$2\t$6\t$0.25\t40.2\t71.8\t—\t1M\t\nQwen 3.6 Max Previewvibe coding & efficient agent execution推理E\tAlibaba\t$20\t1,282E\t—\t$0.0156\t$1.3\t$7.8\t$0.26\t28.4\t—\t—\t200K\t\nQwen 3.7 Maxfrontier coding & long-horizon agent execution推理\tAlibaba\t$33\t1,160\t—\t$0.0284\t$2.5\t$7.5\t$0.5\t29.5\t66\t—\t1M\t\nKimi K2.7 Code HighSpeedhigh-speed long-horizon coding with vision视觉推理\tMoonshot AI\t$20\t904\t—\t$0.0221\t$1.9\t$8\t$0.38\t—\t—\t—\t262K\t\nClaude Sonnet 5.5best combo of speed and intelligence (recommended)视觉推理GOAT专属\tAnthropic\t$10\t746\t—\t$0.0134\t$2\t$10\t$0.2\t56\t—\t—\t1M\t\nGrok 4.6frontier performance on coding, knowledge work, and STEM视觉推理GOAT专属\txAI\t$20\t719\t—\t$0.0278\t$2\t$6\t$0.5\t44.3\t76.8\t—\t500K\t\nGrok 4.5smartest model for coding, agentic tasks, knowledge work视觉推理\txAI\t$20\t719\t—\t$0.0278\t$2\t$6\t$0.5\t38.8\t72.4\t—\t500K\t\nGrok 4.7coding and knowledge work, built for multi-hour tasks视觉推理GOAT专属\txAI\t$20\t719\t—\t$0.0278\t$2\t$6\t$0.5\t46.4\t—\t—\t500K\t\nGLM-5.2 Fasthigh-throughput GLM-5.2 with 1M context\tZ AI\t$20\t691\t—\t$0.0289\t$3\t$10.25\t$0.5\t—\t—\t—\t1M\t\nLaguna S 2.1 (Free)open-weight agentic coding and long-horizon work推理\tPoolside\t免费\t∞\t∞\t$0\t$0\t$0\tFree\t—\t—\t—\t256K\t容量范围内免费\nLing 3.0 Flash Santehealth & medicine tuned lightweight-MoE, still strong on code推理\tinclusionAI\t免费\t∞\t∞\t$0\t$0\t$0\tFree\t—\t—\t—\t262.144K\t限时免费 · 每日上限 100 次\nLing 3.1 Flashhybrid-reasoning MoE for coding and tool-using agents推理\tinclusionAI\t免费\t∞\t∞\t$0\t$0\t$0\tFree\t—\t—\t—\t262.144K\tFree while it lasts · 每次请求 $0 计费\nA附录 · 口径与计算依据\n每个数字都查得到出处\n官方口径原文\n\n[1] 新模型 2× 规则（GOAT 页脚注）\n\n\"New models start at 2x credits i.e. $20 credits on the $10/mo GOAT plan until we negotiate better deals. That's still 2x your money at public API prices, and the allowance updates automatically the moment a deal starts - no codes, no toggles.\"\n\n[1b] 速度变体规则（GOAT 页脚注）\n\n\"Speed variants are separate models with their own credits: GLM-5.2 Fast and Kimi K2.7 Code HighSpeed carry the standard 2x credits ($20 on the $10 GOAT plan), not their base model's boosted allowance.\"\n\n[3] 请求估算口径（Pricing & Limits）\n\n\"The estimates assume a typical agent request - ~800 fresh input tokens, ~50,000 cache-read tokens, and ~125-200 output tokens depending on the model family - at the prices below per 1M tokens.\"\n\n[4] DeepSeek 峰谷（GOAT 页 timeOfDay 数据，9-11 起窗口为 Mon–Fri）\n\n\"Rates shown are off-peak — 17h of every Mon–Fri, and all day Sat–Sun. Peak is 01–04 & 06–10 UTC, Mon–Fri (7h/day) and bills $0.30 input / $1.20 output / $0.006 cache read per 1M.\"（V4 Flash 例，9-11 降价后）\n派生指标公式\n单次请求成本 = 模型月额度 ÷ 官方月请求数（例：GLM-5.2 $70 ÷ 4,740 = $0.0148）\n倍率 = 月额度 ÷ $10 订阅费（$70 档 = 7 倍，$20 档 = 2 倍）\n高峰月请求 = 低谷月请求 ÷ 2（高峰时段全部单价 ×2，官方口径）\n估算值（带 E 标记，现余 8 个）：最初共 20 个——8 个旧代模型官方表没列（额度按 Pro 页「旧模型默认 $20 档」口径，请求数按 [3] 公式取输出 200 估算）；之后陆续新增：9-11 +2（V4 Flash 降价重算、V4.1 Flash 新上架）、9-14 +1（Vision 跟进降价重算）、9-18 +1（Omni Flash 新上架）、9-19 +2（LongCat 转付费开出 $50 档、GLM-5.3 FlashX 新上架）、9-23 +6（MiMo V2.6 三兄弟、GPT-6 Luna、Step 5 Preview 新上架无官方数；Grok 4.7 按官方 deal 预算 $21 口径——$35 × 60%，与目录价 $2/$6/$0.5 下 $35÷$0.0278 两种算法殊途同归，都得 1,259 次/月）；10-02 官方估算表全面取整后，12 个旧估算模型拿到了官方数、E 标记摘除（20→8）\n验算：V4 Flash（旧价 $0.22/$0.66/$0.007）$60 ÷ $0.000658 = 91,185 ≈ 官方 91,200，精确吻合；9-11 降价后 $60 ÷ $0.00039 = 153,846（估算重算口径）；MiMo V2.5 Pro $20 ÷ $0.000702 = 28,493 ≈ 官方 28,500（自洽）\n已知口径差异与未确认项\nGemini 3.7 Flash 额度两页不一致：GOAT 页模型表 $20（3,920 次/月，本报告采用），pricing 页对比表与 deal 卡写「$40 on GOAT」（五折期间口径）。引用时须注明出处页\n请求估算两页口径不同：pricing-limits 计算器参考值（如 GLM-5.2 ~11,000 次/月）假设的缓存读占比更高；本报告全站统一采用 GOAT 页「每模型窗口表」口径（GLM-5.2 = 4,740 次/月），并经「额度÷单价」验算精确吻合\n订阅月度 credits 不结转（官方 FAQ：\"Subscription credits do not roll over... expire\"），只有充值的按量 credits 滚存永不过期\n模型计数各页实时不同：GOAT 文档页 85（62/85）· /models 营销页与 pricing-limits 价格表各自为准；免费模型官网 tab 10-02 曾因 Jev deal 对象残留列 5（实际计费已转计量，10-06 起实际免费 3：Laguna S 2.1 + Ling 3.0 Flash Sante + Ling 3.1 Flash 限免——Pixel Canary 10-02、Space Bunny Alpha 10-06 先后下架）\n「GOAT 专属」判定：$1 Go 档模型表不含、GOAT 档起步才有的十个模型（目录价对标公开 API 价）\n—— 以下是逐日快照变更记录（技术档案，速记格式，供每日同步核对与追溯；日常阅读看 02 节脚注的白话时间线即可）——\n10-06 快照 vs 10-05：双站 Space Bunny 同日各变一件——①CC 侧 Space Bunny Alpha 下架（Stealth stealth preview 结束 · live 全量 85 款无 bunny/Stealth 残留、非移档 Pro/Max）：免费区 4→3（剩 Laguna S 2.1 / Ling 3.0 Flash Sante / Ling 3.1 Flash，与 10-02 Canary 下架同一免费档序列）、GOAT 63→62（59 计量 + 3 免费）、目录 86→85、docs 口径 86（63/86）→85（62/85）；②OC 侧 Space Bunny Free 转正付费（id space-bunny-free→space-bunny · $0.15/$0.60/$0.03 · Go 月额度 $30 / Plus $120 · 官方估算 Go 3,130/7,810/15,630、Plus 12,500/31,250/62,500 · landing 与 docs 双源互验一致、带 New 徽章、docs Last updated 推进 Oct 6）：OC 免费档 2→1（仅剩 LongCat 2.5 Preview Free）、计量 28→29、$30 档 3→4、CMP 计量独占 0→1。两 Space Bunny 均不在 OC_JOIN 28 对内——重叠数 28、对决表与借用分、DeepSeek 专版全不受影响；两侧费率真实例外仍 2 项（qwen3-8-flash 输入 / qwen3-7-plus 缓存读）；其余模型与 PREMIUM 23 零变化\n10-02 补更（同日第二轮，双订阅）：四件事——①OC 侧 MiMo-V2.5 Plus 月额度 $180→$120（文档页 Go/Plus 费率表实读改正；量倍数 2× 不变，额度倍数 3×→2× 与量拉平，全表再无额度倍数≠量倍数模型）；②OC 侧 Kimi K2.6 补挂 Plus 月额度 $240（原 null 只有 Go 档——文档页 Plus 列现已给出；docsOnly 标记不动，文档页 Last updated 推进 Oct 2）；③CC 侧 Muse Spark 1.3 / 1.2 Contributor 评分撤回（iq/cq → null：48.1/75.8、39.6/72.2 清空；普通版 1.3/1.2 的 48.1/75.8、39.6/72.2 保留）——未评分计量 11→13、散点 1.3C/1.2C 出图；④OC 借用分联动落地：对决表 / OC 总表 Muse 双子借 iq 显示 —（渲染时经 OC_JOIN join，随 CC 自动）。GOAT 63 / 目录 86 / OC 30（landing 29 + docs-only）/ 重叠 28 / 极差 861× 全不动；两侧费率零变化；DeepSeek 专版阵容与额度未动不受影响。\n10-02 快照 vs 10-01：四件事——①Pixel Canary 下架（Stealth 限免第二款 stealth preview 结束，免费区 5→4、GOAT 64→63、目录 87→86）；②GLM-5.3 Flash 月额度 $40→$60（+50%）（费率不动 · r5/rw/rm 4,720/11,800/23,600→7,080/17,700/35,400 · $40 档 3→2、$60 档 5→6）；③官方估算表全面改口径（数值圆润化 + shape 重算）：表内 14 模型 r5/rw/rm 刷表值（Jev 595,238→595,000、V4 Flash 153,846→154,000 等，极差 861× 不变），其中 12 个 est 旧账模型顺手摘 est（est 20→8，还 9-29「先 est 后无人回翻」旧账）；④Grok 4.6 vision 能力元数据修正（false→true）。峰谷系 rmPeak 联动（77,000/25,650）。PREMIUM 23 无变化；无未来 scheduledChange；无重评事件。\n10-01 快照 vs 09-29（9-30 定时未跑，覆盖两天）：六件事——①+Ling 3.1 Flash 免费第 5 档（inclusionAI · hybrid-reasoning MoE · 262K ctx · 有推理无视觉 · $0 计费 · \"Free while it lasts\" 无固定截止 · launched 09-28），GOAT 63→64（59 计量 + 5 免费）、目录 85→87；②Grok 4.7 回落 + 降档双动作收口：四折到期后第三日 rates 终回落 $2/$6/$0.5（deal 对象已清）、月额度 $35→$20——rm 1,259→719（官方窗口表已按新档更新 144/360/719 · est E→官方）、tier 35→20、mult 3.5→2、$35 档清空（阶梯 10 行）；③Kimi K3 额度 $20→$60 三倍跳档（费率 $3/$15/$0.3 不动）——rm 980→2,940（官方表 588/1,470/2,940）、mult 2→6、$60 档 4→5；④评分：Sonnet 5.5 首评 56（GOAT 内新王 · 全目录次高，Opus 5.5 57.6 在 Max）+ MiMo V2.6 Flash 首评 37.9——未评分计量 13→11、散点 iq 轴 52→58 扩域；⑤官方速度 / 延迟分全站撤回（payload 移除 outputTokensPerSec / latencyTier 键）——28 个 toks / 51 个 lat 清空、hero 速度卡换 Sonnet 5.5 评分王卡、PLAY04 改「按 iq/cq 选型」、末代速度王 342.8（Gemini 3.8 Flash）定格 9-24；⑥GOAT 外 +GPT-6.1 Sol（Max · iq 51.8 · $2/$10）PREMIUM 22→23、outside 一览补 Astra / +Sol。极差 861× / 量王 Jev 595,238 / 地板 GLM-5.2 Fast 691 / $20 档 39（Kimi K3 出、Grok 进）全维持；无未来 scheduledChange。另修 data-snapshot.json 的 premium 数组 9-26 漏更欠账（全量刷成现值）\n09-29 快照 vs 09-27：两件事——①+2 新模型（均 9-28 上架 · 均暂未评分 · 均在官方窗口表）：DeepSeek V4.1 Flash Fast（$60 档 · 谷时 $0.16/$0.58/$0.016 · 峰谷系 peak $0.32/$1.16 · 1M ctx · 视觉+推理 · 官方 r5 11,500 / rw 28,700 / rm 57,500 · rmPeak 28,750）——V4.1 Flash 的高吞吐速度变体（输入 +$0.01、输出 -$0.02、缓存读 $0.003→$0.016 五倍，跑量性价比远逊本尊 153,846）；Claude Sonnet 5.5（GOAT 专属第 10 个 · $10 全目录最低档第二人 · $2/$10/$0.2 + cw 2.5 · 1M ctx · 视觉+推理 · 官方 r5 149 / rw 373 / rm 746——刚过地板 GLM-5.2 Fast 691）；GOAT 61→63（59 计量 + 4 免费）、目录 83→85、$60 档 +1、$10 档 ×1→×2；②Grok 4.7 四折到期未回落第二日（rates 仍 $1.2/$3.6/$0.3）——维持「到期未回落」口径。极差 861× / 量王 Jev 595,238 / $20 档 39 / est 21 全不动；PREMIUM 22 无变化；无未来 scheduledChange。附录「暂未评分」名单同步修正（原 15 人名单含 9-24 已获评的 5 人，实为 13）\n09-28 快照 vs 09-27：单一事项——Grok 4.7 四折 deal 名义 9-27 23:59Z 到期、9-28 核验费率未回落（tiers 仍 $1.2/$3.6/$0.3 四折计费 · listRates $2/$6/$0.5 在档 · deal 对象与限时标签仍挂——继 V4.1 $60 转正、Gemini 五折后第三例「到期≠回落」）。数据层零变化：61 模型费率/评分/速度/credits/免费档全同（Qwen 3.7 Flash ≤32K/≤256K 双行 credits 为 9-25 已记的展示层拆分）；Grok rm 1,259 与极差 861× 不动；PREMIUM 22 无 iq 变动；无未来 scheduledChange。文案收口：坑6/TOKENS/阶梯 who/ls-foot 的「四折至 9-27」改「到期未回落」，快照日期 09-28\n09-26 快照 vs 09-25：三件事——①+Pixel Canary（免费第 4 档 · Stealth 第二款 · web/mobile 编码 · 262K ctx · 视觉+推理 · deal \"Free while the stealth preview lasts\" 无固定截止 · launchedAt 09-25），GOAT 60→61（目录 82→83）、免费区 3→4；②Jev 额度档落地 $20（昨日\"未公布\"解除 · 费率不变仅输入 $0.042 计费）——rm E 595,238 反超 V4 Flash 成 raw 量王、极差 223×→861×（595,238 vs 691）、$20 档 38→39 个；③GOAT 外 22 模型评分回填：cq 全量首挂（Fable 5.1 81.6 / Astra 76.9 / Terra 76.7…）、Opus 5.5 57.6 / Fable 5.1 53.4 / GPT-6 Astra 52.7 / GPT-6 Sol 47.5 首评、13 个 iq 微调（12 降 0.1~0.6、Opus 5 升 0.1）——全目录评分天花板 Opus 5（50.7）→ Opus 5.5（57.6）；多个 toks 首挂（Gemini 3.5 Flash Lite 370 全目录最快、GPT-5.3 Codex 145.5、Sol 116.3——均在 GOAT 外，GOAT 内速度王 Gemini 3.8 Flash 342.8 不变）。另：Jev deal 残留 free:true 仍未清（官网免费 tab 列 5）、grok-4-7 output 浮点尾差 3.6=3.5999… 为噪音；GOAT 内 57 计量模型费率/评分/速度/credits 零变化（重评只扫了 GOAT 外）\n09-25 快照 vs 09-24：三件事——①Jev 免费到期转计量（deal 9-24 23:59Z 过期、页面 deal 对象残留 free:true，但计费费率已挂 $0.042/MTok 输入 · 输出与缓存读 $0 · credits 额度档未公布——rm 暂缺 · est E），免费区 4→3、计量 56→57；②MiMo V2.6 Flash 月额度 $67→$20（费率不动 $0.14/$0.28/$0.0028），rm 217,532→64,935——量王宝座回到 DeepSeek V4 / 4.1 Flash（153,846）、极差 315×→223×（153,846 vs 691）；③Step 3.5 Flash 降价（输入 $0.10→$0.09 · ctx 1M→256K · rm 17,500→17,668）。另：Qwen 3.7 Flash 的 credits 在页面拆成 ≤32K / ≤256K 两行（均 $20，数值不变）；评分/速度零变化（9-24 三轮重测后首日稳定）；est 20→21（Jev 入列）；PREMIUM 22 不变\n09-24 快照 vs 09-23：①+Space Bunny Alpha（免费第 4 档 · stealth preview 期间免费无固定截止 · 1M ctx · 视觉+推理 · 未评分 · launchedAt 09-23），GOAT 59→60（目录 81→82）、免费区 3→4；②官方第三轮全站重评（9-09 / 9-15 后）：35 个模型 iq 微调（普降 0.1~0.4；例外——Kimi K2.6 31.3→27 大跌、MiMo V2.5 22.3→25.2 上调）；5 个模型首次获评——GPT-6 Luna（37.3 / 154.5 tok/s / fast）、Grok 4.7（46.4 / 50.4 / deliberate）、MiMo V2.6 Pro（46.3 / 54.5 / deliberate）、Step 5 Preview（43.7 / 71.1 / balanced）、Qwen 3.8 Max 0902（45.4 / cq 76.2 / 41.6 / deliberate）；速度王易主——Muse 1.3 系 418.4→247.5 腰斩 41%、Gemini 3.8 Flash 339→342.8 登顶；提速户 Inkling Small 162→230.2、Step 3.7 Flash 126→196.7、MiniMax M3 118→159.3（均升 fast）、V4 Pro 65→79；7 个模型速度分撤回（V4 Flash / Gemini 3.7 Flash / GLM-5.2 / Grok 4.5 / Muse 1.2 系 ×2 / Qwen 3.8 Max——toks+lat 归空、iq 保留）；GLM-5.3 Flash balanced→deliberate（113.9→48.8 重分类）；③LongCat「免费转付费」deal 标签移除（$50 档转正常态）；④费率/credits/请求数零变化——全部 rm/r5/rw 不动、极差维持 315×；est 维持 20（评分≠官方请求数，PL 估算表已撤无人新获官方数）。Jev 免费今晚 23:59Z 到期（明日核验下架）、Grok 4.7 四折 9-27 到期。无未来 scheduledChange；PREMIUM 22 不变\n09-23 快照 vs 09-19（9-21/9-22 两轮定时未运行，本轮覆盖四天）：GOAT 52→59、目录 72→81——四天七新模型 + 三档全开——①MiMo V2.6 家族三连发（9-22）：V2.6 Flash $67 新档（全目录第二高）× V2.5 同款费率 $0.14/$0.28/$0.0028 = 217,532 次/月登顶新量王（E 估算，超 V4 Flash 41%）、V2.6 Pro $20（rm E 28,490）、UltraSpeed $10 全目录最低档（GOAT 专属 · ×1 倍率 · rm E 1,425），三者均带视觉、无 reasoning；②Grok 4.7（9-21）：GOAT 专属 $35 新档 · 费率四折 deal $1.2/$3.6/$0.3（list $2/$6/$0.5，9-27 到期回落）· rm 官方 deal 预算口径 1,259；③GPT-6 Luna（9-23）：$20 · $0.10/$0.50/$0.01 + 缓存写 $0.125 全目录最低 · 1.05M ctx · rm E 29,412；④Step 5 Preview（9-20）：StepFun 600B 稀疏 MoE · $20 · rm E 5,208；⑤Jev（9-22）：TypeSafe 决策模型（概率输出非文本）· 免费至 9-24 · 仅 headless/Provider API 不入 /model · 免费区 2→3。极差 223×→315×（217,532 vs 691）。V4.1 Flash $60 限时加成 9-20 到期后未回落——$60 转正（9-20/9-23 两轮核验）。GOAT 外 +2：Claude Opus 5.5（Max · 9-22）、GPT-6 Sol（Pro · 9-23），PREMIUM 20→22。其余 52 模型费率/评分/速度/额度零变化；无未来 scheduledChange；峰谷 Mon–Fri 维持\n09-19 快照 vs 09-18：三件事——①LongCat 2.0 免费结束转付费：longcat-2-0-free 下架、付费版上架并开出全新 $50 档（5× 倍率 · $0.30/$1.20/$0.006 · 评分 19.7/45.3 沿用 · rm E 估算 64,102/月），免费区 3→2；②新速度变体 GLM-5.3 FlashX（$0.37/$1.25/$0.075 · 带 1M ctx + 视觉 · 未评分 · $20 档 · 按 1b 速度变体规则 · launchedAt 09-18 · rm E 估算 4,656/月）；③V4.1 Flash 的 $60 实为限时加成 deal（PL 页明示 \"boosted credits for ten days: $60 on GOAT ($40)\"、through September 20, 2026）——9-20 到期后预计回落 $40 档（rm 153,846→102,564），明日同步重点核验。其余 50 模型费率/评分/速度/额度零变化；无未来 scheduledChange；PREMIUM 20 不变\n09-18 快照 vs 09-15：GOAT 50→51（目录 70→71）——新模型 Qwen 3.8 Omni Flash（Alibaba 全模态 omni-modal · 1M ctx · reasoning + 视觉 · 未评分 · $20 档 · $0.15/$0.47/$0.016 与 Qwen 3.8 Flash 几乎同价 · launchedAt 09-17 · rm E 估算 19,724/月）。其余 50 模型费率/评分/速度/额度零变化（9-15 二轮重算后稳定态）；无未来 scheduledChange；PREMIUM 20 不变\n09-14 快照 vs 09-11：V4 Flash Vision (exp) 跟进同款降价（$0.22/$0.66/$0.007 → $0.15/$0.60/$0.003，peak 同步变 $0.30/$1.20/$0.006）——9-11 V4 Flash 降价时未跟、三天后补齐；rm 30,400→51,282（E 重算，$20 档）、rmPeak 25,641。其余 49 模型零变化（09-12/09-13 连续零变化）；无未来 scheduledChange；PREMIUM 20 不变\n09-11 快照 vs 09-10：三连击——①V4 Flash 降价 32%（$0.22/$0.66/$0.007 → $0.15/$0.60/$0.003，缓存读砍 57%）：rm 91,200→153,846（E 重算）登顶量王，极差 141×→223×；②新模型 DeepSeek V4.1 Flash（带视觉 · 1M ctx · 未评分 · $60 档直接继承而非 $20 起步 · 同价同量 153,846 · launchedAt 09-10）；③峰谷窗口改为 Mon–Fri（四模型 timeOfDay 全部更新，周末全天谷价；peak 价随 V4 Flash 降价变 $0.30/$1.20/$0.006，Vision/Pro 未降价）。其余 47 模型费率/评分/速度/额度零变化；无未来 scheduledChange；PREMIUM 20 不变\nQwen 3.7 Max 的「2x credits」deal 已于 2026-06-22 过期（pricing 页残留文案），现行额度 $33\n09-15 快照 vs 09-14：第二轮全站重算（评分+速度+延迟三线齐动）——iq 再降 3~7 分（GOAT 40 个 + GOAT 外 17 个；Sol 51.3→47.1、Grok 4.6 50.6→44.4、Opus 5 54.1→50.7），cq 仅 Muse 1.3/1.3C 76.3→75.8；31 个模型 toks 重测（Muse 1.3 系 221→418.4 登顶速度王、V4 Flash 117.7→236.4 翻倍、GLM-5.3 Flash 58.7→113.9；K2.7 Code 65.7→42.5、GLM-5.3 74.5→60.3 降速；Gemini 3.8 355.8→339 让出王座）；10 个 lat 变化（V4 Flash 系 → fast）；V4.1 Flash 首评（iq 39.5 / toks 246.8）；LongCat toks/lat 撤回（评分保留 19.7）。费率/额度/请求数/免费档零变化；散点智能轴重标 16~52、甜点 46→42（金环：Muse 1.3C + GLM-5.3 Flash）\n09-14 快照 vs 09-11：V4 Flash Vision (exp) 跟进同款降价（$0.22/$0.66/$0.007 → $0.15/$0.60/$0.003，peak 同步变 $0.30/$1.20/$0.006）——9-11 V4 Flash 降价时未跟、三天后补齐；rm 30,400→51,282（E 重算，$20 档）、rmPeak 25,641。其余 49 模型零变化（09-12/09-13 连续零变化）；无未来 scheduledChange；PREMIUM 20 不变\n09-10 快照 vs 09-09：GOAT 48→49（目录 68→69）——Ling 3.0 Flash Sante 进驻免费档（inclusionAI 医疗调优轻量 MoE · 262K ctx · reasoning · 无视觉 · 未评分 · 每日上限 100 次 · while it lasts；官方 launchedAt 09-03 但 09-10 才见于页面）；免费区 2→3。其余 48 模型费率/评分/速度/额度/请求数零变化（9-09 重算后的稳定态）；无未来 scheduledChange；PREMIUM 20 名单不变\n09-09 快照 vs 09-05：官方全站重算智能分——52 个已评分模型（GOAT 35 + GOAT 外 17）intelligence 全部下调 7~11 分（Sol 60.9→51.3、Grok 4.6 60.9→50.6、K3 59.7→50.2），Coding 分零变化；5 个模型首次评分：Muse Spark 1.3 / 1.3C（53 / 76.3，1.3C 90,900 次/月登顶 GOAT 智能分）、Gemini 3.8 Flash（47.1 / 76.3）、LongCat 2.0（25.8 / 45.3，免费档首个有评分模型）、DS V4 Flash Vision（40.7 / 65）；23 个模型输出速度重测（Qwen 3.8 Max 23.6→38.1、K2.7 Code 39.5→65.7 大幅提速；Gemini 3.7 Flash 365.9→324.6、MiniMax M3 111.3→95.7 降速；速度王易主 3.8 Flash 356）；PL 页静态「Requests / 5 hours」估算表撤下，替换为滑杆计算器——典型请求口径（800 入 / 50K 缓存读 / 200 出）与费率、额度均未变，故全部 rm/r5/rw 数值不变；8 个 est 估算标记维持我方口径。散点智能轴重标 18~56、甜点阈值 55→46（金环仍 3 席：Muse 1.3C / 1.2C / GLM-5.3 Flash）\n09-05 快照 vs 09-04：GOAT 48 模型清单/费率/额度/免费档零变化；DeepSeek V4 Flash Fast 公布官方估算数 1,040/2,610/5,210（9-01 我方 E 估算 5,214，误差 4 次，est 移除）；目录新增 GPT-6 Astra（OpenAI · Max 档 $10/$50/$1.00 · 未评分，GOAT 外已录 PREMIUM）\n09-04 快照 vs 09-03：48 模型清单/费率/额度/免费档零变化；唯一更新——Qwen 3.8 Max 0902 公布官方估算数 261/654/1,310（9-03 的 E 估算 1,307 仅差 3 次，est 标记移除）\n09-03 快照 vs 09-02：GOAT 43→48（目录 62→67）——新增 5 模型：Gemini 3.8 Flash（GOAT 专属 $40 档，$1.50/$7.50 同 3.7 原价，3,920 次/月）、Muse Spark 1.3 / 1.3 Contributor（GOAT 专属 $20 / Go $20，费率与请求数完全同 1.2 代：2,140 与 90,900 次/月，未评分）、Qwen 3.8 Max 0902（3.8 Max 升级版 $20，E 估算 1,307 次/月）、LongCat 2.0（美团 · 万亿参数 agentic · 免费档，免费区回到 2 个）；原 43 模型费率/额度/请求数零变化\n09-02 快照 vs 09-01：GOAT 43 模型费率/额度/请求数逐项比对零变化；修复 Gemini 3.7 Flash 缓存写价 deal 残留（$0.04167→$0.08334 原价，9-01 漏改项）；目录新增 Claude Fable 5.1（Max 档 $10/$50，未评分，GOAT 外）\n09-01 快照 vs 08-28：GOAT 44/62 → 43/61；+DeepSeek V4 Flash Fast（速度变体，未评分，E 估算入表）；Gemini 3.7 Flash 五折 deal 结束、恢复原价、额度 $20→$40（请求数 3,920 不变）；免费档收缩：−MiniMax M3/M2.7 Free（−Ling 3.0 Flash 目录移除）、免费仅剩 Laguna；其余 38 个模型费率/额度/请求数逐项比对无变化\n08-28 vs 08-26：+Qwen 3.8 Flash、+Tencent Hy4 Preview；Ox Alpha 揭晓为 GLM-5.3 Flash；GPT-5.6 Sol 8-18 五折一日游后改满额 $70\nStep 3.5 Flash 厂商为品牌级确认（StepFun），该版本未单独核到官方页\n13 个计量模型官方「暂未评分」（Qwen 3.7 Flash、Qwen 3.8 Flash、Qwen 3.8 Omni Flash、GLM-5.3 FlashX、GLM-5.2 Fast、DeepSeek V4 Flash Fast、Tencent Hy4 Preview、K2.7 Code HighSpeed、MiMo V2.6 Pro UltraSpeed、Jev、DeepSeek V4.1 Flash Fast、Muse Spark 1.3 Contributor、Muse Spark 1.2 Contributor），散点图未收录；10-01 Claude Sonnet 5.5（56）与 MiMo V2.6 Flash（37.9）获评出列；10-02 Muse Spark 1.3 / 1.2 Contributor 评分被官方撤回入列（原 48.1/75.8、39.6/72.2，普通版评分保留）；请求数在官方窗口表的按官方口径、不在表的按 E 估算入总表与全景图\n展开全部 ▾\n数据来源（2026-09-01 复核抓取）\n\n· GOAT 计划页（模型表 / 请求估算表 / 额度表 / 脚注，含内嵌结构化数据）\n· Pricing & Limits（套餐矩阵 / deal 清单 / 估算口径）\n· Pro 计划页（旧模型默认档位交叉验证）\n· 官方 Changelog（上架时间线：8-27 Qwen 3.8 Flash、8-28 Hy4 Preview、8-26 Ox Alpha→GLM-5.3 Flash）\n· 厂商归属：官方模型目录 + 各厂商官网交叉核验（Meta / Thinking Machines / Poolside / xAI 等 20 项逐一确认）\n\n评分口径\n\nIntelligence / Coding 为 Command Code 官方目录评分（同源可比），非第三方 benchmark；9-09 / 9-15 / 9-24 三轮全站重算智能分（累计普降约 14 分，Coding 分基本不动）。「GOAT 内 48.1」指 Muse Spark 1.3（曾与 1.3C 并列，1.3C 评分 10-02 被官方撤回；10-01 起 GOAT 内评分王为 Sonnet 5.5 的 56）；全目录最高分 Claude Opus 5.5（57.6）不在 GOAT 内。\n\n不在 GOAT 里的 23 个（升级才用得上）\n\n需 Pro（$20/月）：Claude Sonnet 5（38.2）/ Haiku 4.5、GPT-5.6 Terra（42.1）/ GPT-5.5 / 5.4 / 5.4 Mini / 5.3 Codex、Gemini 3.6 / 3.5 / 3.5 Lite / 3.1 Lite、Muse Spark 1.1\n需 Max（$100+/月）：Claude Opus 5.5（57.6 · 全目录最高分）/ Fable 5.1（53.4）/ GPT-6 Astra（52.7）/ GPT-6.1 Sol（51.8 · 10-01 首录）/ Opus 5（50.8）/ Opus 4.8 / 4.7 / Fable 5（$10/$50 目录最贵）、Fugu Ultra（Sakana AI）\n\n免责\n\n本报告为独立分析，非官方出品。价格、额度与 deal 周级变动（官方自称 changelog 周更），使用前以 commandcode.ai 实时页面为准。分析快照随报告存档于同目录 data-snapshot.json。\n\n展开全部 ▾\n\n双 $10 订阅对决 · Command Code GOAT（62 模型 · $70 总池）× OpenCode Go（29 模型 · 按模型分档月额度）· 2026-10-06 · 数据：commandcode.ai / opencode.ai 实时抓取 + 内嵌结构化数据解析 · 分析与图表：ZCode\n套路会过期，方法论不会：先看额度档、再算单请求成本、缓存读单价决定量、峰谷挪时间、免费当沙盒。",
+  "headings": [
+    {
+      "level": "H1",
+      "text": "62 个模型塞进 $10，\n谁值得花、谁是个坑"
+    },
+    {
+      "level": "H2",
+      "text": "$10 不是一份额度，是 59 份按模型发放的额度"
+    },
+    {
+      "level": "H2",
+      "text": "同一个 $10，月请求量差 861 倍"
+    },
+    {
+      "level": "H2",
+      "text": "挑模型就两个维度：够不够聪明，够不够用"
+    },
+    {
+      "level": "H2",
+      "text": "两个速度变体，量直接砍到 1/7"
+    },
+    {
+      "level": "H2",
+      "text": "把重活挪到谷时，量直接翻倍"
+    },
+    {
+      "level": "H2",
+      "text": "按你的节奏，每个模型能撑几天"
+    },
+    {
+      "level": "H2",
+      "text": "$10 的正确花法"
+    },
+    {
+      "level": "H2",
+      "text": "62 个模型，一张表算清"
+    },
+    {
+      "level": "H2",
+      "text": "每个数字都查得到出处"
+    },
+    {
+      "level": "H1",
+      "text": "29 个开源模型的另一张 $10 账本"
+    },
+    {
+      "level": "H2",
+      "text": "$10 不是总池，是 29 份按模型发放的月额度"
+    },
+    {
+      "level": "H2",
+      "text": "同一张 $10，月请求量差 462 倍"
+    },
+    {
+      "level": "H2",
+      "text": "Go Plus 的 $40，只对一半模型成立"
+    },
+    {
+      "level": "H2",
+      "text": "便宜的那 0.1 美元，是用数据付的"
+    },
+    {
+      "level": "H2",
+      "text": "$10 的正确花法（开源版）"
+    },
+    {
+      "level": "H2",
+      "text": "29+1 个模型，一张表算清"
+    },
+    {
+      "level": "H1",
+      "text": "同一个 $10，两本账怎么算"
+    },
+    {
+      "level": "H2",
+      "text": "同价不同账：全局总池 vs 每模型额度"
+    },
+    {
+      "level": "H2",
+      "text": "同一个模型，谁给的额度更多"
+    },
+    {
+      "level": "H2",
+      "text": "CC 的护城河是闭源，OC 的护城河是 ∞"
+    },
+    {
+      "level": "H2",
+      "text": "四种用量画像，两边各能跑多少"
+    },
+    {
+      "level": "H2",
+      "text": "奔着 DeepSeek 来的，这一节就是答案"
+    },
+    {
+      "level": "H3",
+      "text": "窗口结构：CC 全局共享窗 vs OC 每模型独立窗"
+    },
+    {
+      "level": "H3",
+      "text": "结论：单奔 DeepSeek，选 CC；OC 的 DeepSeek 是「兜底位」"
+    },
+    {
+      "level": "H2",
+      "text": "四个问题，选出你的 $10 归属"
+    },
+    {
+      "level": "H2",
+      "text": "对比页的每个数怎么来的"
+    }
+  ],
+  "tables": [
+    {
+      "id": "",
+      "rows": 7,
+      "visible": true
+    },
+    {
+      "id": "cat-tbl",
+      "rows": 63,
+      "visible": true
+    },
+    {
+      "id": "",
+      "rows": 4,
+      "visible": false
+    },
+    {
+      "id": "oc-plus-tbl",
+      "rows": 30,
+      "visible": false
+    },
+    {
+      "id": "oc-cat-tbl",
+      "rows": 31,
+      "visible": false
+    },
+    {
+      "id": "cmp-vs-tbl",
+      "rows": 29,
+      "visible": false
+    },
+    {
+      "id": "cmp-sc-tbl",
+      "rows": 9,
+      "visible": false
+    },
+    {
+      "id": "cmp-ds-tbl",
+      "rows": 6,
+      "visible": false
+    },
+    {
+      "id": "cmp-ds-win",
+      "rows": 5,
+      "visible": false
+    }
+  ],
+  "canvases": [],
+  "buttons": [
+    {
+      "text": "Command Code GOAT",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "OpenCode Go",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "对比 · 谁的 $10 更值",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "展开近一个月完整时间线 ▾",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "智能分 Intelligence",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "编码分 Coding",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "展开全部 ▾",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "展开全部 ▾",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "展开全部 ▾",
+      "aria": null,
+      "onclick": null
+    },
+    {
+      "text": "展开全部 ▾",
+      "aria": null,
+      "onclick": null
+    }
+  ],
+  "links": [
+    {
+      "text": "机制",
+      "href": "https://goat.226556.xyz/#mechanics"
+    },
+    {
+      "text": "月请求全景",
+      "href": "https://goat.226556.xyz/#landscape"
+    },
+    {
+      "text": "聪明×量大",
+      "href": "https://goat.226556.xyz/#scatter"
+    },
+    {
+      "text": "陷阱",
+      "href": "https://goat.226556.xyz/#traps"
+    },
+    {
+      "text": "峰谷时钟",
+      "href": "https://goat.226556.xyz/#clock"
+    },
+    {
+      "text": "模拟器",
+      "href": "https://goat.226556.xyz/#simulator"
+    },
+    {
+      "text": "打法",
+      "href": "https://goat.226556.xyz/#playbook"
+    },
+    {
+      "text": "总表",
+      "href": "https://goat.226556.xyz/#catalog"
+    },
+    {
+      "text": "附录",
+      "href": "https://goat.226556.xyz/#appendix"
+    },
+    {
+      "text": "直接看「对比」页 →",
+      "href": "https://goat.226556.xyz/#cmp-decision"
+    },
+    {
+      "text": "出处：官方 Pricing & Limits",
+      "href": "https://goat.226556.xyz/#appendix"
+    },
+    {
+      "text": "GOAT 计划页",
+      "href": "https://commandcode.ai/docs/plans/goat"
+    },
+    {
+      "text": "Pricing & Limits",
+      "href": "https://commandcode.ai/docs/resources/pricing-limits"
+    },
+    {
+      "text": "Pro 计划页",
+      "href": "https://commandcode.ai/docs/plans/pro"
+    },
+    {
+      "text": "官方 Changelog",
+      "href": "https://commandcode.ai/changelog"
+    },
+    {
+      "text": "OpenCode Go landing",
+      "href": "https://opencode.ai/go"
+    },
+    {
+      "text": "OpenCode Go docs",
+      "href": "https://opencode.ai/docs/go/"
+    }
+  ],
+  "scriptSrcs": []
+}

@@ -1,0 +1,584 @@
+"""向量 Provider 抽象（任务卡 P3-3）：协议 + FastembedProvider + FakeEmbeddingProvider。
+
+沿 ASR/LLM Provider 抽象模式（asr.provider / summarize.llm）：索引与检索
+代码只依赖 :class:`EmbeddingProvider` Protocol，换模型/provider 不改
+vecindex 与（P3-4）混合排序代码。
+
+模型选型决策（探测实测，证据见任务报告 task-P3-3-report.md）：
+
+- oMLX ``/v1/embeddings``：端点存在但无 embedding 模型（主控 2026-10-05
+  探测）→ 按任务卡预定分支走 fastembed 本地路线；
+- **任务卡原文写 bge-m3，但已装 fastembed 0.8.1 的支持清单实测不含
+  ``BAAI/bge-m3``**（``TextEmbedding(model_name='BAAI/bge-m3')`` 与
+  ``get_embedding_size`` 都直接 ValueError，可复现）→ 默认模型取已装
+  版本支持、中文能力过硬、**同为 1024 维**的 ``Qwen/Qwen3-Embedding-0.6B``
+  （fastembed 元数据注明 query 前缀可选、document 无前缀——适合本协议
+  的对称 embed_texts；e5 系前缀必填，不适合）。bge-m3 回归需升级
+  fastembed；换模型 = 索引重建（Q11 语义，索引是可重建派生物），本模块
+  与 vecindex 代码零改动——1024 维不变；
+- 模型文件缓存走 fastembed 默认 ``~/.cache/fastembed``，不占 oMLX 绑定
+  的 ``~/models`` 领地（用户目录治理规矩）。
+
+真实运行边界（铁律「测试结论必须有证据」）：
+
+- 默认 :meth:`FastembedProvider.embed_texts` 在独立本地进程按需加载
+  已缓存权重，子进程强制离线；空闲 60 秒回收，主进程不导入 ONNX。
+  仅显式 ``isolated=False`` 的内部原生模式保留 fastembed 的缓存获取行为；
+- 离线测试 / CI 一律注入 :class:`FakeEmbeddingProvider`，绝不触发真实
+  模型加载（本模块离线测试只覆盖清洗逻辑与 caps 的纯元数据查询）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import shutil
+import sys
+import threading
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+from siftark.file_hash import sha256_file
+
+__all__ = [
+    "DEFAULT_EMBEDDING_MODEL",
+    "EMBEDDING_DIM",
+    "EMBEDDING_HF_REPO",
+    "EMBEDDING_HF_REVISION",
+    "MAX_TEXT_CHARS",
+    "USER_EMBEDDING_CACHE_DIR",
+    "EmbeddingCaps",
+    "EmbeddingProvider",
+    "FakeEmbeddingProvider",
+    "FastembedProvider",
+    "clean_text",
+    "download_embeddings",
+    "embedding_cache_status",
+    "resolve_embedding_cache_dir",
+]
+
+if TYPE_CHECKING:
+    from fastembed import TextEmbedding
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
+EMBEDDING_HF_REPO = "Qdrant/Qwen3-Embedding-0.6B-onnx"
+EMBEDDING_HF_REVISION = "af95f2c416ffe9379369ad64f9113e865db6112c"
+USER_EMBEDDING_CACHE_DIR = Path("~/Library/Application Support/Siftark/models/qwen3-embedding-0.6b")
+LEGACY_EMBEDDING_CACHE_DIR = Path("~/.cache/fastembed")
+
+EMBEDDING_DIM = 1024
+MAX_TEXT_CHARS = 8000
+
+
+def _cache_has_weights(directory: Path) -> tuple[bool, int]:
+    """Inspect a cache directory for Qwen3 ONNX model weights + tokenizer (zero network)."""
+    if not directory.is_dir():
+        return False, 0
+    onnx_files: list[Path] = []
+    tokenizers: list[Path] = []
+    for pattern in ("onnx/model.onnx", "model.onnx", "models--*/snapshots/*/onnx/model.onnx"):
+        onnx_files.extend(p for p in directory.glob(pattern) if p.is_file())
+    for pattern in ("tokenizer.json", "models--*/snapshots/*/tokenizer.json"):
+        tokenizers.extend(p for p in directory.glob(pattern) if p.is_file())
+    if not onnx_files or not tokenizers:
+        return False, 0
+    total = 0
+    for root_dir, _dirs, files in os.walk(directory):
+        for name in files:
+            try:
+                st = (Path(root_dir) / name).stat(follow_symlinks=False)
+                total += st.st_size
+            except OSError:
+                continue
+    return True, total
+
+
+def _bundled_embedding_cache_dir() -> Path | None:
+    """Locate optional bundled model directory inside a packaged macOS .app."""
+    try:
+        exe = Path(sys.executable).resolve()
+        if exe.parent.parent.name == "runtime":
+            candidate = exe.parents[2] / "models" / "qwen3-embedding-0.6b"
+            if candidate.is_dir():
+                return candidate
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def resolve_embedding_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    """Resolve embedding model cache path: explicit > env > bundled > user dir > legacy cache."""
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    env_path = os.environ.get("FASTEMBED_CACHE_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    bundled = _bundled_embedding_cache_dir()
+    if bundled is not None and _cache_has_weights(bundled)[0]:
+        return bundled
+    user_dir = USER_EMBEDDING_CACHE_DIR.expanduser()
+    if _cache_has_weights(user_dir)[0]:
+        return user_dir
+    legacy_dir = LEGACY_EMBEDDING_CACHE_DIR.expanduser()
+    if _cache_has_weights(legacy_dir)[0]:
+        return legacy_dir
+    return user_dir
+
+
+def embedding_cache_status(cache_dir: str | Path | None = None) -> dict[str, Any]:
+    """Offline status snapshot for local semantic embedding weights."""
+    target = resolve_embedding_cache_dir(cache_dir)
+    installed, total_bytes = _cache_has_weights(target)
+    size_mb = round(total_bytes / (1024 * 1024), 1) if installed else 0.0
+    return {
+        "installed": installed,
+        "model": DEFAULT_EMBEDDING_MODEL,
+        "repo": EMBEDDING_HF_REPO,
+        "revision": EMBEDDING_HF_REVISION,
+        "path": str(target),
+        "size_mb": size_mb,
+        "mode": "hybrid" if installed else "fts_only",
+        "message": (
+            f"本地语义检索模型已就绪（{size_mb:.1f} MB，混合检索模式）。"
+            if installed
+            else (
+                "语义检索模型尚未下载，当前使用 FTS5 关键词检索"
+                "（运行 siftark embeddings download 启用语义检索）。"
+            )
+        ),
+    }
+
+
+def download_embeddings(
+    cache_dir: str | Path | None = None,
+    *,
+    downloader: Callable[..., str] | None = None,
+) -> dict[str, Any]:
+    """Explicitly download the pinned Qwen3-Embedding-0.6B ONNX snapshot into user cache."""
+    target = (
+        Path(cache_dir).expanduser()
+        if cache_dir is not None
+        else Path(
+            os.environ.get("FASTEMBED_CACHE_PATH", "").strip() or str(USER_EMBEDDING_CACHE_DIR)
+        ).expanduser()
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    if downloader is not None:
+        downloader(
+            repo_id=EMBEDDING_HF_REPO,
+            revision=EMBEDDING_HF_REVISION,
+            cache_dir=str(target),
+        )
+    else:
+        from huggingface_hub import snapshot_download
+
+        snapshot_download(
+            repo_id=EMBEDDING_HF_REPO,
+            revision=EMBEDDING_HF_REVISION,
+            cache_dir=str(target),
+        )
+    provider = FastembedProvider(cache_dir=str(target))
+    provider._materialize_onnx_links(
+        [
+            {
+                "model": DEFAULT_EMBEDDING_MODEL,
+                "sources": {"hf": EMBEDDING_HF_REPO},
+                "model_file": "onnx/model.onnx",
+            }
+        ]
+    )
+    return embedding_cache_status(target)
+
+
+@dataclass(frozen=True)
+class EmbeddingCaps:
+    """Embedding 提供方能力声明（provider / 模型名 / 维度）。"""
+
+    provider_name: str
+    model_name: str
+    dim: int
+
+
+class EmbeddingProvider(Protocol):
+    """向量提供方接口（索引构建与查询的唯一依赖；换 provider 不改调用方）。"""
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        """文本批量向量化（与入参等长、顺序一致；空文本 → 全零向量）。"""
+        ...
+
+    def caps(self) -> EmbeddingCaps:
+        """能力声明（必须可离线返回，不触发模型加载）。"""
+        ...
+
+    def weights_digest(self) -> dict[str, str] | None:
+        """模型权重指纹（关键文件 → sha256），用于索引 marker 钉定权重。
+
+        未加载模型（构造后未 embed）或权重文件不可解析 → None（调用方
+        记 ``"unpinned"``）；已加载 → ``{相对路径: sha256hex}``。必须可
+        离线返回（只读本地文件，不触网）。
+        """
+        ...
+
+
+def clean_text(text: str) -> str:
+    """入模前清洗：strip + 超长截断（8192 token 上限按字符保守 8000）。
+
+    两个 Provider 共用同一清洗口径，保证 Fake 测试与真模型行为一致
+    （空串判定、截断长度）。
+    """
+    stripped = (text or "").strip()
+    if len(stripped) > MAX_TEXT_CHARS:
+        return stripped[:MAX_TEXT_CHARS]
+    return stripped
+
+
+class FastembedProvider:
+    """fastembed 本地 embedding（重对象：构造轻，首次 embed 才加载模型）。
+
+    - 构造轻；默认通过可回收的离线子进程运行，同一时刻一个推理、两条
+      计算线程。批次限制数量与填充长度，单条文本的清洗口径不变；
+    - 默认 :meth:`caps` 返回固定模型元信息，不导入重依赖；自定义模型
+      查已安装 fastembed 的元数据，未知模型如实失败；
+    - 空文本（strip 后为空）→ 全零向量 + warning，不 raise（索引侧对
+      空文档另行跳过，这里只兜 provider 协议口径）。
+    """
+
+    def __init__(
+        self, *, model: str = DEFAULT_EMBEDDING_MODEL, cache_dir: str | None = None,
+        isolated: bool = True, threads: int = 2,
+    ) -> None:
+        self._model_name = model
+        self._cache_dir = str(resolve_embedding_cache_dir(cache_dir))
+        self._embedding: TextEmbedding | None = None
+        self._load_lock = threading.Lock()
+        self._weights_digest: dict[str, str] | None = None
+        self._isolated = isolated
+        self._threads = threads
+        self._worker = None
+        self._call_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._closed = False
+        self._native_load_stamps: dict[str, list[int]] = {}
+        # Query vectors only, keyed by digest; no source text or search results.
+        self._query_cache: OrderedDict[bytes, tuple[float, ...]] = OrderedDict()
+
+    @property
+    def model_loaded(self) -> bool:
+        return self._embedding is not None or bool(self._worker and self._worker.loaded)
+
+    def close(self) -> None:
+        """Release the local worker at application shutdown/reset."""
+        with self._state_lock:
+            self._closed = True
+            worker, self._worker = self._worker, None
+            self._query_cache.clear()
+        if worker:
+            worker.close()
+
+    def _process(self):
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("embedding_closed")
+            if self._worker is None:
+                from siftark.search.embedding_process import EmbeddingProcess
+
+                self._worker = EmbeddingProcess(
+                    self._model_name, self._cache_dir, self.caps().dim, threads=self._threads,
+                )
+            return self._worker
+
+    def caps(self) -> EmbeddingCaps:
+        """离线能力声明（读 fastembed 模型描述表，不触网不加载权重）。"""
+        # Default model and index dimensions are fixed. No ONNX/numpy imports
+        # are needed just to validate metadata on every query.
+        if self._model_name == DEFAULT_EMBEDDING_MODEL:
+            return EmbeddingCaps("fastembed", self._model_name, EMBEDDING_DIM)
+        from fastembed import TextEmbedding  # custom models: installed metadata
+
+        dim = int(TextEmbedding.get_embedding_size(self._model_name))
+        return EmbeddingCaps(provider_name="fastembed", model_name=self._model_name, dim=dim)
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        """批量向量化（非空文本合并成一批喂给模型，空文本按位补零向量）。
+
+        默认在离线子进程首次加载已缓存模型，缺件如实失败；重复单查询
+        使用最多 128 条指纹键向量缓存，原文与数据库检索结果不缓存。
+        onnxruntime 的 CPU 内存 arena 跨批只增不减（P01 复验 live 实测：
+        分批索引 ~180 段时峰值累积，系统以压缩内存+swap 兜底，进程被
+        SIGKILL）——固定 ``enable_cpu_mem_arena=False`` 换平坦峰值
+        （实测 embed 正常、维度一致）。
+        """
+        if self._closed:
+            raise RuntimeError("embedding_closed")
+        cleaned = [clean_text(t) for t in texts]
+        empty_positions = [i for i, text in enumerate(cleaned) if not text]
+        if empty_positions:
+            logger.warning(
+                "embedding 收到 %d 条空文本（strip 后为空）→ 该位返回全零向量",
+                len(empty_positions),
+            )
+        targets = [i for i, text in enumerate(cleaned) if text]
+        results: list[list[float] | None] = [None] * len(texts)
+        if targets:
+            nonempty = [cleaned[i] for i in targets]
+            if self._isolated:
+                vectors = self._embed_isolated(nonempty)
+            else:
+                if self._embedding is None:
+                    with self._load_lock:
+                        if self._embedding is None:
+                            self._load_model()
+                vectors = self._embedding.embed(nonempty, batch_size=8)
+            for i, vector in zip(targets, vectors, strict=True):
+                results[i] = [float(x) for x in vector]
+        zero_dim = self.caps().dim  # caps 离线元数据查询，不加载模型
+        return [r if r is not None else [0.0] * zero_dim for r in results]
+
+    def _embed_isolated(self, texts: list[str]) -> list[list[float]]:
+        with self._call_lock:
+            process = self._process()
+            pinned = process.ensure_revision()
+            key = hashlib.sha256(texts[0].encode()).digest() if len(texts) == 1 else None
+            with self._state_lock:
+                if self._closed:
+                    raise RuntimeError("embedding_closed")
+                if pinned and key is not None and key in self._query_cache:
+                    self._query_cache.move_to_end(key)
+                    return [list(self._query_cache[key])]
+            out: list[list[float]] = []
+            batch: list[str] = []
+            longest = 0
+            for text in texts:
+                next_longest = max(longest, len(text))
+                # Bound padding as well as count. Long texts remain intact and
+                # are embedded alone, rather than discarding source content.
+                if batch and (len(batch) >= 8 or (len(batch) + 1) * next_longest > 8192):
+                    out.extend(process.embed(batch))
+                    batch, longest = [], 0
+                batch.append(text)
+                longest = max(longest, len(text))
+            if batch:
+                out.extend(process.embed(batch))
+            with self._state_lock:
+                if self._closed:
+                    raise RuntimeError("embedding_closed")
+                if key is not None and process.ensure_revision():
+                    self._query_cache[key] = tuple(out[0])
+                    while len(self._query_cache) > 128:
+                        self._query_cache.popitem(last=False)
+            return out
+
+    def _load_model(self) -> None:
+        from fastembed import TextEmbedding
+
+        models = (
+            TextEmbedding.list_supported_models()
+            if hasattr(TextEmbedding, "list_supported_models")
+            else []
+        )
+        self._materialize_onnx_links(models)
+        kwargs = {
+            "model_name": self._model_name,
+            "cache_dir": self._cache_dir,
+            "extra_session_options": {"enable_cpu_mem_arena": False},
+            "threads": self._threads,
+        }
+        def construct():
+            before = self._cached_weight_stamps(models)
+            embedding = TextEmbedding(**kwargs)
+            after = self._cached_weight_stamps(models)
+            if before != after:
+                raise RuntimeError("weights_changed")
+            self._native_load_stamps = before
+            return embedding
+
+        try:
+            self._embedding = construct()
+        except Exception:
+            # A cold HF download creates symlinks. Recent ONNX Runtime rejects
+            # external data resolving outside model.onnx's directory. Replace
+            # only these cached links with identical local files, retaining the
+            # validator and all weight bytes. Never relax ONNX's path checks.
+            if not self._materialize_onnx_links(models):
+                raise
+            self._embedding = construct()
+
+    def _cached_weight_stamps(self, models: Sequence[dict]) -> dict[str, list[int]]:
+        """Cover the actual native constructor, before its model directory is known."""
+        from siftark.search.embedding_process import file_stamp
+
+        model = next((m for m in models if m.get("model") == self._model_name), {})
+        repo = model.get("sources", {}).get("hf")
+        model_file = model.get("model_file")
+        if not repo or not model_file:
+            return {}
+        base = Path(self._cache_dir).resolve() / (
+            "models--" + repo.replace("/", "--")
+        ) / "snapshots"
+        paths = []
+        for onnx in base.glob("*/" + model_file):
+            snapshot = onnx.parents[len(Path(model_file).parts) - 1]
+            paths.extend(onnx.parent.glob(onnx.name + "*"))
+            paths.append(snapshot / "tokenizer.json")
+        return {str(p.absolute()): file_stamp(str(p)) for p in paths if p.is_file()}
+
+    def _materialize_onnx_links(self, models: Sequence[dict]) -> int:
+        model = next((m for m in models if m.get("model") == self._model_name), {})
+        repo = model.get("sources", {}).get("hf")
+        model_file = model.get("model_file")
+        if not repo or not model_file:
+            return 0
+        root = Path(self._cache_dir).resolve()
+        base = root / ("models--" + repo.replace("/", "--")) / "snapshots"
+        changed = 0
+        for onnx in base.glob("*/" + model_file):
+            for path in onnx.parent.iterdir():
+                if not path.is_symlink() or not (
+                    path.name.endswith(".onnx") or path.name.endswith(".onnx_data")
+                ):
+                    continue
+                source = path.resolve(strict=True)
+                if root not in source.parents:
+                    raise ValueError("ONNX cache link escapes cache root")
+                temp = path.with_name("." + path.name + "." + uuid.uuid4().hex)
+                try:
+                    try:
+                        os.link(source, temp)
+                    except OSError:
+                        shutil.copyfile(source, temp)
+                    os.replace(temp, path)
+                    changed += 1
+                finally:
+                    temp.unlink(missing_ok=True)
+        return changed
+
+    def weights_digest(self) -> dict[str, str] | None:
+        """权重钉定指纹：模型缓存目录关键文件的 sha256（首次 embed 后可用）。
+
+        - 构造后未 embed（模型未加载）→ None；调用方据此记 ``"unpinned"``；
+        - 模型已加载时对缓存目录（fastembed hub 布局的 snapshot 目录，经
+          TextEmbedding 内部 ``_model_dir`` 解析，0.1.9 实测存在）里
+          **存在**的关键文件计算 sha256：``onnx/model.onnx*``（glob 覆盖
+          model.onnx / model.onnx_data 等外部权重变体）+ ``tokenizer.json``
+          ——存在才算，缺的文件不进指纹；目录/属性不可解析 → None（如
+          实 unpinned，不虚构）；fastembed 未来版本挪走 ``_model_dir``
+          同样降级为 None，不炸 reindex；
+        - 纯本地文件读取（离线）；GB 级权重哈希耗时秒级，成功结果单实例
+          缓存（None 不缓存——未 embed 时先问过、之后再 embed 的实例
+          仍能给出指纹）。
+        """
+        if self._isolated and self._embedding is None:
+            return self._worker.weights_digest() if self._worker else None
+        if self._weights_digest is None and self._embedding is not None:
+            self._weights_digest = self._hash_model_dir()
+        return self._weights_digest
+
+    def local_revision(self) -> dict:
+        """Worker-only fingerprint and file stamps, without exposing file paths in logs."""
+        from siftark.search.embedding_process import file_stamp
+
+        if self._isolated:
+            raise RuntimeError("worker_only")
+        if self._embedding is None:
+            self._load_model()
+        model = getattr(self._embedding, "model", None)
+        model_dir = getattr(model, "_model_dir", None)
+        paths = []
+        if model_dir is not None:
+            root = Path(model_dir)
+            paths = [p for p in sorted(root.glob("onnx/model.onnx*")) + [root / "tokenizer.json"]
+                     if p.is_file()]
+        before = {str(p.absolute()): file_stamp(str(p)) for p in paths}
+        if self._native_load_stamps and any(
+            self._native_load_stamps.get(path) != stamp for path, stamp in before.items()
+        ):
+            raise RuntimeError("weights_changed")
+        weights = self.weights_digest() or {}
+        after = {str(p.absolute()): file_stamp(str(p)) for p in paths}
+        if before != after:
+            raise RuntimeError("weights_changed")
+        return {"weights": weights, "files": after}
+
+    def _hash_model_dir(self) -> dict[str, str] | None:
+        """解析模型目录并对关键文件求 sha256（目录不可解析 → None）。"""
+        # getattr 链防御：fastembed 内部属性（snapshot 目录，实测
+        # TextEmbedding(...).model._model_dir，见模块 docstring 的实装纪律）
+        model = getattr(self._embedding, "model", None)
+        model_dir = getattr(model, "_model_dir", None)
+        if model_dir is None:
+            return None
+        root = Path(model_dir)
+        if not root.is_dir():
+            return None
+        candidates = sorted(root.glob("onnx/model.onnx*")) + [root / "tokenizer.json"]
+        digests = {
+            path.relative_to(root).as_posix(): sha256_file(path)
+            for path in candidates
+            if path.is_file()
+        }
+        return digests or None
+
+
+class FakeEmbeddingProvider:
+    """确定性测试向量（sha256(text) 播种伪随机）：同文本同向量，跨进程稳定。
+
+    放生产包（无第三方依赖）：drill / 冒烟可复用——对真 vec_docs 表使用
+    时需 ``dim=1024``（默认 8 只用于纯内存断言；维度不匹配会被
+    vecindex 在入口处以 ValueError 拒绝）。
+
+    **不具语义**：相近文本不产生相近向量。语义排序行为请用手工构造的
+    向量表 provider 测试（见 tests/search/test_vecindex.py）。
+    """
+
+    def __init__(self, dim: int = 8) -> None:
+        self._dim = dim
+        self._embedded = False
+
+    def caps(self) -> EmbeddingCaps:
+        return EmbeddingCaps(provider_name="fake", model_name="fake-sha256-v1", dim=self._dim)
+
+    def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        self._embedded = True
+        dim = self._dim
+        out: list[list[float]] = []
+        for raw in texts:
+            text = clean_text(raw)
+            if not text:
+                out.append([0.0] * dim)
+                continue
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            # 确定性伪向量：sha256 计数器模式展开（同文本同向量——替身契约）。
+            # 曾用 random.Random(sha256 种子)，Mimosa 低危「不安全随机」四次
+            # 提示；此处本就非安全场景，改纯哈希构造语义不变、无 RNG。
+            out.append(
+                [
+                    (
+                        int.from_bytes(
+                            hashlib.sha256(digest + i.to_bytes(4, "big")).digest()[:8], "big"
+                        )
+                        / 2**64
+                    )
+                    * 2.0
+                    - 1.0
+                    for i in range(dim)
+                ]
+            )
+        return out
+
+    def weights_digest(self) -> dict[str, str] | None:
+        """契约替身（钉定两态）：未 embed → None；embed 过 → 确定性伪指纹。
+
+        与 FastembedProvider 保持同一契约形态（None/字典两态、离线、
+        幂等），供 reindex marker 与测试断言；伪指纹对模型名取 sha256，
+        无真实文件可哈希。
+        """
+        if not self._embedded:
+            return None
+        return {"fake-sha256-v1": hashlib.sha256(b"fake-sha256-v1").hexdigest()}

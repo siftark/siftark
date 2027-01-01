@@ -1,0 +1,22 @@
+{
+  "provenance": "R03 probes offline/hash_routes 反例（分析基线 8e5c9e9）：/#/articles/alpha 与 beta 解析为同一 dedup_key",
+  "cases": [
+    {
+      "name": "hash_route_pages_distinct",
+      "urls": ["https://hash.example.test/#/articles/alpha", "https://hash.example.test/#/articles/beta"],
+      "expected_after_fix": "两个不同内容身份（路由 fragment 参与去重键）；重复提交各自幂等",
+      "frozen_bug_result": {"same_identity": true}
+    },
+    {
+      "name": "plain_anchor_same_identity",
+      "urls": ["https://anchor.example.test/docs#chapter-1", "https://anchor.example.test/docs#chapter-2"],
+      "expected": "同一身份（普通章节锚点归并，不膨胀收藏）"
+    },
+    {
+      "name": "explicit_site_entry",
+      "urls": ["https://example.test/", "https://example.test"],
+      "expected": "同一网站入口身份（尾斜杠归并）"
+    }
+  ],
+  "security": "含 token/查询串的 URL 异常文案不得回显明文 token（脱敏断言）"
+}

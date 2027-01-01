@@ -1,0 +1,748 @@
+use super::*;
+
+impl Ui<'_, '_> {
+    fn list_header(&self, n: usize, unit: &str) -> Div {
+        row()
+            .mb(px(17.))
+            .mt(px(3.))
+            .gap(px(11.))
+            .w_full()
+            .child(title(25., self.p.text).truncate().child(self.title_text()))
+            .child(
+                type_size(13., self.p.hint)
+                    .flex_shrink_0()
+                    .mt(px(6.))
+                    .child(format!("{n} {unit}")),
+            )
+            .child(fill())
+    }
+    pub(super) fn pages<T>(&self, l: &Listing<T>, route: impl Fn(usize) -> Route) -> Div {
+        let p = self.p;
+        row()
+            .mt(px(17.))
+            .justify_center()
+            .gap(px(12.))
+            .flex_shrink_0()
+            .when(l.pages > 1, |e| {
+                e.when(l.page > 1, |e| {
+                    e.child(self.button("prev", "上一页", Act::Go(route(l.page - 1)), false))
+                })
+                .child(type_size(13., p.muted).child(format!("{} / {}", l.page, l.pages)))
+                .when(l.page < l.pages, |e| {
+                    e.child(self.button("next", "下一页", Act::Go(route(l.page + 1)), false))
+                })
+            })
+    }
+    fn source_filter_bar(&self, filter: &Filter, active_source: Option<&str>) -> AnyElement {
+        let p = self.p;
+        if self.d.nav.sources.is_empty() {
+            return div().into_any_element();
+        }
+        let chip = |id: ElementId, label: String, src: Option<&str>, selected: bool| {
+            let target = Route::Shelf(filter.clone(), src.map(str::to_owned), 1);
+            let fg = src.map(|s| self.source_palette(s).0).unwrap_or(p.text);
+            press(id, Act::Go(target), self.cx)
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(3.5))
+                .h(px(24.))
+                .px(px(6.5))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(if selected { p.accent } else { p.line }))
+                .bg(rgb(if selected {
+                    if p.dark { p.wash } else { p.paper }
+                } else {
+                    p.paper
+                }))
+                .hover(move |s| s.bg(rgb(p.hover)))
+                .when_some(src, |e, s| e.child(self.brand_glyph(s, 10.5, fg)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if selected { p.text } else { p.muted }))
+                        .child(label),
+                )
+        };
+        row()
+            .id("source-filter-bar")
+            .w_full()
+            .overflow_x_scroll()
+            .gap(px(4.))
+            .mb(px(10.))
+            .pb(px(2.))
+            .child(chip(
+                "source-chip-all".into(),
+                "全部".into(),
+                None,
+                active_source.is_none(),
+            ))
+            .children(self.d.nav.sources.iter().enumerate().map(|(i, s)| {
+                chip(
+                    ("source-chip", i).into(),
+                    s.title.clone(),
+                    Some(s.id.as_str()),
+                    active_source == Some(s.id.as_str()),
+                )
+            }))
+            .into_any_element()
+    }
+    fn magazine_card(&self, i: usize, item: &Entry, split_mode: bool) -> Stateful<Div> {
+        let p = self.p;
+        let selected = split_mode
+            && self
+                .d
+                .split_selected
+                .as_ref()
+                .is_some_and(|sel| sel.id == item.id);
+        let source_kind = if item.source_kind.is_empty() {
+            if item.kind == "post" {
+                "x"
+            } else if item.kind == "image" {
+                "image"
+            } else {
+                "web"
+            }
+        } else {
+            item.source_kind.as_str()
+        };
+        let badge_label = if item.source_label.is_empty() {
+            item.host.as_str()
+        } else {
+            item.source_label.as_str()
+        };
+        let display_headline = if item.headline.is_empty() {
+            item.title.as_str()
+        } else {
+            item.headline.as_str()
+        };
+        let byline = if source_kind == "image" {
+            item.author.as_deref().unwrap_or("本地图片")
+        } else {
+            item.author.as_deref().unwrap_or(item.host.as_str())
+        };
+        let excerpt_raw = item.excerpt.trim();
+        let headline_trimmed = display_headline.trim();
+        let excerpt_text = if excerpt_raw.is_empty()
+            || (source_kind == "image" && excerpt_raw == "本地图片")
+            || excerpt_raw == headline_trimmed
+        {
+            ""
+        } else if source_kind == "x" {
+            let prefix = headline_trimmed.trim_end_matches('…');
+            let rest = if let Some(after) = excerpt_raw.strip_prefix(prefix) {
+                after.trim_start_matches([' ', '…', '。', '，', ',', '.', '、', '·'])
+            } else {
+                ""
+            };
+            if rest.chars().count() > 6 {
+                rest
+            } else if headline_trimmed.starts_with(excerpt_raw) || excerpt_raw.starts_with(prefix) {
+                ""
+            } else {
+                excerpt_raw
+            }
+        } else {
+            excerpt_raw
+        };
+        let target = Target {
+            id: item.id.clone(),
+            capture: item.capture.clone(),
+            doc: None,
+        };
+        let action = if split_mode {
+            Act::SelectCard(target)
+        } else {
+            Act::Go(Route::Read(target, None))
+        };
+        press(("entry", i), action, self.cx)
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_shrink_0()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(rgb(p.paper))
+            .border_1()
+            .border_color(rgb(if selected { p.accent } else { p.line }))
+            .when(selected, |e| e.shadow_sm())
+            .when(!selected, |e| e.hover(move |s| s.border_color(rgb(p.hint))))
+            .child(
+                row()
+                    .w_full()
+                    .gap(px(8.))
+                    .child(self.avatar_badge(
+                        item.avatar.as_deref(),
+                        item.author.as_deref(),
+                        source_kind,
+                        24.,
+                    ))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(16.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text))
+                                    .truncate()
+                                    .child(byline.to_owned()),
+                            )
+                            .when_some(
+                                item.handle.as_deref().filter(|h| !byline.contains(*h)),
+                                |e, h| {
+                                    e.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(px(14.))
+                                            .text_color(rgb(p.hint))
+                                            .truncate()
+                                            .child(format!("@{h}")),
+                                    )
+                                },
+                            ),
+                    )
+                    .when(source_kind != "image" || byline != badge_label, |e| {
+                        e.child(self.source_chip(source_kind, badge_label))
+                    })
+                    .when(item.pinned, |e| e.child(glyph("pin", 12., p.accent)))
+                    .when(!item.read, |e| {
+                        e.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(p.accent))
+                                .flex_shrink_0(),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(14.5))
+                    .line_height(px(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.text))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(display_headline.to_owned()),
+            )
+            .when(!excerpt_text.is_empty(), |e| {
+                e.child(
+                    type_size(12.5, p.muted)
+                        .w_full()
+                        .line_height(px(18.5))
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .child(excerpt_text.to_owned()),
+                )
+            })
+            .when_some(item.thumbnail.as_ref(), |e, thumb_path| {
+                let fit = if item.thumbnail_contain {
+                    ObjectFit::Contain
+                } else {
+                    ObjectFit::Cover
+                };
+                e.child(
+                    row()
+                        .relative()
+                        .justify_center()
+                        .w_full()
+                        .h(px(124.))
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .bg(rgb(p.media_bg))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .child(
+                            img(std::path::PathBuf::from(thumb_path))
+                                .when(!item.thumbnail_contain, |el| el.w_full())
+                                .when(item.thumbnail_contain, |el| el.max_w_full())
+                                .h(px(124.))
+                                .rounded(px(8.))
+                                .object_fit(fit)
+                                .with_fallback(|| div().into_any_element()),
+                        )
+                        .when(item.media_count > 1, |frame| {
+                            frame.child(
+                                div()
+                                    .absolute()
+                                    .right(px(6.))
+                                    .bottom(px(6.))
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(5.))
+                                    .bg(rgba(0x14151bcc))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0xf3f3f5))
+                                    .child(format!("{} 图", item.media_count)),
+                            )
+                        }),
+                )
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
+                        type_size(11.5, p.hint)
+                            .flex_shrink_0()
+                            .child(item.date.clone()),
+                    )
+                    .when(item.reply_count > 0, |e| {
+                        e.child(type_size(11.5, p.hint).child("·")).child(
+                            type_size(11.5, p.muted)
+                                .flex_shrink_0()
+                                .child(format!("{} 条作者回复", item.reply_count)),
+                        )
+                    })
+                    .child(fill())
+                    .when(
+                        !self.d.sample && self.d.nav.features.vault_enabled && item.x_bookmark,
+                        |e| {
+                            e.child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(p.soft))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(p.muted))
+                                    .flex_shrink_0()
+                                    .child("深度资料"),
+                            )
+                        },
+                    )
+                    .when(item.summary, |e| e.child(glyph("sparkles", 11.5, p.muted))),
+            )
+    }
+    fn shelf_empty(&self, filter: &Filter, source: Option<&str>) -> Div {
+        if source.is_some() {
+            return self.empty(
+                "filter",
+                "这个来源下还没有收藏",
+                "可以切换其他来源，或点「全部」查看全部内容。",
+            );
+        }
+        match filter {
+            Filter::All => col()
+                .w_full()
+                .items_center()
+                .gap(px(14.))
+                .child(self.empty(
+                    "bookmark-plus",
+                    "把值得再读的内容留在这里",
+                    "用 ⌘N 收藏链接、图片或本地文件，或先打开内置示例库体验完整工作流。",
+                ))
+                .when(!self.d.sample, |e| {
+                    e.child(
+                        row()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(self.button(
+                                "open-sample-vault",
+                                "体验内置示例库",
+                                Act::OpenSampleVault,
+                                true,
+                            ))
+                            .child(self.button(
+                                "empty-collect",
+                                "新建收藏",
+                                Act::Go(Route::Capture),
+                                false,
+                            ))
+                            .child(self.button(
+                                "empty-mcp",
+                                "连接 AI 助手 (MCP)",
+                                Act::OpenMcpSetup,
+                                false,
+                            )),
+                    )
+                }),
+            Filter::Topic(_) => self.empty(
+                "folder-open",
+                "这个专题还没有收藏",
+                "打开一篇收藏，点右侧文件夹，把它加入专题。",
+            ),
+            Filter::Unread => self.empty(
+                "book-open-check",
+                "已读完",
+                "新收藏和标为未读的资料会出现在这里。",
+            ),
+            Filter::Pinned => self.empty(
+                "pin",
+                "还没有置顶",
+                "在阅读时点击图钉，常用内容就会放在最前面。",
+            ),
+        }
+    }
+    pub(super) fn shelf_stream(&self, l: &Listing<Entry>) -> Div {
+        let Route::Shelf(filter, source, _) = &self.d.route else {
+            unreachable!()
+        };
+        let p = self.p;
+        col()
+            .w_full()
+            .px(px(14.))
+            .pt(px(16.))
+            .pb(px(22.))
+            .flex_shrink_0()
+            .child(
+                row()
+                    .w_full()
+                    .gap(px(8.))
+                    .mb(px(10.))
+                    .child(title(17., p.text).truncate().child(self.title_text()))
+                    .child(
+                        type_size(12., p.hint)
+                            .flex_shrink_0()
+                            .child(format!("{} 条", l.total)),
+                    )
+                    .child(fill())
+                    .when(self.d.route.topic().is_some() && l.total > 0, |e| {
+                        e.child(self.icon(
+                            "export-topic",
+                            "download",
+                            "导出专题",
+                            Act::OpenExport(false),
+                        ))
+                    })
+                    .child(self.button("collect", "＋ 收藏", Act::Go(Route::Capture), true)),
+            )
+            .child(self.source_filter_bar(filter, source.as_deref()))
+            .when(l.items.is_empty(), |el| {
+                el.child(self.shelf_empty(filter, source.as_deref()))
+            })
+            .child(
+                col().w_full().gap(px(9.)).children(
+                    l.items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| self.magazine_card(i, item, true)),
+                ),
+            )
+            .child(self.pages(l, |n| Route::Shelf(filter.clone(), source.clone(), n)))
+    }
+    pub(super) fn shelf(&self, l: &Listing<Entry>) -> Div {
+        let Route::Shelf(filter, source, _) = &self.d.route else {
+            unreachable!()
+        };
+        self.column()
+            .child(
+                self.list_header(l.total, "条")
+                    .when(self.d.route.topic().is_some() && l.total > 0, |e| {
+                        e.child(self.icon(
+                            "export-topic",
+                            "download",
+                            "导出专题",
+                            Act::OpenExport(false),
+                        ))
+                    })
+                    .child(self.button("collect", "＋  收藏", Act::Go(Route::Capture), true)),
+            )
+            .child(self.source_filter_bar(filter, source.as_deref()))
+            .when(l.items.is_empty(), |el| {
+                el.child(self.shelf_empty(filter, source.as_deref()))
+            })
+            .child(
+                col().w_full().gap(px(10.)).children(
+                    l.items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| self.magazine_card(i, item, false)),
+                ),
+            )
+            .child(self.pages(l, |n| Route::Shelf(filter.clone(), source.clone(), n)))
+    }
+    fn marked(&self, text: &str, query: &str) -> StyledText {
+        let plain = StyledText::new(text.to_owned());
+        if query.is_empty() {
+            return plain;
+        }
+        // SQLite lower() folds ASCII only, so offsets stay UTF-8 byte offsets.
+        plain.with_highlights(
+            text.to_ascii_lowercase()
+                .match_indices(&query.to_ascii_lowercase())
+                .map(|(start, word)| {
+                    (
+                        start..start + word.len(),
+                        HighlightStyle {
+                            background_color: Some(rgb(self.p.quote).into()),
+                            color: Some(rgb(self.p.text).into()),
+                            ..Default::default()
+                        },
+                    )
+                }),
+        )
+    }
+
+    pub(super) fn history(&self, list: &Listing<ConversationEntry>) -> Div {
+        let Route::History(query, _) = &self.d.route else {
+            unreachable!()
+        };
+        let p = self.p;
+        self.column()
+            .child(self.list_header(list.total, "段").child(self.button(
+                "start-chat",
+                "＋  新对话",
+                Act::Go(Route::NewChat),
+                true,
+            )))
+            .when(list.items.is_empty(), |e| {
+                e.child(if query.is_empty() {
+                    self.empty(
+                        "message-circle",
+                        "还没有对话",
+                        "提问后可以在这里继续，也可以从一篇收藏开始。",
+                    )
+                } else {
+                    self.empty(
+                        "search",
+                        "没有找到相关对话",
+                        "可以试试问题、回答或专题里的一小段文字。",
+                    )
+                })
+            })
+            .children(list.items.iter().enumerate().map(|(i, item)| {
+                let state = match item.state.as_deref() {
+                    Some("queued" | "running") => Some(("回答中", p.accent)),
+                    Some("cancelled") => Some(("已停止", p.muted)),
+                    Some("failed" | "interrupted") => Some(("未完成", p.amber)),
+                    _ => None,
+                };
+                press(
+                    ("past-chat", i),
+                    Act::Go(Route::Chat(item.id.clone())),
+                    self.cx,
+                )
+                .flex()
+                .items_start()
+                .gap(px(14.))
+                .flex_shrink_0()
+                .mx(px(-11.))
+                .px(px(11.))
+                .py(px(16.))
+                .border_b_1()
+                .border_color(rgb(p.line))
+                .hover(move |e| e.bg(rgb(p.hover)))
+                .child(glyph("message-circle", 17., p.muted).mt(px(3.)))
+                .child(
+                    col()
+                        .flex_1()
+                        .gap(px(5.))
+                        .child(
+                            row()
+                                .gap(px(7.))
+                                .child(
+                                    title(15., p.text)
+                                        .truncate()
+                                        .flex_1()
+                                        .child(self.marked(&item.title, query)),
+                                )
+                                .when_some(state, |e, (name, color)| {
+                                    e.child(type_size(12., color).flex_shrink_0().child(name))
+                                })
+                                .child(
+                                    type_size(12., p.hint)
+                                        .flex_shrink_0()
+                                        .child(item.date.clone()),
+                                ),
+                        )
+                        .when(!item.excerpt.is_empty(), |e| {
+                            e.child(
+                                type_size(13.5, p.muted)
+                                    .w_full()
+                                    .line_clamp(2)
+                                    .child(self.marked(&item.excerpt, query)),
+                            )
+                        })
+                        .child(
+                            type_size(12., p.hint)
+                                .w_full()
+                                .truncate()
+                                .child(self.marked(&item.label, query)),
+                        ),
+                )
+            }))
+            .child(self.pages(list, |n| Route::History(query.clone(), n)))
+    }
+
+    pub(super) fn hits(&self, h: &Hits) -> Div {
+        let p = self.p;
+        let Route::Search(q, topic, _, mode) = &self.d.route else {
+            unreachable!()
+        };
+        let semantic = *mode == SearchMode::Semantic;
+        let next = if semantic {
+            SearchMode::Keyword
+        } else {
+            SearchMode::Semantic
+        };
+        let status = if semantic && h.mode.starts_with("hybrid_") {
+            "本地语义与关键词"
+        } else if semantic {
+            "语义索引未参与，仅显示关键词"
+        } else {
+            "关键词"
+        };
+        self.column()
+            .child(
+                row()
+                    .gap(px(8.))
+                    .mb(px(9.))
+                    .child(
+                        type_size(13., p.muted)
+                            .flex_shrink_0()
+                            .child(format!("{} 处匹配", h.total)),
+                    )
+                    .when(!self.d.sample, |e| {
+                        e.child(type_size(12.5, p.muted).truncate().child(status))
+                            .child(fill())
+                            .child(self.button(
+                                "search-mode",
+                                if semantic {
+                                    "只搜关键词"
+                                } else {
+                                    "语义搜索"
+                                },
+                                Act::Go(Route::Search(q.clone(), topic.clone(), None, next)),
+                                false,
+                            ))
+                    }),
+            )
+            .when(h.shifted, |e| {
+                e.child(type_size(13., p.amber).child("翻页期间收藏有变化，建议回到首页重新搜索。"))
+            })
+            .when(h.items.is_empty(), |e| {
+                e.child(self.empty(
+                    "text-search",
+                    "没有找到相关内容",
+                    "换一个关键词，或在全部收藏里搜索。",
+                ))
+            })
+            .children(h.items.iter().enumerate().map(|(i, item)| {
+                let action = if item.tag {
+                    Act::OpenHit(item.target.clone(), Panel::Details, None)
+                } else if let Some(note) = &item.note {
+                    Act::OpenHit(item.target.clone(), Panel::Notes, Some(note.clone()))
+                } else {
+                    Act::Locate(item.target.clone())
+                };
+                press(("result", i), action, self.cx)
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .gap(px(7.))
+                    .py(px(15.))
+                    .px(px(11.))
+                    .mx(px(-11.))
+                    .border_b_1()
+                    .border_color(rgb(p.line))
+                    .hover(move |s| s.bg(rgb(p.soft)).rounded(px(10.)))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(glyph("file-text", 15., p.hint))
+                            .child(title(15.5, p.text).truncate().child(item.title.clone()))
+                            .when(item.origin == "user_note", |e| {
+                                e.child(self.pill(
+                                    if item.tag { "标签" } else { "笔记" },
+                                    p.muted,
+                                    p.soft,
+                                ))
+                            }),
+                    )
+                    .child(
+                        type_size(14., p.ink)
+                            .line_clamp(3)
+                            .child(self.marked(&item.excerpt, q)),
+                    )
+            }))
+            .when_some(h.next.clone(), |e, cur| {
+                e.child(row().mt(px(20.)).justify_center().child(self.button(
+                    "more",
+                    "下一页",
+                    Act::Go(Route::Search(q.clone(), topic.clone(), Some(cur), *mode)),
+                    false,
+                )))
+            })
+    }
+    pub(super) fn activity(&self, l: &Listing<Activity>) -> Div {
+        let p = self.p;
+        self.column()
+            .when(!l.actions.is_empty(), |e| {
+                e.child(
+                    col()
+                        .gap(px(8.))
+                        .mb(px(14.))
+                        .child(title(14., p.text).child("待确认与转写任务"))
+                        .children(
+                            l.actions
+                                .iter()
+                                .map(|card| self.action_card("activity-tx", card)),
+                        ),
+                )
+            })
+            .child(self.list_header(l.total, "条"))
+            .when(l.items.is_empty(), |e| {
+                e.child(self.empty(
+                    "circle-check",
+                    "暂无整理记录",
+                    "新收藏的获取和摘要进度会显示在这里。",
+                ))
+            })
+            .children(l.items.iter().enumerate().map(|(i, item)| {
+                let tone = match item.tone.as_str() {
+                    "green" => p.good,
+                    "amber" => p.amber,
+                    "blue" => p.accent,
+                    _ => p.muted,
+                };
+                press(
+                    ("progress", i),
+                    Act::Locate(Target::latest(&item.resource_id)),
+                    self.cx,
+                )
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .flex_shrink_0()
+                .py(px(14.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .hover(move |s| s.bg(rgb(p.soft)))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(rgb(tone)),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .gap(px(3.))
+                        .child(title(15., p.text).truncate().child(item.title.clone()))
+                        .child(type_size(13., p.muted).child(item.message.clone())),
+                )
+                .child(
+                    type_size(12., tone)
+                        .flex_shrink_0()
+                        .child(item.label.clone()),
+                )
+                .child(glyph("chevron-right", 14., p.hint))
+            }))
+            .child(self.pages(l, Route::Activity))
+    }
+}

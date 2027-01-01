@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-gate:
+    name: Python Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --frozen
+
+      - name: Static lint (ruff)
+        run: uv run ruff check src tests scripts packaging/macos
+
+      - name: Architecture & zero-cycle check
+        run: uv run python -B scripts/architecture.py --check
+
+      - name: OSS hygiene & governance guard
+        run: uv run python -B scripts/check_oss_hygiene.py
+
+      - name: Offline pytest suite
+        run: uv run pytest
+
+  clipper-check:
+    name: Browser Extension Check (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run browser extension syntax & unit tests
+        run: make clipper-check
+
+  rust-native:
+    name: Rust Native Desktop (macOS 15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-native
+
+      - name: Check Rust formatting
+        working-directory: desktop-native
+        run: cargo fmt --check
+
+      - name: Run Clippy (desktop)
+        working-directory: desktop-native
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Clippy (ui-test)
+        working-directory: desktop-native
+        run: cargo clippy --locked --all-targets --no-default-features --features ui-test -- -D warnings
+
+      - name: Run Rust unit tests (desktop)
+        working-directory: desktop-native
+        run: cargo test --locked
+
+      - name: Run Rust headless UI tests (ui-test)
+        working-directory: desktop-native
+        run: cargo test --locked --no-default-features --features ui-test
