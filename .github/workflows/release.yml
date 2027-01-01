@@ -156,4 +156,4 @@ jobs:
                 "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt
             fi
           fi
-          gh release view "$TAG" --json tagName,name,isDraft,isLatest,url,assets
+          gh release view "$TAG" --json tagName,name,isDraft,isPrerelease,url,assets
