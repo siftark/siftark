@@ -20,26 +20,16 @@ read_capture_documents——支撑 Agent 有界详细阅读（分页/目录/邻�
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-
-from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from typing import TYPE_CHECKING
 
 from siftark import __version__
-from siftark.identity import IdentityError
-from siftark.policy import PermissionDenied
-from siftark.qa import position_label
-from siftark.search.scope import SearchScope, scope_from_legacy
-from siftark.service import (
-    ClipService,
-    LibraryConfig,
-    SearchOutcome,
-    default_config,
-    read_api,
-    reader_nav,
-)
-from siftark.service.results import UnknownJob, UnknownResource
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
+
+    from siftark.search.scope import SearchScope
+    from siftark.service import ClipService, LibraryConfig
 
 __all__ = ["build_server", "main"]
 
@@ -214,6 +204,8 @@ def _mcp_scope(filters: dict[str, str] | None) -> SearchScope:
     platform/content_type/tags/origins 均支持逗号分隔列表；
     include_history/removed 仅接受布尔串（"true"/"false"）。
     """
+    from siftark.search.scope import SearchScope, scope_from_legacy
+
     if not filters:
         return SearchScope()
     unknown = sorted(set(filters) - _MCP_FILTER_KEYS)
@@ -257,6 +249,15 @@ def _mcp_scope(filters: dict[str, str] | None) -> SearchScope:
 
 def build_server(service: ClipService) -> MCPServer:
     """把 ClipService 包装为暴露六工具的 MCP server（stdio）。"""
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from siftark.identity import IdentityError
+    from siftark.policy import PermissionDenied
+    from siftark.qa import position_label
+    from siftark.service import read_api, reader_nav
+    from siftark.service.results import UnknownJob, UnknownResource
+
     server = MCPServer(
         name="siftark",
         version=__version__,
@@ -390,48 +391,72 @@ def build_server(service: ClipService) -> MCPServer:
         cursor: str | None = None,
         limit: int | None = None,
     ) -> dict:
+        from siftark.export.public_text import sanitize_urls_in_text
+        from siftark.search.retrieval import search_scoped
 
+        needle = (query or "").strip()
         try:
+            if not needle:
+                raise ValueError("search query 不能为空")
             scope = _mcp_scope(filters)
-            outcome: SearchOutcome = service.search(
-                query, scope=scope, cursor=cursor, limit=limit if limit is not None else 20
-            )
+            effective_limit = limit if limit is not None else 20
+            with service.search_connection() as conn:
+                outcome = search_scoped(
+                    conn,
+                    needle,
+                    scope,
+                    embedder=service.embedder,
+                    cursor=cursor,
+                    limit=effective_limit,
+                )
+                doc_ids = list(
+                    dict.fromkeys(h.doc_id for h in outcome.hits if h.doc_id is not None)
+                )
+                doc_kinds: dict[str, str] = {}
+                if doc_ids:
+                    placeholders = ",".join("?" for _ in doc_ids)
+                    for row in conn.execute(
+                        f"SELECT doc_id, kind FROM documents WHERE doc_id IN ({placeholders})",
+                        doc_ids,
+                    ):
+                        doc_kinds[row["doc_id"]] = row["kind"] or "paragraph"
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
-        hits: list[dict] = []
-        # kind 补查（契约 §4.1 超集）：doc_id 是全局主键，独立连接等价；
-        # 已删 doc（重写删除）省略 kind——比编造 kind 诚实
-        from siftark.export.public_text import sanitize_urls_in_text
 
-        with service.catalog_connection() as kind_conn:
-            for hit in outcome.hits:
-                safe_hit_title = (
-                    sanitize_urls_in_text(hit.title, service.cfg.library_root)
-                    if isinstance(hit.title, str)
-                    else hit.title
-                )
-                safe_hit_snippet = (
-                    sanitize_urls_in_text(hit.snippet, service.cfg.library_root)
-                    if isinstance(hit.snippet, str)
-                    else hit.snippet
-                )
-                item = {
-                    "resource_id": hit.resource_id,
-                    "capture_id": hit.capture_id,
-                    "title": safe_hit_title,
-                    "doc_id": hit.doc_id,
-                    "snippet": safe_hit_snippet,
-                    "score": hit.score,
-                    "coverage": hit.coverage,
-                    "origin": hit.origin,
-                }
-                with contextlib.suppress(LookupError):
-                    item["kind"] = read_api.hit_kind(kind_conn, hit)
-                if hit.channel:
-                    item["channel"] = hit.channel
-                if hit.locator:
-                    item["locator"] = hit.locator
-                hits.append(item)
+        library_root = service.cfg.library_root
+        hits: list[dict] = []
+        for hit in outcome.hits:
+            # Final defense-in-depth pass over the paginated page (<= limit) catches
+            # credential boundaries introduced when snippets are sliced (e.g. SESSION_TOKEN=).
+            safe_hit_title = (
+                sanitize_urls_in_text(hit.title, library_root)
+                if isinstance(hit.title, str)
+                else hit.title
+            )
+            safe_hit_snippet = (
+                sanitize_urls_in_text(hit.snippet, library_root)
+                if isinstance(hit.snippet, str)
+                else hit.snippet
+            )
+            item = {
+                "resource_id": hit.resource_id,
+                "capture_id": hit.capture_id,
+                "title": safe_hit_title,
+                "doc_id": hit.doc_id,
+                "snippet": safe_hit_snippet,
+                "score": hit.score,
+                "coverage": hit.coverage,
+                "origin": hit.origin,
+            }
+            if hit.doc_id is None:
+                item["kind"] = "metadata"
+            elif hit.doc_id in doc_kinds:
+                item["kind"] = doc_kinds[hit.doc_id]
+            if hit.channel:
+                item["channel"] = hit.channel
+            if hit.locator:
+                item["locator"] = hit.locator
+            hits.append(item)
         result: dict = {
             "total": outcome.total,
             "mode": outcome.mode,
@@ -1195,6 +1220,7 @@ def main(cfg: LibraryConfig | None = None) -> None:
 
     from siftark.catalog import MIGRATIONS
     from siftark.search.embedder_factory import lazy_embedder
+    from siftark.service import ClipService, default_config
 
     resolved = cfg if cfg is not None else default_config()
     if not resolved.library_root.is_dir() or not resolved.catalog_path.is_file():

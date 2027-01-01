@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from siftark.application.markdown import _LINK_RE, _unescaped_codespans
 from siftark.application.reading import source_layout, source_markdown
+from siftark.objects.layout import UnsafePathError, reject_symlinked_ancestors
 from siftark.service import translation
 from siftark.service.image_admission import (
     AdmittedImage,
@@ -14,6 +18,51 @@ from siftark.service.image_admission import (
     admit_displayable_image,
     capture_display_images,
 )
+
+_MAX_ILLUS_CACHE = 64
+_ILLUS_LOCK = threading.Lock()
+
+
+@dataclass
+class _CaptureIllustrationCache:
+    pictures: tuple[AdmittedImage, ...]
+    markdown: str
+    markdown_loaded: bool
+    source_blocks: list[dict] | None
+    source_blocks_loaded: bool = False
+    ref_cache: dict[str, AdmittedImage | None] = field(default_factory=dict)
+
+
+_ILLUS_CACHE: OrderedDict[tuple, _CaptureIllustrationCache] = OrderedDict()
+
+
+def clear_illustrations_cache() -> None:
+    """Clear the bounded in-process illustrations cache (used by tests)."""
+    with _ILLUS_LOCK:
+        _ILLUS_CACHE.clear()
+
+
+def _cache_key(db: sqlite3.Connection, root: Path, rid: str, cid: str) -> tuple | None:
+    try:
+        db_file = ""
+        for row in db.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                db_file = str(row[2] or "")
+                break
+        dv = int(db.execute("PRAGMA data_version").fetchone()[0])
+        total_changes = int(getattr(db, "total_changes", 0))
+        sig = db.execute(
+            """SELECT
+                 (SELECT count(*) FROM artifacts WHERE capture_id=?),
+                 (SELECT coalesce(sum(bytes), 0) FROM artifacts WHERE capture_id=?),
+                 (SELECT coalesce(max(artifact_id), '') FROM artifacts WHERE capture_id=?),
+                 (SELECT count(*) FROM documents WHERE capture_id=?),
+                 (SELECT coalesce(max(doc_id), '') FROM documents WHERE capture_id=?)""",
+            (cid, cid, cid, cid, cid),
+        ).fetchone()
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    return (str(root), rid, cid, db_file, dv, total_changes, tuple(sig))
 
 
 def _image_spans(text: str):
@@ -36,21 +85,67 @@ def illustrations(
     originals: list[dict] | None,
 ) -> tuple[list[dict], list[dict]]:
     """Supply standalone pictures, inline segments and an explicitly separate appendix."""
-    pictures = [
-        img for img in capture_display_images(db, root, rid, cid) if img.kind != "video_cover"
-    ]
+    root_resolved = root.resolve()
+    cache_key = _cache_key(db, root, rid, cid)
+    cached: _CaptureIllustrationCache | None = None
+    if cache_key is not None:
+        with _ILLUS_LOCK:
+            cached = _ILLUS_CACHE.get(cache_key)
+            if cached is not None:
+                _ILLUS_CACHE.move_to_end(cache_key)
+    if cached is None:
+        pictures = tuple(
+            img for img in capture_display_images(db, root, rid, cid) if img.kind != "video_cover"
+        )
+        should_load_md = bool(pictures or not docs)
+        markdown = (source_markdown(db, root, rid, cid) or "") if should_load_md else ""
+        if cache_key is not None:
+            cached = _CaptureIllustrationCache(
+                pictures=pictures,
+                markdown=markdown,
+                markdown_loaded=should_load_md,
+                source_blocks=None,
+            )
+            with _ILLUS_LOCK:
+                _ILLUS_CACHE[cache_key] = cached
+                _ILLUS_CACHE.move_to_end(cache_key)
+                while len(_ILLUS_CACHE) > _MAX_ILLUS_CACHE:
+                    _ILLUS_CACHE.popitem(last=False)
+    else:
+        pictures = cached.pictures
+        if not cached.markdown_loaded and not docs:
+            markdown = source_markdown(db, root, rid, cid) or ""
+            with _ILLUS_LOCK:
+                cached.markdown = markdown
+                cached.markdown_loaded = True
+        else:
+            markdown = cached.markdown
     assets = {a.rel_path: a for a in pictures}
-    markdown = (source_markdown(db, root, rid, cid) or "") if pictures or not docs else ""
     if not pictures and not markdown and not any("![" in b["text"] for b in docs):
         return [], []
     if not docs and first and "![" not in markdown:
-        return [_asset(img) for img in pictures], []
+        return [_asset(img, root_resolved) for img in pictures], []
     if "![" in markdown and originals is None:
-        try:
-            originals = translation.source_blocks(db, cid)
-        except translation.TranslationError:
-            # No partial anchor matching against a truncated document.
-            markdown = ""
+        if cached is not None and cached.source_blocks_loaded:
+            if cached.source_blocks is None:
+                markdown = ""
+            else:
+                originals = list(cached.source_blocks)
+        else:
+            try:
+                loaded_blocks = translation.source_blocks(db, cid)
+                originals = list(loaded_blocks)
+                if cached is not None:
+                    with _ILLUS_LOCK:
+                        cached.source_blocks = loaded_blocks
+                        cached.source_blocks_loaded = True
+            except translation.TranslationError:
+                # No partial anchor matching against a truncated document.
+                markdown = ""
+                if cached is not None:
+                    with _ILLUS_LOCK:
+                        cached.source_blocks = None
+                        cached.source_blocks_loaded = True
     by_id = {b["id"]: b for b in docs}
     originals = originals or [{**b, "doc_id": b["id"]} for b in docs]
     layout = source_layout({"source_markdown": markdown}, originals)
@@ -67,13 +162,23 @@ def illustrations(
             if img is None and not ref.startswith(("/", "\\")) and ":" not in ref:
                 # Old captures can use an exact ../ reference relative to the registered
                 # source. Never join strings into a filesystem path in either client.
-                try:
-                    img = admit_displayable_image(db, root, rid, cid, ref)
-                except ImageAdmissionError:
-                    img = None
+                found_in_cache = False
+                if cached is not None:
+                    with _ILLUS_LOCK:
+                        if ref in cached.ref_cache:
+                            img = cached.ref_cache[ref]
+                            found_in_cache = True
+                if not found_in_cache:
+                    try:
+                        img = admit_displayable_image(db, root, rid, cid, ref)
+                    except ImageAdmissionError:
+                        img = None
+                    if cached is not None:
+                        with _ILLUS_LOCK:
+                            cached.ref_cache[ref] = img
             if img:
                 seen.add(img.abs_path)
-                lookup[ref] = _asset(img)
+                lookup[ref] = _asset(img, root_resolved)
             else:
                 lookup[ref] = {"path": None, "status": "图片未保存在本机"}
         caption = " · ".join(dict.fromkeys(filter(None, (match["text"], match["title"]))))
@@ -113,16 +218,28 @@ def illustrations(
     if not first:
         return [], []
     appendix = [figure(md) for _, md in sorted(layout.unlocated)]
-    appendix.extend(_asset(img) for img in pictures if img.abs_path not in seen)
+    appendix.extend(_asset(img, root_resolved) for img in pictures if img.abs_path not in seen)
     return leading, appendix
 
 
-def _asset(img: AdmittedImage) -> dict:
+def _asset(img: AdmittedImage, root_resolved: Path) -> dict:
     path = status = None
     if img.is_svg:
         status = "SVG 原件不在阅读区内显示"
-    elif img.abs_path.is_file():
-        path = str(img.abs_path)
     else:
-        status = "本机图片文件缺失"
+        target = img.abs_path
+        try:
+            reject_symlinked_ancestors(root_resolved, target)
+            if (
+                not target.is_symlink()
+                and target.resolve().is_relative_to(root_resolved)
+                and target.is_file()
+            ):
+                path = str(target)
+            elif not target.exists() and not target.is_symlink():
+                status = "本机图片文件缺失"
+            else:
+                status = "本机图片路径不可用"
+        except (OSError, UnsafePathError, ValueError):
+            status = "本机图片路径不可用"
     return {"path": path, "status": status, "caption": ""}

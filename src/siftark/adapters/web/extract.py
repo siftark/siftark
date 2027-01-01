@@ -26,6 +26,7 @@ article/main 容器再扫一遍，把正文里消失的嵌入媒体追加占位�
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin
@@ -543,40 +544,45 @@ def _content_scope(root: HtmlElement) -> HtmlElement | None:
 # ---------------------------------------------------------------------------
 
 
-def extract_article(html: str, url: str) -> ExtractedArticle:
-    """原始页面 HTML → ExtractedArticle（readability 定位 + 自写 Markdown 转换）。
-
-    :param html: 原始响应 HTML（FetchedPage.html）
-    :param url: 页面 URL（相对链接/图片地址绝对化的基准）
-    """
+def _extract_article_with_roots(
+    html: str, url: str, *, page_root: HtmlElement | None = None
+) -> tuple[ExtractedArticle, HtmlElement | None]:
+    """Extract article metadata/markdown and return the parsed ``content_root`` for reuse."""
     if not html or not html.strip():
-        return ExtractedArticle(
-            title="",
-            author=None,
-            published_at=None,
-            content_html="",
-            content_md="",
-            paragraphs=[],
-            unrasterized_charts=0,
+        return (
+            ExtractedArticle(
+                title="",
+                author=None,
+                published_at=None,
+                content_html="",
+                content_md="",
+                paragraphs=[],
+                unrasterized_charts=0,
+            ),
+            None,
         )
     try:
-        doc = Document(html, url=url)
+        doc_source = copy.deepcopy(page_root) if page_root is not None else html
+        doc = Document(doc_source, url=url)
         content_html = doc.summary(html_partial=True)
         readability_title = (doc.short_title() or "").strip()
-        page_root = lxml.html.fromstring(html)
+        orig_root = page_root if page_root is not None else lxml.html.fromstring(html)
         content_root = lxml.html.fromstring(content_html)
     except (Unparseable, lxml.etree.LxmlError, ValueError):
-        return ExtractedArticle(
-            title="",
-            author=None,
-            published_at=None,
-            content_html="",
-            content_md="",
-            paragraphs=[],
-            unrasterized_charts=0,
+        return (
+            ExtractedArticle(
+                title="",
+                author=None,
+                published_at=None,
+                content_html="",
+                content_md="",
+                paragraphs=[],
+                unrasterized_charts=0,
+            ),
+            None,
         )
 
-    title, author, published_at = _extract_metadata(page_root, readability_title)
+    title, author, published_at = _extract_metadata(orig_root, readability_title)
     content_md = _render_children(content_root, url).strip()
 
     paragraphs = [
@@ -585,10 +591,11 @@ def extract_article(html: str, url: str) -> ExtractedArticle:
         if (p.text_content() or "").strip()
     ]
 
+    orig_scope = _content_scope(orig_root)
     emitted = set(_EMBEDDED_MD_RE.findall(content_md))
     fallback_urls = [
         src
-        for src in _collect_embedded_urls(_content_scope(page_root), base_url=url)
+        for src in _collect_embedded_urls(orig_scope, base_url=url)
         if src not in emitted
     ]
     if fallback_urls:
@@ -597,14 +604,30 @@ def extract_article(html: str, url: str) -> ExtractedArticle:
 
     chart_count = max(
         count_unrasterized_charts(content_root),
-        count_unrasterized_charts(_content_scope(page_root)),
+        count_unrasterized_charts(orig_scope),
     )
-    return ExtractedArticle(
-        title=title,
-        author=author,
-        published_at=published_at,
-        content_html=content_html,
-        content_md=content_md,
-        paragraphs=paragraphs,
-        unrasterized_charts=chart_count,
+    return (
+        ExtractedArticle(
+            title=title,
+            author=author,
+            published_at=published_at,
+            content_html=content_html,
+            content_md=content_md,
+            paragraphs=paragraphs,
+            unrasterized_charts=chart_count,
+        ),
+        content_root,
     )
+
+
+def extract_article(
+    html: str, url: str, *, page_root: HtmlElement | None = None
+) -> ExtractedArticle:
+    """原始页面 HTML → ExtractedArticle（readability 定位 + 自写 Markdown 转换）。
+
+    :param html: 原始响应 HTML（FetchedPage.html）
+    :param url: 页面 URL（相对链接/图片地址绝对化的基准）
+    :param page_root: 可选预解析原始 DOM 树（只读复用，内部给 readability 传拷贝）
+    """
+    article, _content_root = _extract_article_with_roots(html, url, page_root=page_root)
+    return article

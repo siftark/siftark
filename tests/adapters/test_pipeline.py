@@ -213,6 +213,53 @@ class TestHappyPath:
         assert IMG1_URL not in source_text and IMG2_URL not in source_text
         assert "```python" in source_text  # 全文结构保留
 
+    def test_single_readability_and_single_source_parse(
+        self, db, policy_obj, tmp_path, load_fixture, submit_web, monkeypatch
+    ):
+        import lxml.html
+        import readability
+
+        import siftark.adapters.web.extract as web_extract
+        import siftark.adapters.web.pipeline as web_pipeline
+        import siftark.extract.html as html_extract
+
+        html = load_fixture("article.html")
+        readability_calls = 0
+        source_parse_calls = 0
+        orig_doc = readability.Document
+        orig_fromstring = lxml.html.fromstring
+
+        class CountingDoc(orig_doc):
+            def __init__(self, *args, **kwargs):
+                nonlocal readability_calls
+                readability_calls += 1
+                super().__init__(*args, **kwargs)
+
+        def counting_fromstring(payload, *args, **kwargs):
+            nonlocal source_parse_calls
+            if isinstance(payload, str) and payload == html:
+                source_parse_calls += 1
+            return orig_fromstring(payload, *args, **kwargs)
+
+        monkeypatch.setattr(web_extract, "Document", CountingDoc)
+        monkeypatch.setattr(html_extract, "Document", CountingDoc)
+        monkeypatch.setattr(web_pipeline.lxml.html, "fromstring", counting_fromstring)
+        monkeypatch.setattr(web_extract.lxml.html, "fromstring", counting_fromstring)
+        monkeypatch.setattr(html_extract.lxml.html, "fromstring", counting_fromstring)
+
+        result = submit_web()
+        outcome = run_capture(
+            db, policy_obj, tmp_path, make_transport(html), result=result
+        )
+        assert outcome.state is JobState.COMPLETED
+        assert readability_calls == 1
+        assert source_parse_calls == 1
+        conn, _ = db
+        blocks = conn.execute(
+            "SELECT text FROM documents WHERE capture_id=?", (outcome.capture_id,)
+        ).fetchall()
+        assert blocks
+
     def test_existing_content_type_not_overwritten(
         self, db, policy_obj, tmp_path, load_fixture, submit_web
     ):

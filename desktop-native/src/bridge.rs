@@ -279,12 +279,6 @@ fn service_command(demo: bool, root_override: Option<PathBuf>) -> Result<Command
     ) {
         cmd.env("PATH", path);
     }
-    if bundled && !demo && env::var_os("FASTEMBED_CACHE_PATH").is_none() {
-        let models = resources.join("embeddings");
-        if models.is_dir() {
-            cmd.env("FASTEMBED_CACHE_PATH", models);
-        }
-    }
     if demo {
         cmd.arg("--sample");
     }

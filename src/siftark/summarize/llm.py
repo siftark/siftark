@@ -18,8 +18,15 @@
 
 from __future__ import annotations
 
+import atexit
+import hashlib
 import json
 import math
+import threading
+import weakref
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -51,7 +58,288 @@ __all__ = [
     "is_local_loopback_llm",
     "is_loopback_llm_url",
     "provider_is_local_loopback",
+    "stream_completion",
 ]
+
+_DEFAULT_MAKE_PINNED_CLIENT = make_pinned_client
+_POOL_MAX_ENTRIES = 16
+_POOL_MAX_CONNECTIONS = 8
+_POOL_MAX_KEEPALIVE_CONNECTIONS = 4
+_POOL_KEEPALIVE_EXPIRY_S = 30.0
+_POOL_LIMITS = httpx.Limits(
+    max_connections=_POOL_MAX_CONNECTIONS,
+    max_keepalive_connections=_POOL_MAX_KEEPALIVE_CONNECTIONS,
+    keepalive_expiry=_POOL_KEEPALIVE_EXPIRY_S,
+)
+_PoolKey = tuple[str, str, str]
+
+
+@dataclass
+class _PoolEntry:
+    key: _PoolKey
+    client: httpx.Client
+    resolver: object
+    in_flight: int = 0
+    retired: bool = False
+
+
+def _close_client_quietly(client: httpx.Client | None) -> None:
+    if client is None:
+        return
+    with suppress(Exception):
+        client.close()
+
+
+class _LlmClientPool:
+    """Thread-safe bounded keep-alive pool keyed by (origin, policy_fp, cred_fp)."""
+
+    def __init__(self, max_entries: int = _POOL_MAX_ENTRIES) -> None:
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[_PoolKey, _PoolEntry] = OrderedDict()
+
+    def _retire_locked(self, key: _PoolKey) -> httpx.Client | None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return None
+        entry.retired = True
+        return entry.client if entry.in_flight == 0 else None
+
+    def acquire(
+        self,
+        key: _PoolKey,
+        *,
+        resolver: object,
+        build: Callable[[], httpx.Client],
+        previous_key: _PoolKey | None = None,
+    ) -> _PoolEntry:
+        to_close: list[httpx.Client] = []
+        with self._lock:
+            if previous_key is not None and previous_key != key:
+                stale = self._retire_locked(previous_key)
+                if stale is not None:
+                    to_close.append(stale)
+            entry = self._entries.get(key)
+            if entry is not None and entry.resolver is resolver:
+                self._entries.move_to_end(key)
+                entry.in_flight += 1
+                result = entry
+            else:
+                if entry is not None:
+                    stale = self._retire_locked(key)
+                    if stale is not None:
+                        to_close.append(stale)
+                while len(self._entries) >= self._max_entries:
+                    oldest_key, oldest_entry = self._entries.popitem(last=False)
+                    oldest_entry.retired = True
+                    if oldest_entry.in_flight == 0:
+                        to_close.append(oldest_entry.client)
+                result = _PoolEntry(key=key, client=build(), resolver=resolver, in_flight=1)
+                self._entries[key] = result
+        for client in to_close:
+            _close_client_quietly(client)
+        return result
+
+    def release(self, entry: _PoolEntry) -> None:
+        close_client: httpx.Client | None = None
+        with self._lock:
+            entry.in_flight = max(0, entry.in_flight - 1)
+            if entry.retired and entry.in_flight == 0:
+                close_client = entry.client
+        if close_client is not None:
+            _close_client_quietly(close_client)
+
+    def invalidate(self, key: _PoolKey | None) -> None:
+        if key is None:
+            return
+        with self._lock:
+            stale = self._retire_locked(key)
+        if stale is not None:
+            _close_client_quietly(stale)
+
+    def close_all(self) -> None:
+        to_close: list[httpx.Client] = []
+        with self._lock:
+            for entry in self._entries.values():
+                entry.retired = True
+                if entry.in_flight == 0:
+                    to_close.append(entry.client)
+            self._entries.clear()
+        for client in to_close:
+            _close_client_quietly(client)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_CLIENT_POOL = _LlmClientPool()
+atexit.register(_CLIENT_POOL.close_all)
+
+
+def _policy_fingerprint(provider: object, *, is_local: bool) -> str:
+    policy = getattr(provider, "policy", None)
+    network = getattr(policy, "network", None) if policy is not None else None
+    llm_cfg = getattr(policy, "llm", None) if policy is not None else None
+    material = {
+        "provider_name": getattr(provider, "provider_name", None),
+        "is_local": is_local,
+        "forbid_internal_targets": getattr(network, "forbid_internal_targets", True),
+        "local_service_allowlist": list(getattr(network, "local_service_allowlist", ()) or ()),
+        "allow_local_http": bool(getattr(llm_cfg, "allow_local_http", False)),
+    }
+    return hashlib.sha256(
+        json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _credential_fingerprint(key: str) -> str:
+    if not key:
+        return "no-auth"
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _pool_key_for(provider: object, key: str, *, is_local: bool) -> _PoolKey:
+    return (
+        _origin(provider.endpoint),
+        _policy_fingerprint(provider, is_local=is_local),
+        _credential_fingerprint(key),
+    )
+
+
+def _bump_http_requests(provider: object) -> None:
+    lock = getattr(provider, "_http_requests_lock", None)
+    if lock is not None:
+        with lock:
+            provider.http_requests += 1
+    else:
+        provider.http_requests += 1
+
+
+def _acquire_transport_client(
+    provider: object,
+    key: _PoolKey,
+    transport: httpx.BaseTransport,
+) -> tuple[httpx.Client, threading.Lock]:
+    lock = getattr(provider, "_client_lock", None)
+    if lock is None:
+        return (
+            httpx.Client(transport=transport, follow_redirects=False, trust_env=False),
+            threading.Lock(),
+        )
+    to_close: httpx.Client | None = None
+    with lock:
+        cached = getattr(provider, "_transport_client", None)
+        cached_key = getattr(provider, "_transport_client_key", None)
+        cached_transport = getattr(provider, "_transport_client_ref", None)
+        if cached is not None and cached_key == key and cached_transport is transport:
+            return cached, lock
+        old_finalizer = getattr(provider, "_transport_finalizer", None)
+        if old_finalizer is not None:
+            old_finalizer.detach()
+            provider._transport_finalizer = None
+        if cached is not None:
+            to_close = cached
+        client = httpx.Client(
+            transport=transport,
+            follow_redirects=False,
+            trust_env=False,
+            limits=_POOL_LIMITS,
+        )
+        provider._transport_client = client
+        provider._transport_client_key = key
+        provider._transport_client_ref = transport
+        provider._transport_finalizer = weakref.finalize(provider, _close_client_quietly, client)
+    if to_close is not None:
+        _close_client_quietly(to_close)
+    return client, lock
+
+
+@contextmanager
+def _checkout_client(
+    provider: object,
+    key: str,
+    timeout_s: float,
+    *,
+    headers: dict[str, str],
+    is_local: bool,
+) -> Iterator[httpx.Client]:
+    """Yield a reusable, policy/key-isolated HTTP client without leaking injected transports."""
+    transport = getattr(provider, "_transport", None)
+    pool_key = _pool_key_for(provider, key, is_local=is_local)
+    if transport is not None:
+        if getattr(provider, "_client_lock", None) is None:
+            with httpx.Client(
+                transport=transport, follow_redirects=False, trust_env=False
+            ) as client:
+                yield client
+            return
+        client, _ = _acquire_transport_client(provider, pool_key, transport)
+        yield client
+        return
+    if not is_local and make_pinned_client is not _DEFAULT_MAKE_PINNED_CLIENT:
+        guard = NetworkGuard(provider.policy, resolver=getattr(provider, "_resolver", None))
+        with make_pinned_client(
+            guard, timeout=timeout_s, headers=headers, follow_redirects=False
+        ) as client:
+            yield client
+        return
+    resolver = getattr(provider, "_resolver", None)
+    prev_lock = getattr(provider, "_client_lock", None)
+    previous_key: _PoolKey | None = None
+    if prev_lock is not None:
+        with prev_lock:
+            previous_key = getattr(provider, "_pool_key", None)
+            provider._pool_key = pool_key
+    else:
+        previous_key = getattr(provider, "_pool_key", None)
+        provider._pool_key = pool_key
+
+    def _build() -> httpx.Client:
+        if is_local:
+            return httpx.Client(follow_redirects=False, trust_env=False, limits=_POOL_LIMITS)
+        guard = NetworkGuard(provider.policy, resolver=resolver)
+        # Do not attach Authorization or per-request timeout onto the shared client.
+        return make_pinned_client(
+            guard,
+            timeout=timeout_s,
+            headers=None,
+            follow_redirects=False,
+            max_connections=_POOL_MAX_CONNECTIONS,
+            max_keepalive_connections=_POOL_MAX_KEEPALIVE_CONNECTIONS,
+        )
+
+    entry = _CLIENT_POOL.acquire(
+        pool_key,
+        resolver=resolver,
+        build=_build,
+        previous_key=previous_key,
+    )
+    try:
+        yield entry.client
+    finally:
+        _CLIENT_POOL.release(entry)
+
+
+def _close_provider_clients(provider: object) -> None:
+    lock = getattr(provider, "_client_lock", None)
+    if lock is not None:
+        with lock:
+            pool_key = getattr(provider, "_pool_key", None)
+            provider._pool_key = None
+            cached = getattr(provider, "_transport_client", None)
+            provider._transport_client = None
+            provider._transport_client_key = None
+            provider._transport_client_ref = None
+            finalizer = getattr(provider, "_transport_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
+                provider._transport_finalizer = None
+    else:
+        pool_key = getattr(provider, "_pool_key", None)
+        cached = None
+    _CLIENT_POOL.invalidate(pool_key)
+    _close_client_quietly(cached)
 
 #: LlmError.category 的封闭集合（脱敏类别，不是上游原文）。
 #: 前两个只在构造/入口出现；后五个是 complete 的运行时映射
@@ -206,19 +494,10 @@ def _post_completion(
         getattr(provider, "_is_local_loopback", False)
     )
     try:
-        if provider._transport is not None:
-            client_ctx = httpx.Client(
-                transport=provider._transport, follow_redirects=False, trust_env=False
-            )
-        elif is_local:
-            client_ctx = httpx.Client(follow_redirects=False, trust_env=False)
-        else:
-            guard = NetworkGuard(provider.policy, resolver=getattr(provider, "_resolver", None))
-            client_ctx = make_pinned_client(
-                guard, timeout=timeout_s, headers=headers, follow_redirects=False
-            )
-        with client_ctx as client:
-            provider.http_requests += 1
+        with _checkout_client(
+            provider, key, timeout_s, headers=headers, is_local=is_local
+        ) as client:
+            _bump_http_requests(provider)
             response = client.post(
                 provider.endpoint,
                 json=payload,
@@ -241,6 +520,159 @@ def _post_completion(
             raise LlmError("decode_error") from exc
         if not isinstance(doc, dict):
             raise LlmError("decode_error")
+    except httpx.HTTPError as exc:
+        category = "timeout" if isinstance(exc, httpx.TimeoutException) else "upstream_error"
+        if attempt:
+            attempt.finish(state="failed", category=category)
+        raise LlmError(category, detail=type(exc).__name__ if detailed_errors else "") from exc
+    except LlmError as exc:
+        if attempt:
+            attempt.finish(state="failed", status=status, category=exc.category, doc=doc)
+        raise
+    except BaseException:
+        if attempt:
+            attempt.finish(state="failed", status=status, category="client_error", doc=doc)
+        raise
+    if attempt:
+        state, category = _response_result(doc, text_only=detailed_errors)
+        attempt.finish(state=state, status=status, doc=doc, category=category)
+    return doc
+
+
+def _iter_sse_json_events(lines: Iterator[str]) -> Iterator[dict]:
+    """Yield decoded JSON objects from OpenAI-compatible SSE lines."""
+    data_lines: list[str] = []
+
+    def _flush() -> dict | None:
+        if not data_lines:
+            return None
+        raw = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not raw or raw == "[DONE]":
+            return None
+        try:
+            obj = json.loads(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise LlmError("decode_error", detail="invalid sse payload") from exc
+        if not isinstance(obj, dict):
+            raise LlmError("decode_error", detail="sse payload is not an object")
+        return obj
+
+    for line in lines:
+        if not line:
+            event = _flush()
+            if event is not None:
+                yield event
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            payload = line[5:].lstrip(" ")
+            if payload == "[DONE]":
+                data_lines.clear()
+                return
+            data_lines.append(payload)
+    event = _flush()
+    if event is not None:
+        yield event
+
+
+def stream_completion(
+    provider,
+    payload: dict,
+    key: str,
+    timeout_s: float = 90.0,
+    *,
+    on_delta: Callable[[str], None] | None = None,
+    detailed_errors: bool = True,
+) -> dict:
+    """Stream one OpenAI-compatible SSE chat completion using the pooled HTTP client."""
+    is_local = isinstance(provider, OmlxLlmProvider) or bool(
+        getattr(provider, "_is_local_loopback", False)
+    )
+    if not is_local:
+        _enforce_cloud_processing()
+    check_endpoint = getattr(provider, "_check_endpoint", None)
+    if callable(check_endpoint):
+        try:
+            check_endpoint()
+        except (NetworkForbidden, ValueError) as exc:
+            raise LlmError("endpoint_forbidden") from exc
+    elif is_local:
+        try:
+            NetworkGuard(provider.policy).check_url(provider.endpoint, "local_model")
+        except (NetworkForbidden, ValueError) as exc:
+            raise LlmError("endpoint_forbidden", detail=type(exc).__name__) from exc
+
+    stream_payload = {**payload, "stream": True}
+    recorder = provider.usage_recorder
+    attempt = recorder.begin(provider.endpoint, provider.model_id) if recorder else None
+    status = None
+    doc = None
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    content_parts: list[str] = []
+    role = "assistant"
+    finish_reason: str | None = None
+    usage: dict | None = None
+    try:
+        with _checkout_client(
+            provider, key, timeout_s, headers=headers, is_local=is_local
+        ) as client:
+            _bump_http_requests(provider)
+            with client.stream(
+                "POST",
+                provider.endpoint,
+                json=stream_payload,
+                headers=headers,
+                timeout=timeout_s,
+            ) as response:
+                status = response.status_code
+                if not 200 <= status < 300:
+                    category = (
+                        "key_invalid"
+                        if status in (401, 403)
+                        else "model_unavailable"
+                        if status == 404
+                        else "upstream_error"
+                    )
+                    raise LlmError(category, status=status)
+                for chunk in _iter_sse_json_events(response.iter_lines()):
+                    chunk_usage = chunk.get("usage")
+                    if isinstance(chunk_usage, dict):
+                        usage = chunk_usage
+                    choices = chunk.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        raise LlmError("decode_error")
+                    if choice.get("finish_reason") is not None:
+                        finish_reason = choice["finish_reason"]
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    delta_role = delta.get("role")
+                    if isinstance(delta_role, str) and delta_role:
+                        role = delta_role
+                    delta_content = delta.get("content")
+                    if delta_content is None:
+                        continue
+                    if not isinstance(delta_content, str):
+                        raise LlmError("decode_error")
+                    if delta_content:
+                        content_parts.append(delta_content)
+                        if on_delta is not None:
+                            on_delta(delta_content)
+        doc = {
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {"role": role, "content": "".join(content_parts)},
+                }
+            ]
+        }
+        if usage is not None:
+            doc["usage"] = usage
     except httpx.HTTPError as exc:
         category = "timeout" if isinstance(exc, httpx.TimeoutException) else "upstream_error"
         if attempt:
@@ -382,6 +814,17 @@ class OmlxLlmProvider:
         self.model_id: str | None = model_id
         self.usage_recorder = usage_recorder
         self.http_requests = 0
+        self._http_requests_lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._pool_key: _PoolKey | None = None
+        self._transport_client: httpx.Client | None = None
+        self._transport_client_key: _PoolKey | None = None
+        self._transport_client_ref: httpx.BaseTransport | None = None
+        self._transport_finalizer: weakref.finalize | None = None
+
+    def close(self) -> None:
+        """Close any pooled HTTP client held for this provider."""
+        _close_provider_clients(self)
 
     # ------------------------------------------------------------------
     # HTTP 基件
@@ -408,11 +851,12 @@ class OmlxLlmProvider:
             NetworkGuard(self.policy).check_url(self._models_url, "local_model")
         except (NetworkForbidden, ValueError) as exc:
             raise LlmError("endpoint_forbidden", detail=type(exc).__name__) from exc
-        headers = {}
-        if self.key_available:
-            headers["Authorization"] = f"Bearer {_read_llm_key(self._key_ref, self._secrets_dir)}"
+        key = _read_llm_key(self._key_ref, self._secrets_dir) if self.key_available else ""
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
-            with self._client() as client:
+            with _checkout_client(
+                self, key, timeout_s, headers=headers, is_local=True
+            ) as client:
                 response = client.get(self._models_url, headers=headers, timeout=timeout_s)
         except httpx.TimeoutException as exc:
             raise LlmError("timeout", detail=type(exc).__name__) from exc
@@ -556,11 +1000,22 @@ class DeepSeekLlmProvider:
         self.model_id: str | None = cfg.model
         self.usage_recorder = usage_recorder
         self.http_requests = 0
+        self._http_requests_lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._pool_key: _PoolKey | None = None
+        self._transport_client: httpx.Client | None = None
+        self._transport_client_key: _PoolKey | None = None
+        self._transport_client_ref: httpx.BaseTransport | None = None
+        self._transport_finalizer: weakref.finalize | None = None
         if not is_local_loopback:
             try:
                 NetworkGuard(policy, resolver=resolver).check_url(self.endpoint, FETCH_EXTERNAL)
             except (NetworkForbidden, ValueError) as exc:
                 raise LlmError("endpoint_forbidden", detail=type(exc).__name__) from exc
+
+    def close(self) -> None:
+        """Close any pooled HTTP client held for this provider."""
+        _close_provider_clients(self)
 
     def _resolve_key(self) -> str:
         if self._is_local_loopback and not self._key_ref:

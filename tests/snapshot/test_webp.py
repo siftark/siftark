@@ -8,6 +8,7 @@ import pytest
 
 from siftark.policy.engine import SnapshotConfig
 from siftark.snapshot import SnapshotError, enforce_policy, to_lossless_webp
+from siftark.snapshot.webp import to_webp
 
 #: FakeBins 默认产物字节数（conftest）
 LOSSLESS_BYTES = len(b"WEBP-LOSSLESS-BYTES" * 2)
@@ -73,6 +74,15 @@ def test_enforce_within_limit_keeps_original(fake_bins, tmp_path):
     assert webp.read_bytes() == b"WEBP-LOSSLESS-BYTES" * 2  # 原样
 
 
+def test_to_webp_defaults_to_fast_q85_m2_mt(fake_bins, tmp_path):
+    png, webp = _mk_png(tmp_path), tmp_path / "fast.webp"
+    to_webp(png, webp)
+    cmd = fake_bins.cwebp_calls[0]
+    assert cmd[0] == "cwebp"
+    assert cmd[1:7] == ["-q", "85", "-m", "2", "-mt", "-quiet"]
+    assert "-lossless" not in cmd
+
+
 def test_enforce_over_limit_downscales_with_resize_args(fake_bins, tmp_path):
     webp = _mk_webp(tmp_path)
     snap = SnapshotConfig(max_lossless_bytes=10, allow_downscale=True, long_edge_px=1600)
@@ -80,12 +90,23 @@ def test_enforce_over_limit_downscales_with_resize_args(fake_bins, tmp_path):
     assert outcome.downsampled is True
     assert outcome.bytes == RESIZED_BYTES
     assert outcome.final_path == webp
-    # 二次 cwebp 收到 -resize 0 1600（0 = 保持宽高比）
+    # 二次 cwebp 收到 -resize 0 1600（0 = 保持宽高比）以及默认 -q 85 -m 2 -mt
     cmd = fake_bins.cwebp_calls[0]
     assert cmd[cmd.index("-resize") + 1] == "0"
     assert cmd[cmd.index("-resize") + 2] == "1600"
-    assert "-lossless" in cmd
+    assert cmd[1:6] == ["-q", "85", "-m", "2", "-mt"]
+    assert "-lossless" not in cmd
     assert webp.read_bytes() == b"WEBP-RESIZED"  # 已原地替换为降采样版
+
+
+def test_enforce_over_limit_lossless_mode_preserved(fake_bins, tmp_path):
+    webp = _mk_webp(tmp_path)
+    snap = SnapshotConfig(max_lossless_bytes=10, allow_downscale=True, long_edge_px=1600)
+    outcome = enforce_policy(webp, snap, lossless=True, cwebp_bin="cwebp")
+    assert outcome.downsampled is True
+    cmd = fake_bins.cwebp_calls[0]
+    assert "-lossless" in cmd
+    assert "-q" not in cmd
 
 
 def test_enforce_over_limit_policy_forbids_downscale(fake_bins, tmp_path):

@@ -220,3 +220,111 @@ async def test_mcp_instructions_and_ask_error_category(session, service, seeder,
     payload = await _call(session, "ask_library", {"question": "错误分类回归唯一词"})
     assert payload["answer_md"] is None
     assert payload["error_category"] == "upstream_error"
+
+
+async def test_mcp_search_single_connection_batched_kind_and_root_redaction(
+    session, service, seeder, monkeypatch
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    seeder(
+        text=f"批量类型测试关键词 {service.cfg.library_root}/objects/a.bin",
+        title=f"标题一 {service.cfg.library_root}/t1",
+    )
+    seeder(
+        text="批量类型测试关键词 第二篇内容",
+        title="标题二",
+    )
+
+    conn_opens = 0
+    kind_queries: list[str] = []
+    real_conn = service.search_connection
+
+    @contextmanager
+    def _forbid_catalog_conn():
+        raise AssertionError("search_library must use search_connection, not catalog_connection")
+
+    class _SpyConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, params=()):
+            if (
+                "SELECT doc_id, kind FROM documents WHERE doc_id IN" in sql
+                or "SELECT kind FROM documents WHERE doc_id=?" in sql
+            ):
+                kind_queries.append(sql)
+            return self._inner.execute(sql, params)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    @contextmanager
+    def _counting_conn():
+        nonlocal conn_opens
+        conn_opens += 1
+        with real_conn() as inner:
+            yield _SpyConn(inner)
+
+    monkeypatch.setattr(service, "search_connection", _counting_conn)
+    monkeypatch.setattr(service, "catalog_connection", _forbid_catalog_conn)
+    payload = await _call(session, "search_library", {"query": "批量类型测试关键词"})
+    assert payload["total"] >= 2
+    assert conn_opens == 1
+    assert len(kind_queries) == 1
+    assert "IN (" in kind_queries[0]
+    raw = json.dumps(payload, ensure_ascii=False)
+    assert str(service.cfg.library_root) not in raw
+    assert all("kind" in h for h in payload["hits"])
+
+    # Deleted doc_id omits kind; metadata hit gets kind='metadata'; date hit stays sanitized.
+    fake_hits = (
+        SimpleNamespace(
+            resource_id="r1",
+            capture_id="c1",
+            title="t",
+            doc_id="deleted-doc-id",
+            snippet="clean",
+            score=1.0,
+            coverage="full_text",
+            origin="source",
+            channel="fts",
+            locator=None,
+        ),
+        SimpleNamespace(
+            resource_id="r2",
+            capture_id=None,
+            title="t2",
+            doc_id=None,
+            snippet="发布于 https://example.com/d?token=SECRET123",
+            score=0.5,
+            coverage="full_text",
+            origin="source",
+            channel="metadata",
+            locator=None,
+        ),
+        SimpleNamespace(
+            resource_id="r3",
+            capture_id="c3",
+            title="t3",
+            doc_id="sliced-doc-id",
+            snippet="TOKEN=SUPERSECRET_BOUNDARY",
+            score=0.4,
+            coverage="full_text",
+            origin="source",
+            channel="fts",
+            locator=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "siftark.search.retrieval.search_scoped",
+        lambda *a, **kw: SimpleNamespace(
+            hits=fake_hits, total=3, mode="fts", consistency=None, next_cursor=None
+        ),
+    )
+    edge = await _call(session, "search_library", {"query": "ignored"})
+    assert "kind" not in edge["hits"][0]
+    assert edge["hits"][1]["kind"] == "metadata"
+    assert "SECRET123" not in edge["hits"][1]["snippet"]
+    assert "SUPERSECRET_BOUNDARY" not in edge["hits"][2]["snippet"]

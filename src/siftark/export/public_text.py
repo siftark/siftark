@@ -9,10 +9,14 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from siftark.export.redact import (
+    _HOME_PATH_RE,
+    _TILDE_PATH_RE,
     API_SECRET_RE,
     CREDENTIAL_ASSIGNMENT_RE,
     CREDENTIAL_HEADER_RE,
     EXPORT_CREDENTIAL_PATTERNS,
+    LIBRARY_ROOT_PLACEHOLDER,
+    _library_root_variants,
     all_credential_spans,
     basic_auth_spans,
     has_encoded_credentials,
@@ -57,9 +61,40 @@ def _trim_url_match(raw: str) -> tuple[str, str]:
     return raw, suffix
 
 
-def _iter_url_secret_spans(value: str, begin: int, end: int) -> list[tuple[int, int, str]]:
-    """Return ``(start, stop, replacement)`` spans for URL userinfo/query/fragment."""
+#: Conservative fast-reject precheck covering every trigger in redact.py,
+#: manifest.py, _TEXT_URL_RE, tilde paths, and home paths.
+_SAFE_EXCERPT_SUSPECT_RE = re.compile(
+    r"[:=%~]|://|/(?:Users|home)/|set-cookie|bearer|basic|private key|"
+    r"sk-|gh[pousr]_|AKIA|ASIA|AIza|xox|github_pat_|hf_|eyJ",
+    re.IGNORECASE,
+)
+
+
+def _clean_url_match(match: re.Match[str]) -> str:
+    raw, suffix = _trim_url_match(match.group(0))
+    return (sanitize_url_for_display(raw) or "") + suffix
+
+
+def _apply_path_redactions(text: str, library_root: str | Path | None = None) -> str:
+    if not text:
+        return ""
+    if library_root is not None:
+        for variant in _library_root_variants(library_root):
+            if len(variant) > 1 and variant in text:
+                text = text.replace(variant, LIBRARY_ROOT_PLACEHOLDER)
+    if "~" in text:
+        text = _TILDE_PATH_RE.sub(LIBRARY_ROOT_PLACEHOLDER, text)
+    if "/Users/" in text or "/home/" in text:
+        text = _HOME_PATH_RE.sub(LIBRARY_ROOT_PLACEHOLDER, text)
+    return text
+
+
+def _collect_url_secret_spans(
+    value: str, begin: int, end: int
+) -> tuple[list[tuple[int, int, str]], bool]:
+    """Return ``(spans, had_deleted_url)`` for URL userinfo/query/fragment."""
     spans: list[tuple[int, int, str]] = []
+    had_deleted_url = False
     for match in _TEXT_URL_RE.finditer(value):
         url_raw, _ = _trim_url_match(match.group(0))
         raw_start = match.start()
@@ -71,11 +106,13 @@ def _iter_url_secret_spans(value: str, begin: int, end: int) -> list[tuple[int, 
             continue
         if cleaned is None:
             spans.append((max(begin, raw_start), min(end, raw_end), ""))
+            had_deleted_url = True
             continue
         try:
             parsed = urlsplit(url_raw)
         except ValueError:
             spans.append((max(begin, raw_start), min(end, raw_end), ""))
+            had_deleted_url = True
             continue
         if parsed.username or parsed.password:
             scheme_end = url_raw.find("://") + 3
@@ -95,7 +132,12 @@ def _iter_url_secret_spans(value: str, begin: int, end: int) -> list[tuple[int, 
             q_start = raw_start + min(q_positions)
             if q_start < end and raw_end > begin:
                 spans.append((max(begin, q_start), min(end, raw_end), ""))
-    return spans
+    return spans, had_deleted_url
+
+
+def _iter_url_secret_spans(value: str, begin: int, end: int) -> list[tuple[int, int, str]]:
+    """Return ``(start, stop, replacement)`` spans for URL userinfo/query/fragment."""
+    return _collect_url_secret_spans(value, begin, end)[0]
 
 
 def sanitize_url_for_display(value: str | None) -> str | None:
@@ -126,12 +168,7 @@ def sanitize_urls_in_text(text: str | None, library_root: str | Path | None = No
     """Strip userinfo, query, and fragment from URLs embedded in text, then redact credentials."""
     if not text:
         return ""
-
-    def _clean(match: re.Match[str]) -> str:
-        raw, suffix = _trim_url_match(match.group(0))
-        return (sanitize_url_for_display(raw) or "") + suffix
-
-    cleaned = _TEXT_URL_RE.sub(_clean, str(text))
+    cleaned = _TEXT_URL_RE.sub(_clean_url_match, str(text))
     return safe_text(cleaned, library_root)
 
 
@@ -181,22 +218,47 @@ def safe_excerpt(value: str, begin: int, end: int, library_root: str | Path | No
     A credential or URL query crossing a chunk boundary must not reappear in the
     next chunk merely because its prefix was in the previous chunk.
     """
+    if not value:
+        return ""
+    if _SAFE_EXCERPT_SUSPECT_RE.search(value) is None:
+        slice_text = value[begin:end]
+        if library_root is not None:
+            for variant in _library_root_variants(library_root):
+                if len(variant) > 1 and variant in slice_text:
+                    slice_text = slice_text.replace(variant, LIBRARY_ROOT_PLACEHOLDER)
+        return slice_text
     cred_spans = [
         (max(begin, c_start), min(end, c_end), "<redacted>")
         for c_start, c_end in credential_spans(value)
         if c_start < end and c_end > begin
     ]
-    url_spans = _iter_url_secret_spans(value, begin, end)
-    spans = sorted((*cred_spans, *url_spans), key=lambda item: (item[0], -item[1]))
-    pieces: list[str] = []
-    cursor = begin
-    for start, stop, repl in spans:
-        if stop <= cursor:
-            continue
-        pieces.extend((value[cursor : max(cursor, start)], repl))
-        cursor = stop
-    pieces.append(value[cursor:end])
-    return sanitize_urls_in_text("".join(pieces), library_root)
+    url_spans, had_deleted_url = (
+        _collect_url_secret_spans(value, begin, end) if "://" in value else ([], False)
+    )
+    if not cred_spans and not url_spans:
+        joined = value[begin:end]
+    else:
+        spans = sorted((*cred_spans, *url_spans), key=lambda item: (item[0], -item[1]))
+        pieces: list[str] = []
+        cursor = begin
+        for start, stop, repl in spans:
+            if stop <= cursor:
+                continue
+            pieces.extend((value[cursor : max(cursor, start)], repl))
+            cursor = stop
+        pieces.append(value[cursor:end])
+        joined = "".join(pieces)
+    lo = max(0, min(begin, len(value)))
+    hi = max(lo, min(end, len(value)))
+    is_sliced = lo > 0 or hi < len(value)
+    if had_deleted_url or (is_sliced and _SAFE_EXCERPT_SUSPECT_RE.search(joined) is not None):
+        # A malformed URL deletion or chunk slice can expose a new credential
+        # boundary (e.g. "SESSION_" | "TOKEN=..."). Re-run full sanitization on the
+        # cut slice while keeping unsliced and suspect-free paths fast.
+        return sanitize_urls_in_text(joined, library_root)
+    if "://" in joined:
+        joined = _TEXT_URL_RE.sub(_clean_url_match, joined)
+    return _apply_path_redactions(joined, library_root)
 
 
 def credential_spans(value: str) -> list[tuple[int, int]]:

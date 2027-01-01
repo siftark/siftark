@@ -10,8 +10,10 @@ import contextlib
 import hashlib
 import json
 import re
+import threading
 from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -1737,10 +1739,13 @@ def generate(
                 "文章标题": prompt_title,
                 "待翻译": batch,
                 "前文上下文": _context(
-                    [units[k] for k in keys[:first]], before=True, max_bytes=available // 4
+                    [units[k] for k in keys[:first]],
+                    before=True,
+                    max_bytes=min(1_500, available // 8),
                 ),
                 "后文上下文": _context(
-                    [units[k] for k in keys[last + 1 :]], max_bytes=available // 4
+                    [units[k] for k in keys[last + 1 :]],
+                    max_bytes=min(1_500, available // 8),
                 ),
             }
             if _input_bound(value, model, max_tokens) > request_limit:
@@ -1760,8 +1765,13 @@ def generate(
     translated = {}
     output_bytes = 0
     used_output_tokens = 0
+    reserved_output_tokens = 0
     used_input = 0
     model_calls = 0
+    completed_batches = 0
+    first_error: BaseException | None = None
+    state_lock = threading.Lock()
+    abort_event = threading.Event()
 
     def checkpoint():
         is_local = provider_is_local_loopback(provider, service.policy)
@@ -1781,133 +1791,241 @@ def generate(
     )
 
     def call(system, value, max_tokens):
-        nonlocal output_bytes, used_output_tokens, used_input, model_calls
-        checkpoint()
+        nonlocal output_bytes, used_output_tokens, reserved_output_tokens, used_input, model_calls
+        if abort_event.is_set():
+            raise TranslationError("interrupted")
         user = json.dumps(value, ensure_ascii=False)
         req_max = min(max_tokens, 16_384, options.max_output_tokens)
         req_bound = _request_payload_bytes(system, value, model, req_max) + 512
-        prev_used_input = used_input
-        used_input += req_bound
-        if used_input > options.run_input_tokens or model_calls >= options.max_model_calls:
-            raise TranslationError("input_limit")
-
-        def attempt():
-            nonlocal model_calls
-            # Provider calls this after permission/key/input preflight.
-            checkpoint()
-            with service.catalog_connection() as conn:
-                changed = conn.execute(
-                    "UPDATE jobs SET cost_calls=cost_calls+1 WHERE job_id=? AND owner=? "
-                    "AND state='queued'",
-                    (job_id, owner),
-                ).rowcount
-                conn.commit()
-                if changed != 1:
+        output_reserved = 0
+        input_reserved = 0
+        billed = False
+        response_received = False
+        accounted = False
+        try:
+            with state_lock:
+                if abort_event.is_set():
                     raise TranslationError("interrupted")
-            model_calls += 1
-
-        if isinstance(provider, DeepSeekLlmProvider):
-            remaining_output = options.run_output_tokens - used_output_tokens
-            batch_max_tokens = min(req_max, remaining_output)
-            if batch_max_tokens < 1:
-                raise TranslationError("output_limit")
-            doc = provider.agent_complete(
-                [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                tools=[],
-                max_tokens=batch_max_tokens,
-                timeout_s=options.request_timeout_s,
-                on_request=attempt,
-                response_format={"type": "json_object"},
-                temperature=0,
-            )
-            choices = doc.get("choices") if isinstance(doc, dict) else None
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                raise TranslationError("invalid_translation", reason="bad_choices")
-            if choices[0].get("finish_reason") not in ("stop", None):
-                raise TranslationError("output_truncated")
-            output = OmlxLlmProvider._extract_content(doc)
-            usage = doc.get("usage") if isinstance(doc, dict) else None
-            raw_prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
-            if isinstance(raw_prompt, int) and not isinstance(raw_prompt, bool) and raw_prompt > 0:
-                used_input = prev_used_input + max(req_bound, raw_prompt)
-                if used_input > options.run_input_tokens:
+                checkpoint()
+                if (
+                    used_input + req_bound > options.run_input_tokens
+                    or model_calls >= options.max_model_calls
+                ):
                     raise TranslationError("input_limit")
-            comp_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
-            details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
-            raw_reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
-            reasoning_tokens = (
-                raw_reasoning
-                if isinstance(raw_reasoning, int)
-                and not isinstance(raw_reasoning, bool)
-                and raw_reasoning >= 0
-                else 0
-            )
-            if (
-                isinstance(comp_tokens, int)
-                and not isinstance(comp_tokens, bool)
-                and comp_tokens > 0
-            ):
-                batch_tokens = max(comp_tokens, reasoning_tokens)
-            elif provider.wire == "reasoning":
-                batch_tokens = batch_max_tokens
+                if isinstance(provider, DeepSeekLlmProvider):
+                    remaining_output = (
+                        options.run_output_tokens - used_output_tokens - reserved_output_tokens
+                    )
+                    batch_max_tokens = min(req_max, remaining_output)
+                    if batch_max_tokens < 1:
+                        raise TranslationError("output_limit")
+                    reserved_output_tokens += batch_max_tokens
+                    output_reserved = batch_max_tokens
+                else:
+                    batch_max_tokens = req_max
+                used_input += req_bound
+                input_reserved = req_bound
+
+            def attempt():
+                nonlocal model_calls, billed
+                # Provider calls this after permission/key/input preflight.
+                with state_lock:
+                    if abort_event.is_set():
+                        raise TranslationError("interrupted")
+                    checkpoint()
+                    if model_calls >= options.max_model_calls:
+                        raise TranslationError("input_limit")
+                    with service.catalog_connection() as conn:
+                        changed = conn.execute(
+                            "UPDATE jobs SET cost_calls=cost_calls+1 WHERE job_id=? AND owner=? "
+                            "AND state='queued'",
+                            (job_id, owner),
+                        ).rowcount
+                        conn.commit()
+                        if changed != 1:
+                            raise TranslationError("interrupted")
+                    billed = True
+                    model_calls += 1
+
+            if isinstance(provider, DeepSeekLlmProvider):
+                doc = provider.agent_complete(
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    tools=[],
+                    max_tokens=batch_max_tokens,
+                    timeout_s=options.request_timeout_s,
+                    on_request=attempt,
+                    response_format={"type": "json_object"},
+                    temperature=0,
+                )
+                response_received = True
+                choices = doc.get("choices") if isinstance(doc, dict) else None
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    raise TranslationError("invalid_translation", reason="bad_choices")
+                if choices[0].get("finish_reason") not in ("stop", None):
+                    raise TranslationError("output_truncated")
+                output = OmlxLlmProvider._extract_content(doc)
+                usage = doc.get("usage") if isinstance(doc, dict) else None
+                raw_prompt = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+                comp_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+                details = (
+                    usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+                )
+                raw_reasoning = (
+                    details.get("reasoning_tokens") if isinstance(details, dict) else None
+                )
+                reasoning_tokens = (
+                    raw_reasoning
+                    if isinstance(raw_reasoning, int)
+                    and not isinstance(raw_reasoning, bool)
+                    and raw_reasoning >= 0
+                    else 0
+                )
+                if (
+                    isinstance(comp_tokens, int)
+                    and not isinstance(comp_tokens, bool)
+                    and comp_tokens > 0
+                ):
+                    batch_tokens = max(comp_tokens, reasoning_tokens)
+                elif provider.wire == "reasoning":
+                    batch_tokens = batch_max_tokens
+                else:
+                    batch_tokens = max(len(output.encode()), reasoning_tokens, 1)
+                with state_lock:
+                    reserved_output_tokens -= output_reserved
+                    output_reserved = 0
+                    used_output_tokens += batch_tokens
+                    if (
+                        isinstance(raw_prompt, int)
+                        and not isinstance(raw_prompt, bool)
+                        and raw_prompt > input_reserved
+                    ):
+                        used_input += raw_prompt - input_reserved
+                    accounted = True
+                    if used_input > options.run_input_tokens:
+                        raise TranslationError("input_limit")
+                    if used_output_tokens > options.run_output_tokens:
+                        raise TranslationError("output_limit")
+                    output_bytes += len(output.encode())
+                    if output_bytes > MAX_BYTES:
+                        raise TranslationError("output_limit")
             else:
-                batch_tokens = max(len(output.encode()), reasoning_tokens, 1)
-            used_output_tokens += batch_tokens
-            if used_output_tokens > options.run_output_tokens:
-                raise TranslationError("output_limit")
-            output_bytes += len(output.encode())
-            if output_bytes > MAX_BYTES:
-                raise TranslationError("output_limit")
-        else:
-            attempt()
-            output = provider.complete(system, user, timeout_s=options.request_timeout_s)
-            output_bytes += len(output.encode())
-            if output_bytes > min(MAX_BYTES, options.run_output_tokens):
-                raise TranslationError("output_limit")
-        return _json_object(output)
+                attempt()
+                output = provider.complete(system, user, timeout_s=options.request_timeout_s)
+                response_received = True
+                with state_lock:
+                    accounted = True
+                    output_bytes += len(output.encode())
+                    if output_bytes > min(MAX_BYTES, options.run_output_tokens):
+                        raise TranslationError("output_limit")
+            return _json_object(output)
+        except BaseException:
+            with state_lock:
+                if output_reserved > 0:
+                    reserved_output_tokens -= output_reserved
+                    if billed or response_received:
+                        # Billing may have occurred with unknown usage: keep conservative charge.
+                        used_output_tokens += output_reserved
+                    output_reserved = 0
+                if not accounted and input_reserved > 0 and not (billed or response_received):
+                    used_input -= input_reserved
+                    input_reserved = 0
+            raise
+
+    def _run_batch(batch_index: int, value: dict) -> tuple[int, dict, dict, dict]:
+        nonlocal completed_batches, first_error
+        try:
+            with state_lock:
+                if abort_event.is_set():
+                    raise TranslationError("interrupted")
+            with permission_scope(snapshot):
+                batch = value["待翻译"]
+                answer = call(SYSTEM, value, options.answer_max_tokens)
+                if set(answer) != set(batch):
+                    raise TranslationError("invalid_translation", reason="key_mismatch")
+                local_translated: dict[str, str] = {}
+                local_clean_prose: dict[str, str] = {}
+                local_clean_stripped: dict[str, str] = {}
+                for key, item in answer.items():
+                    if key in part_orig_prose:
+                        restored, clean_p, clean_s = _restore_with_prose(
+                            source_units[key],
+                            item,
+                            replacements[key],
+                            orig_prose=part_orig_prose[key],
+                            orig_stripped=part_orig_stripped[key],
+                            fence_tokens=part_fence_tokens[key],
+                            orig_protected=units[key],
+                        )
+                        local_translated[key] = restored
+                        local_clean_prose[key] = clean_p
+                        local_clean_stripped[key] = clean_s
+                    else:
+                        restored, clean_s = _restore_plain(
+                            source_units[key],
+                            item,
+                            replacements[key],
+                            orig_stripped=part_orig_stripped[key],
+                        )
+                        local_translated[key] = restored
+                        local_clean_stripped[key] = clean_s
+        except BaseException as exc:
+            with state_lock:
+                abort_event.set()
+                if first_error is None:
+                    first_error = exc
+            raise
+        if on_progress is not None:
+            with state_lock:
+                completed_batches += 1
+                done_now = completed_batches
+            on_progress(
+                {
+                    "completed": done_now,
+                    "total": total_batches,
+                    "percent": int(done_now * 100 / total_batches) if total_batches else 100,
+                }
+            )
+        return batch_index, local_translated, local_clean_prose, local_clean_stripped
 
     part_clean_prose: dict[str, str] = {}
     part_clean_stripped: dict[str, str] = {}
     total_batches = len(inputs)
     if on_progress is not None:
         on_progress({"completed": 0, "total": total_batches, "percent": 0})
-    with permission_scope(snapshot):
-        for batch_index, value in enumerate(inputs, start=1):
-            batch = value["待翻译"]
-            answer = call(SYSTEM, value, options.answer_max_tokens)
-            if set(answer) != set(batch):
-                raise TranslationError("invalid_translation", reason="key_mismatch")
-            for key, item in answer.items():
-                if key in part_orig_prose:
-                    restored, clean_p, clean_s = _restore_with_prose(
-                        source_units[key],
-                        item,
-                        replacements[key],
-                        orig_prose=part_orig_prose[key],
-                        orig_stripped=part_orig_stripped[key],
-                        fence_tokens=part_fence_tokens[key],
-                        orig_protected=units[key],
-                    )
-                    translated[key] = restored
-                    part_clean_prose[key] = clean_p
-                    part_clean_stripped[key] = clean_s
+    batch_results: dict[int, tuple[dict, dict, dict]] = {}
+    if total_batches <= 1:
+        for batch_index, value in enumerate(inputs):
+            idx, loc_t, loc_p, loc_s = _run_batch(batch_index, value)
+            batch_results[idx] = (loc_t, loc_p, loc_s)
+    else:
+        max_workers = min(4, total_batches)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(_run_batch, batch_index, value): batch_index
+                for batch_index, value in enumerate(inputs)
+            }
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+                try:
+                    idx, loc_t, loc_p, loc_s = future.result()
+                except BaseException as exc:
+                    with state_lock:
+                        abort_event.set()
+                        if first_error is None:
+                            first_error = exc
+                    for other in futures:
+                        if other is not future:
+                            other.cancel()
                 else:
-                    restored, clean_s = _restore_plain(
-                        source_units[key],
-                        item,
-                        replacements[key],
-                        orig_stripped=part_orig_stripped[key],
-                    )
-                    translated[key] = restored
-                    part_clean_stripped[key] = clean_s
-            if on_progress is not None:
-                on_progress(
-                    {
-                        "completed": batch_index,
-                        "total": total_batches,
-                        "percent": int(batch_index * 100 / total_batches) if total_batches else 100,
-                    }
-                )
+                    batch_results[idx] = (loc_t, loc_p, loc_s)
+        if first_error is not None:
+            raise first_error
+    for batch_index in range(total_batches):
+        loc_t, loc_p, loc_s = batch_results[batch_index]
+        translated.update(loc_t)
+        part_clean_prose.update(loc_p)
+        part_clean_stripped.update(loc_s)
     translated = {
         key: _validate_restored(
             raw_units[key],

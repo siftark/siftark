@@ -58,3 +58,35 @@ def test_init_db_equivalent_to_connect_then_migrate(db_path):
         assert current_version(conn2) == LATEST
     finally:
         conn2.close()
+
+
+def test_connect_and_reading_index_pragmas_and_sqlite_vec(db_path):
+    import sqlite_vec
+
+    from siftark.service.backup import WriteCoordinator
+    from siftark.service.reading_index import ReadingIndex
+
+    conn = init_db(db_path)
+    try:
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2  # MEMORY
+        assert conn.execute("PRAGMA cache_size").fetchone()[0] == -4096
+        assert conn.execute("PRAGMA mmap_size").fetchone()[0] == 0
+        assert conn._siftark_persistent_ro is False
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        assert conn.execute("SELECT vec_version()").fetchone()[0]
+    finally:
+        conn.close()
+
+    ri = ReadingIndex(db_path, WriteCoordinator())
+    try:
+        with ri.snapshot() as (ro_conn, _pool):
+            assert ro_conn._siftark_persistent_ro is True
+            assert ro_conn.execute("PRAGMA temp_store").fetchone()[0] == 2  # MEMORY
+            assert ro_conn.execute("PRAGMA cache_size").fetchone()[0] == -16384
+            assert ro_conn.execute("PRAGMA mmap_size").fetchone()[0] == 134217728
+    finally:
+        ri.close()
+    assert ri._db is None

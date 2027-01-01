@@ -470,3 +470,29 @@ class TestImageRegressions:
         )
         assert [o.status for o in outcomes] == ["saved"]
         assert f"![upper]({outcomes[0].path})" in new_md
+
+    def test_parallel_fetch_preserves_document_order(self, writer, public_guard):
+        import threading
+
+        urls = [f"https://cdn.example.com/img/p{i}.png" for i in range(4)]
+        bodies = {url: _make_image("PNG", (i * 40, 80, 160)) for i, url in enumerate(urls)}
+        barrier = threading.Barrier(len(urls), timeout=3.0)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            barrier.wait()  # proves all 4 requests execute concurrently
+            url = str(request.url)
+            return httpx.Response(200, content=bodies[url], headers={"Content-Type": "image/png"})
+
+        md = "\n\n".join(f"![img{i}]({u})" for i, u in enumerate(urls))
+        new_md, outcomes = localize_images(
+            md,
+            PAGE_URL,
+            writer=writer,
+            guard=public_guard,
+            transport=httpx.MockTransport(handler),
+        )
+        assert [o.source_url for o in outcomes] == urls
+        assert [o.ordinal for o in outcomes] == [1, 2, 3, 4]
+        assert all(o.status == "saved" and o.path for o in outcomes)
+        for i, outcome in enumerate(outcomes):
+            assert f"![img{i}]({outcome.path})" in new_md

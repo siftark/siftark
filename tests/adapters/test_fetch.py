@@ -193,18 +193,28 @@ class TestFetchRegressions:
         )
         assert "中文标题" in page.html and "正文内容" in page.html
 
-    def test_accept_encoding_identity_and_bounded_gzip_bomb(self, public_guard):
-        """SEC-BUG-04: send Accept-Encoding: identity and cap gzip inflation."""
+    def test_accept_encoding_gzip_and_bounded_gzip_bomb(self, public_guard):
+        """HTML fetches allow gzip only with strict streaming decompressed byte-cap enforcement."""
         import gzip
 
         seen_enc: list[str | None] = []
-        bomb = gzip.compress(b"A" * (2 * 1024 * 1024))
+        bomb = gzip.compress(b"A" * (10 * 1024 * 1024))
+        assert len(bomb) < 32 * 1024  # genuine high-ratio gzip bomb
+
+        class _ChunkedRaw(httpx.SyncByteStream):
+            def __init__(self, data: bytes, chunk_size: int = 256) -> None:
+                self._data = data
+                self._chunk_size = chunk_size
+
+            def __iter__(self):
+                for idx in range(0, len(self._data), self._chunk_size):
+                    yield self._data[idx : idx + self._chunk_size]
 
         def handler(req: httpx.Request) -> httpx.Response:
             seen_enc.append(req.headers.get("accept-encoding"))
             return httpx.Response(
                 200,
-                stream=httpx.ByteStream(bomb),
+                stream=_ChunkedRaw(bomb),
                 headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
             )
 
@@ -214,10 +224,47 @@ class TestFetchRegressions:
             transport=httpx.MockTransport(handler),
             max_article_bytes=1024,
         )
-        assert seen_enc == ["identity"]
+        assert seen_enc == ["gzip, identity"]
         assert page.truncated is True
         assert page.body_bytes == 1024
         assert len(page.html) == 1024
+
+    def test_multi_member_gzip_and_truncated_gzip_rejected(self, public_guard):
+        import gzip
+
+        multi = gzip.compress(b"<html><body><p>first ") + gzip.compress(b"second</p></body></html>")
+
+        def multi_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(multi),
+                headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+            )
+
+        page = fetch_page(
+            PAGE_URL,
+            guard=public_guard,
+            transport=httpx.MockTransport(multi_handler),
+        )
+        assert page.truncated is False
+        assert page.html == "<html><body><p>first second</p></body></html>"
+
+        truncated = gzip.compress(b"<html><body><p>complete body</p></body></html>")[:-6]
+
+        def trunc_handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(truncated),
+                headers={"Content-Type": "text/html", "Content-Encoding": "gzip"},
+            )
+
+        with pytest.raises(FetchError) as ei:
+            fetch_page(
+                PAGE_URL,
+                guard=public_guard,
+                transport=httpx.MockTransport(trunc_handler),
+            )
+        assert ei.value.category == "network_error"
 
     def test_record_fetch_error_distinguishes_401_and_403(self, db, submit_web):
         """ADAPT-BUG-16: 401 -> needs_login, 403 -> needs_client (not upstream_gone)."""

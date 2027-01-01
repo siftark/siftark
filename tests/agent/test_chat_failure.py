@@ -42,7 +42,9 @@ def test_real_sdk_failure_keeps_reason_counts_and_no_unverified_answer(
 ):
     service = ClipService(LibraryConfig(library_root=tmp_path / "library"))
     with service.catalog_connection() as conn:
-        seed(conn, "r", texts=["资料建议保持谨慎。"])
+        ids = seed(conn, "r", texts=["资料建议保持谨慎。", "工具需经人确认。"])
+        conn.execute("UPDATE documents SET start_ms=120000,end_ms=121000 WHERE doc_id=?", (ids[1],))
+        conn.commit()
     seen = []
     stages = []
 
@@ -89,10 +91,10 @@ def test_real_sdk_failure_keeps_reason_counts_and_no_unverified_answer(
             assert payload["max_tokens"] == 8 * 1024
             name = next(t["function"]["name"] for t in payload["tools"]
                         if t["function"]["name"] == "final_result")
-            text = "资料建议保持谨慎。[来源1]"
+            text = "资料建议保持谨慎，工具需经人确认。[来源1][来源2]"
             if case == "hard_rejected" or (case == "limit_no_ninth_http"
                                            and sum(bool(p.get("tools")) for p in seen) <= 2):
-                text = "资料规定 1990 年工具必须启动。[来源1]"
+                text = "资料规定 1990 年工具必须启动。[来源1][来源2]"
             message = {"content": None, "tool_calls": [{
                 "id": "draft", "type": "function", "function": {
                     "name": name, "arguments": json.dumps({
@@ -227,7 +229,11 @@ def test_format_failure_after_correctable_evidence_is_not_semantic_rejection(
 def test_second_review_correction_completes_inside_same_bounded_run(
     agent_conn, tmp_path, policy
 ):
-    seed(agent_conn, "r", texts=["资料建议保持谨慎。"])
+    seed(agent_conn, "r", texts=["资料建议保持谨慎。", "工具需经人确认。"])
+    agent_conn.execute(
+        "UPDATE documents SET start_ms=120000,end_ms=121000 WHERE ord=1"
+    )
+    agent_conn.commit()
     drafts, reviews = 0, 0
 
     async def scripted(messages, info):
@@ -242,7 +248,7 @@ def test_second_review_correction_completes_inside_same_bounded_run(
             feedback = str(messages[-1])
             assert "不能机械照抄" in feedback and "全部真实依据" in feedback
         return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {
-            "answer_md": "资料建议保持谨慎。[来源1]",
+            "answer_md": "资料建议保持谨慎，工具需经人确认。[来源1][来源2]",
         })])
 
     result = run_agent(

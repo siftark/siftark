@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import posixpath
 import socket
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -89,7 +90,7 @@ class SafeMediaResult:
 
 
 class ByteBudget:
-    """Shared received-byte counter across a single clip or article fetch."""
+    """Received-byte counter across a single clip or article fetch."""
 
     __slots__ = ("used", "limit")
 
@@ -102,6 +103,58 @@ class ByteBudget:
 
     def charge(self, amount: int) -> None:
         self.used += amount
+
+    def try_charge(self, amount: int) -> bool:
+        """Atomically charge ``amount`` iff total stays within ``limit``."""
+        if amount < 0:
+            raise ValueError("charge amount must be non-negative")
+        if self.used + amount > self.limit:
+            return False
+        self.used += amount
+        return True
+
+    def reserve(self, amount: int) -> bool:
+        """Alias for atomic reservation against ``limit``."""
+        return self.try_charge(amount)
+
+    def release(self, amount: int) -> None:
+        """Release previously reserved bytes (clamped at 0)."""
+        if amount < 0:
+            raise ValueError("release amount must be non-negative")
+        self.used = max(0, self.used - amount)
+
+
+class SharedByteBudget(ByteBudget):
+    """Thread-safe shared received-byte budget across concurrent media downloads."""
+
+    __slots__ = ("_lock",)
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(limit)
+        self._lock = threading.Lock()
+
+    def remaining(self) -> int:
+        with self._lock:
+            return self.limit - self.used
+
+    def charge(self, amount: int) -> None:
+        with self._lock:
+            self.used += amount
+
+    def try_charge(self, amount: int) -> bool:
+        if amount < 0:
+            raise ValueError("charge amount must be non-negative")
+        with self._lock:
+            if self.used + amount > self.limit:
+                return False
+            self.used += amount
+            return True
+
+    def release(self, amount: int) -> None:
+        if amount < 0:
+            raise ValueError("release amount must be non-negative")
+        with self._lock:
+            self.used = max(0, self.used - amount)
 
 
 def _normalize_mime(raw: str) -> str:
@@ -323,26 +376,31 @@ def _fetch_stream(
             ctype = _normalize_mime(response.headers.get("content-type", ""))
             if ctype not in policy.allowed_mime:
                 return None, None, "not_image"
-            limit = min(per_limit, budget.remaining())
-            if limit <= 0:
+            if budget.remaining() <= 0:
                 return None, None, "budget_exceeded"
+            single_cap = min(per_limit, budget.limit)
             declared_raw = response.headers.get("content-length")
             if declared_raw:
                 try:
-                    if int(declared_raw.split(",")[0].strip()) > limit:
-                        return None, None, "too_large"
+                    declared_len = int(declared_raw.split(",")[0].strip())
                 except ValueError:
-                    pass
+                    declared_len = None
+                if declared_len is not None:
+                    if declared_len > single_cap:
+                        return None, None, "too_large"
+                    if declared_len > budget.remaining():
+                        return None, None, "budget_exceeded"
             buf = bytearray()
-            # Content-Encoding is already restricted to ""/"identity"; chunk_size=None
-            # yields every raw network chunk immediately so the total deadline is checked
-            # without buffering up to 64 KiB on slow trickle responses.
+            # Content-Encoding is already restricted to ""/"identity"; each chunk
+            # is atomically charged against SharedByteBudget before buffering so
+            # concurrent workers can never exceed the aggregate cap by even 1 byte.
             for chunk in response.iter_bytes():
-                budget.charge(len(chunk))
                 if time.monotonic() >= deadline:
                     return None, None, "budget_exceeded"
-                if len(buf) + len(chunk) > limit:
+                if len(buf) + len(chunk) > single_cap:
                     return None, None, "too_large"
+                if not budget.try_charge(len(chunk)):
+                    return None, None, "budget_exceeded"
                 buf += chunk
             if not buf:
                 return None, None, "empty_body"
@@ -359,11 +417,15 @@ class SafeMediaSession:
         policy: MediaPolicy,
         *,
         transport: httpx.BaseTransport | None = None,
+        budget: ByteBudget | None = None,
+        deadline: float | None = None,
     ) -> None:
         self._guard = guard
         self._policy = policy
-        self._deadline = time.monotonic() + policy.total_budget
-        self._budget = ByteBudget(policy.max_total_bytes)
+        self._deadline = time.monotonic() + policy.total_budget if deadline is None else deadline
+        self._budget = (
+            budget if budget is not None else SharedByteBudget(policy.max_total_bytes)
+        )
         self._transport = (
             transport
             if transport is not None

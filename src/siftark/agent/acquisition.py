@@ -10,7 +10,7 @@ import asyncio
 import os
 import socket
 import threading
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from typing import Literal
 
@@ -31,8 +31,29 @@ class AcquisitionStopped(RuntimeError):
     """A cancelled/failed bound task cannot perform further work."""
 
 
-_ACTIVE_CHECKS: set[str] = set()
+_ACTIVE_CHECKS: dict[str, int] = {}
 _ACTIVE_LOCK = threading.Lock()
+
+
+@contextmanager
+def hold_active_check(job_id: str):
+    """Mark ``job_id`` active in this process across fetch, inspection, and finalize."""
+    with _ACTIVE_LOCK:
+        _ACTIVE_CHECKS[job_id] = _ACTIVE_CHECKS.get(job_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_LOCK:
+            remaining = _ACTIVE_CHECKS.get(job_id, 0) - 1
+            if remaining <= 0:
+                _ACTIVE_CHECKS.pop(job_id, None)
+            else:
+                _ACTIVE_CHECKS[job_id] = remaining
+
+
+def _is_active_check(job_id: str) -> bool:
+    with _ACTIVE_LOCK:
+        return _ACTIVE_CHECKS.get(job_id, 0) > 0
 
 
 class AcquisitionTools:
@@ -141,11 +162,18 @@ class AcquisitionTools:
 
 
 def acquire_with_agent(
-    service, conn, fetch, *, resource_id, job_id, platform, provider, model=None
+    service,
+    conn,
+    fetch,
+    *,
+    resource_id,
+    job_id,
+    platform,
+    provider,
+    model=None,
+    expected_key: str | None = None,
 ):
-    with _ACTIVE_LOCK:
-        _ACTIVE_CHECKS.add(job_id)
-    try:
+    with hold_active_check(job_id):
         return _acquire_with_agent(
             service,
             conn,
@@ -155,23 +183,34 @@ def acquire_with_agent(
             platform=platform,
             provider=provider,
             model=model,
+            expected_key=expected_key,
         )
-    finally:
-        with _ACTIVE_LOCK:
-            _ACTIVE_CHECKS.discard(job_id)
 
 
 def _acquire_with_agent(
-    service, conn, fetch, *, resource_id, job_id, platform, provider, model=None
+    service,
+    conn,
+    fetch,
+    *,
+    resource_id,
+    job_id,
+    platform,
+    provider,
+    model=None,
+    expected_key: str | None = None,
 ):
     options = options_for(service.policy)
     toolkit = AcquisitionTools(service, conn, fetch, resource_id, job_id)
     toolkit.check_active()
-    conn.execute(
-        "UPDATE jobs SET idempotency_key=? WHERE job_id=?",
-        (f"acquisition-pending:{socket.gethostname()}:{os.getpid()}:{job_id}", job_id),
-    )
-    conn.commit()
+    if expected_key is None:
+        owned_key = f"acquisition-pending:{socket.gethostname()}:{os.getpid()}:{job_id}"
+        conn.execute(
+            "UPDATE jobs SET idempotency_key=? WHERE job_id=?",
+            (owned_key, job_id),
+        )
+        conn.commit()
+    else:
+        owned_key = expected_key
     calls = 0
     budget = min(3, options.max_model_calls)
     service.bind_llm_usage(provider, purpose="acquisition", job_id=job_id)
@@ -250,13 +289,12 @@ def _acquire_with_agent(
         # Keep the conservative model verdict even if the later atomic queue
         # transaction fails. Recovery must never promote a known gap to ready.
         conn.execute(
-            "UPDATE jobs SET idempotency_key=idempotency_key || ':partial' "
-            "WHERE job_id=? AND idempotency_key LIKE 'acquisition-pending:%'",
-            (job_id,),
+            "UPDATE jobs SET idempotency_key=? WHERE job_id=? AND idempotency_key=?",
+            (f"{owned_key}:partial", job_id, owned_key),
         )
         conn.commit()
     result = replace(result, acquisition_ready=bool(status.get("ready")))
-    finish_acquisition(service, conn, resource_id, job_id, status)
+    finish_acquisition(service, conn, resource_id, job_id, status, expected_key=owned_key)
     if not agent_completed:
         result = replace(
             result, next_action=result.next_action + " 获取助手未完成检查，已保留实际获取结果。"
@@ -268,51 +306,70 @@ def _acquire_with_agent(
     return result
 
 
-def finish_acquisition(service, conn, resource_id, job_id, status):
+def finish_acquisition(
+    service,
+    conn,
+    resource_id,
+    job_id,
+    status,
+    *,
+    expected_key: str | None = None,
+    require_inactive: bool = False,
+) -> bool:
     """Atomically queue first stages and close the durable inspection marker."""
     from siftark.service.stages import register_stage_jobs
 
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if require_inactive and _is_active_check(job_id):
+            conn.rollback()
+            return False
         row = conn.execute(
             "SELECT state,capture_id,idempotency_key FROM jobs WHERE job_id=? AND resource_id=?",
             (job_id, resource_id),
         ).fetchone()
-        if row and (row[2] or "").startswith("acquisition-pending:"):
-            if row[2].endswith(":partial"):
-                status = dict(status, ready=False)
-            if row[0] == "completed" and row[1]:
-                if not status.get("ready") and status.get("type") != "file":
-                    from siftark.service.quality_check import (
-                        QualityInput,
-                        evaluate_capture_quality,
-                    )
-
-                    evaluate_capture_quality(
-                        conn,
-                        QualityInput(
-                            capture_id=row[1],
-                            fetch_state="partial",
-                            document_count=status.get("blocks", 0),
-                            baseline_missing=["acquisition_incomplete"],
-                            method="acquisition-tools-v1",
-                        ),
-                    )
-                register_stage_jobs(
-                    conn,
-                    resource_id,
-                    row[1],
-                    kinds=("summarize", "index") if status.get("ready") else ("index",),
+        current_key = (row[2] or "") if row else ""
+        key_matches = current_key.startswith("acquisition-pending:") and (
+            expected_key is None or current_key in (expected_key, f"{expected_key}:partial")
+        )
+        if not (row and key_matches):
+            conn.rollback()
+            return False
+        if current_key.endswith(":partial"):
+            status = dict(status, ready=False)
+        if row[0] == "completed" and row[1]:
+            if not status.get("ready") and status.get("type") != "file":
+                from siftark.service.quality_check import (
+                    QualityInput,
+                    evaluate_capture_quality,
                 )
-                if status.get("ready"):
-                    from siftark.service.translation import request
 
-                    request(conn, service.cfg.library_root, row[1])
-            conn.execute(
-                "UPDATE jobs SET idempotency_key=? WHERE job_id=?",
-                ("acquisition-checked:" + job_id, job_id),
+                evaluate_capture_quality(
+                    conn,
+                    QualityInput(
+                        capture_id=row[1],
+                        fetch_state="partial",
+                        document_count=status.get("blocks", 0),
+                        baseline_missing=["acquisition_incomplete"],
+                        method="acquisition-tools-v1",
+                    ),
+                )
+            register_stage_jobs(
+                conn,
+                resource_id,
+                row[1],
+                kinds=("summarize", "index") if status.get("ready") else ("index",),
             )
+            if status.get("ready"):
+                from siftark.service.translation import request
+
+                request(conn, service.cfg.library_root, row[1])
+        conn.execute(
+            "UPDATE jobs SET idempotency_key=? WHERE job_id=? AND idempotency_key=?",
+            ("acquisition-checked:" + job_id, job_id, current_key),
+        )
         conn.commit()
+        return True
     except BaseException:
         conn.rollback()
         raise
@@ -331,9 +388,7 @@ def recover_acquisition_checks(service, conn):
             continue
         try:
             os.kill(int(pid), 0)
-            with _ACTIVE_LOCK:
-                active_here = row[0] in _ACTIVE_CHECKS
-            if int(pid) != os.getpid() or active_here:
+            if int(pid) != os.getpid() or _is_active_check(row[0]):
                 continue
         except ProcessLookupError:
             pass
@@ -347,6 +402,14 @@ def recover_acquisition_checks(service, conn):
             status = toolkit.inspect()
         if row[2].endswith(":partial"):
             status["ready"] = False
-        finish_acquisition(service, conn, row[1], row[0], status)
-        recovered += 1
+        if finish_acquisition(
+            service,
+            conn,
+            row[1],
+            row[0],
+            status,
+            expected_key=row[2],
+            require_inactive=True,
+        ):
+            recovered += 1
     return recovered

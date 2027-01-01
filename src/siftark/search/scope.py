@@ -38,6 +38,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
+import threading
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -199,8 +203,8 @@ _CURRENT_DERIVATION_SQL = (
 
 #: selected capture = 资源最新**有检索单元**的 capture（与 keyword 引擎
 #: 既有 _CURRENT_VERSION_SQL 同一判据，别名 d2/c2 不与外层冲突）
-_SELECTED_CAPTURE_SQL = (
-    " AND d.capture_id IN (SELECT capture_id FROM ("
+_SELECTED_CAPTURE_IDS_SQL = (
+    "SELECT capture_id FROM ("
     " SELECT c2.capture_id, ROW_NUMBER() OVER (PARTITION BY c2.resource_id"
     " ORDER BY c2.captured_at DESC, c2.capture_id DESC) AS selected_rank"
     " FROM captures c2 WHERE c2.coverage_mode IS NOT 'image_content'"
@@ -208,8 +212,117 @@ _SELECTED_CAPTURE_SQL = (
     " SELECT d2.capture_id FROM documents d2 WHERE TRIM(d2.text) <> ''"
     " AND (d2.derivation_id IS NULL OR d2.derivation_id IN ("
     " SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1))"
-    ")) WHERE selected_rank = 1)"
+    ")) WHERE selected_rank = 1"
 )
+_SELECTED_CAPTURE_IDS_LEGACY_SQL = (
+    "SELECT capture_id FROM ("
+    " SELECT c2.capture_id, ROW_NUMBER() OVER (PARTITION BY c2.resource_id"
+    " ORDER BY c2.captured_at DESC, c2.capture_id DESC) AS selected_rank"
+    " FROM captures c2 WHERE c2.coverage_mode IS NOT 'image_content'"
+    " AND c2.capture_id IN ("
+    " SELECT d2.capture_id FROM documents d2 WHERE TRIM(d2.text) <> '')"
+    ") WHERE selected_rank = 1"
+)
+_SELECTED_CAPTURE_SQL = f" AND d.capture_id IN ({_SELECTED_CAPTURE_IDS_SQL})"
+_SELECTED_CAPTURE_JSON_SQL = " AND d.capture_id IN (SELECT value FROM json_each(?))"
+
+_SELECTED_CAPTURE_CACHE_LOCK = threading.Lock()
+_SELECTED_CAPTURE_CACHE: weakref.WeakKeyDictionary[
+    sqlite3.Connection,
+    dict[bool, tuple[tuple[object, ...], str, frozenset[str]]],
+] = weakref.WeakKeyDictionary()
+
+
+def _db_identity(conn: sqlite3.Connection) -> tuple[object, ...]:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            db_file = row[2]
+            if not db_file:
+                return ("memory",)
+            try:
+                st = os.stat(db_file)
+            except OSError:
+                return ("path", db_file)
+            return ("file", st.st_dev, st.st_ino)
+    return ("unknown",)
+
+
+def selected_capture_ids(
+    conn: sqlite3.Connection,
+    *,
+    include_derived_sets: bool = True,
+) -> tuple[str, frozenset[str]]:
+    """Return ``(ids_json, ids_frozenset)`` of selected capture IDs, cached per connection state.
+
+    Uses ``WeakKeyDictionary`` keyed by connection object (auto-evicted on GC,
+    immune to ``id()`` reuse and per-connection ``PRAGMA data_version`` scopes)
+    plus ``(db_identity, data_version, schema_version, total_changes)``.
+    Uncommitted transactions bypass the cache so rollbacks cannot leave stale data.
+    """
+    sql = _SELECTED_CAPTURE_IDS_SQL if include_derived_sets else _SELECTED_CAPTURE_IDS_LEGACY_SQL
+    if conn.in_transaction:
+        ids = [str(row[0]) for row in conn.execute(sql)]
+        return json.dumps(ids, separators=(",", ":")), frozenset(ids)
+    try:
+        weakref.ref(conn)
+    except TypeError:
+        ids = [str(row[0]) for row in conn.execute(sql)]
+        return json.dumps(ids, separators=(",", ":")), frozenset(ids)
+    data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
+    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    cache_key = (
+        _db_identity(conn),
+        data_version,
+        schema_version,
+        conn.total_changes,
+    )
+    with _SELECTED_CAPTURE_CACHE_LOCK:
+        per_conn = _SELECTED_CAPTURE_CACHE.get(conn)
+        cached = per_conn.get(include_derived_sets) if per_conn is not None else None
+    if cached is not None and cached[0] == cache_key:
+        return cached[1], cached[2]
+    ids = [str(row[0]) for row in conn.execute(sql)]
+    payload = json.dumps(ids, separators=(",", ":"))
+    id_set = frozenset(ids)
+    with _SELECTED_CAPTURE_CACHE_LOCK:
+        per_conn = _SELECTED_CAPTURE_CACHE.get(conn)
+        if per_conn is None:
+            per_conn = {}
+            _SELECTED_CAPTURE_CACHE[conn] = per_conn
+        per_conn[include_derived_sets] = (cache_key, payload, id_set)
+    return payload, id_set
+
+
+def selected_capture_ids_json(
+    conn: sqlite3.Connection,
+    *,
+    include_derived_sets: bool = True,
+) -> str:
+    """Return JSON array of selected capture IDs, cached per connection state."""
+    return selected_capture_ids(conn, include_derived_sets=include_derived_sets)[0]
+
+
+def resolve_selected_capture_filter(
+    conn: sqlite3.Connection,
+    docs_where: str,
+    params: Sequence[str],
+    *,
+    selected_json: str | None = None,
+    include_derived_sets: bool = True,
+) -> tuple[str, list[str], str | None]:
+    """Replace ``_SELECTED_CAPTURE_SQL`` with cached ``json_each(?)`` in ``docs_where``."""
+    out_params = list(params)
+    if _SELECTED_CAPTURE_SQL not in docs_where:
+        return docs_where, out_params, selected_json
+    idx = docs_where.index(_SELECTED_CAPTURE_SQL)
+    param_pos = docs_where.count("?", 0, idx)
+    if selected_json is None:
+        selected_json = selected_capture_ids_json(
+            conn, include_derived_sets=include_derived_sets
+        )
+    out_where = docs_where.replace(_SELECTED_CAPTURE_SQL, _SELECTED_CAPTURE_JSON_SQL, 1)
+    out_params.insert(param_pos, selected_json)
+    return out_where, out_params, selected_json
 
 #: 显式 capture（docs 直限 d.capture_id；resources 经 captures 反查资源）
 _CAPTURE_DOCS_SQL = " AND d.capture_id = ?"

@@ -331,27 +331,37 @@ def test_x_media_downloader_enforces_anonymous_allowlist_cookies_and_redirects(c
 
 
 def test_pinned_public_backend_blocks_dns_rebinding_and_connects_by_ip(cfg, monkeypatch):
+    from siftark.policy import network as net_mod
+
     policy = load_policy(cfg.policy_path)
-    answers = iter([["93.184.216.34"], ["127.0.0.1"]])
-    guard = NetworkGuard(policy, resolver=lambda _host: next(answers))
-    connected_hosts: list[tuple[str, int]] = []
+    with monkeypatch.context() as mp:
+        clock = [100.0]
+        mp.setattr(net_mod.time, "monotonic", lambda: clock[0])
+        answers = iter([["93.184.216.34"], ["127.0.0.1"]])
+        guard = NetworkGuard(policy, resolver=lambda _host: next(answers))
+        connected_hosts: list[tuple[str, int]] = []
 
-    def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
-        connected_hosts.append((host, port))
-        return object()
+        def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+            connected_hosts.append((host, port))
+            return object()
 
-    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect)
-    backend = _PinnedPublicBackend(guard)
-    backend.connect_tcp("pbs.twimg.com", 443)
-    assert connected_hosts == [("93.184.216.34", 443)]
-    with pytest.raises(NetworkForbidden):
+        mp.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect)
+        backend = _PinnedPublicBackend(guard)
         backend.connect_tcp("pbs.twimg.com", 443)
-    with pytest.raises(NetworkForbidden):
-        backend.connect_tcp("evil.example", 443)
-    with pytest.raises(NetworkForbidden):
-        backend.connect_tcp("pbs.twimg.com", 8443)
-    with pytest.raises(NetworkForbidden):
-        backend.connect_unix_socket("/tmp/test.sock")
+        # Within 15s TTL: stays pinned to verified public IP (never connects to rebound 127.0.0.1).
+        clock[0] += 10.0
+        backend.connect_tcp("pbs.twimg.com", 443)
+        assert connected_hosts == [("93.184.216.34", 443), ("93.184.216.34", 443)]
+        # Once TTL expires: re-resolution detects rebinding to 127.0.0.1 and rejects it.
+        clock[0] += 6.0
+        with pytest.raises(NetworkForbidden):
+            backend.connect_tcp("pbs.twimg.com", 443)
+        with pytest.raises(NetworkForbidden):
+            backend.connect_tcp("evil.example", 443)
+        with pytest.raises(NetworkForbidden):
+            backend.connect_tcp("pbs.twimg.com", 8443)
+        with pytest.raises(NetworkForbidden):
+            backend.connect_unix_socket("/tmp/test.sock")
 
     # CGNAT 100.64.0.0/10 and IPv4-mapped CGNAT must be rejected as non-global.
     for non_public in ("100.64.0.1", "::ffff:100.64.0.1", "192.0.2.1"):

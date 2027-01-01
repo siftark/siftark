@@ -37,10 +37,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -246,9 +248,13 @@ def sample_frames(
     输入定位快、单帧 JPEG 与 provider 契约一致），argv 为固定形状列表、
     无 shell；任一帧失败（非零退出/超时/空输出）raise FrameSampleError
     （工具链问题如实失败，不做部分帧静默跳过——部分失败是 OCR 层语义）。
+    多帧并行执行并按原始时间戳升序返回。
     """
-    frames: list[FrameSample] = []
-    for index, t_ms in enumerate(plan_frame_times_ms(duration_ms, strategy)):
+    times = plan_frame_times_ms(duration_ms, strategy)
+    if not times:
+        return []
+
+    def _capture_one(index: int, t_ms: int) -> FrameSample:
         dest = tmp_dir / f"frame-{index:04d}.jpg"
         argv = [
             ffmpeg_bin,
@@ -276,8 +282,20 @@ def sample_frames(
             raise FrameSampleError("empty_frame") from exc
         if not jpeg:
             raise FrameSampleError("empty_frame")
-        frames.append(FrameSample(t_ms=t_ms, jpeg=jpeg, sha256=hashlib.sha256(jpeg).hexdigest()))
-    return frames
+        return FrameSample(t_ms=t_ms, jpeg=jpeg, sha256=hashlib.sha256(jpeg).hexdigest())
+
+    if len(times) == 1:
+        return [_capture_one(0, times[0])]
+
+    max_workers = min(6, os.cpu_count() or 2, len(times))
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="siftark-frame") as pool:
+        futures = [pool.submit(_capture_one, idx, t_ms) for idx, t_ms in enumerate(times)]
+        try:
+            return [fut.result() for fut in futures]
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
 
 
 # ------------------------------------------------------------------ OCR

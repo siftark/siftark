@@ -25,6 +25,7 @@ from siftark.agent.failures import failure
 from siftark.agent.grounding import (
     INLINE_CITATIONS,
     draft_problems,
+    is_simple_review_draft,
     review_input,
     validation_detail,
     without_code,
@@ -307,6 +308,25 @@ _X_QUESTION_RE = re.compile(
 )
 
 
+_PARALLEL_SAFE_TOOL_FUNCS = frozenset(
+    {
+        AgentTools.list_resources,
+        AgentTools.search_library,
+        AgentTools.inspect_resource_state,
+        AgentTools.list_capabilities,
+        AgentTools.search_public_web,
+    }
+)
+
+
+def _is_parallel_safe_tool(function: Any, toolkit: AgentTools) -> bool:
+    """Allow concurrent execution strictly for pure read-only, side-effect-free tools."""
+    return (
+        getattr(function, "__self__", None) is toolkit
+        and getattr(function, "__func__", None) in _PARALLEL_SAFE_TOOL_FUNCS
+    )
+
+
 def _is_x_resource(platform: str | None, native_id: str | None) -> bool:
     if (platform or "").lower() in ("x", "twitter"):
         return True
@@ -392,6 +412,16 @@ async def _run(
             )
     if toolkit.calculation:
         tool_functions.append(toolkit.execute_command)
+    fast_reviewer = Agent(
+        model,
+        output_type=PromptedOutput(SemanticReview),
+        system_prompt=REVIEW_PROMPT,
+        model_settings={
+            "max_tokens": state.options.review_max_tokens,
+            "extra_body": {"thinking": {"type": "disabled"}},
+        },
+        retries=1,
+    )
     reviewer = Agent(
         model,
         # A text JSON review can use a separate reasoning setting without a tool
@@ -419,11 +449,12 @@ async def _run(
         total_tokens_limit=state.options.run_input_tokens + state.options.run_output_tokens,
     )
     reviews = 0
+    escalated_to_thinking = False
 
     async def check_evidence(answer: DraftAnswer) -> GuardrailResult:
         # The harness owns the retry and history. Only the original answer agent
         # gets tools. The verifier shares its run allowance but no message history.
-        nonlocal reviews
+        nonlocal reviews, escalated_to_thinking
         toolkit.check_cancelled()
         answer = DraftAnswer.model_validate(safe_object(answer.model_dump(), toolkit.library_root))
         problems = draft_problems(answer, toolkit, mode, question=question)
@@ -435,13 +466,51 @@ async def _run(
                 raise AgentError("evidence_unverified", "本轮余量不足以修正并核对回答。")
             raise _EvidenceRetry("请忠实修正草稿：" + "；".join(problems[:8]))
         reviews += 1
-        toolkit.progress("checking", "正在核对回答与原文", "正在核对主题、条件、数字和来源性质。")
-        report = await reviewer.run(
-            review_input(answer, toolkit, question=question, mode=mode),
-            usage=usage,
-            usage_limits=limits,
+        prompt_for_review = review_input(answer, toolkit, question=question, mode=mode)
+        use_fast_first = (
+            toolkit.review_thinking
+            and not escalated_to_thinking
+            and is_simple_review_draft(answer, toolkit, mode=mode)
+            and (state.options.max_model_calls - state.model_calls) >= 2
         )
-        verdict = report.output
+        if use_fast_first:
+            toolkit.progress(
+                "checking",
+                "正在核对回答与原文",
+                "正在快速核对主题、条件、数字和来源性质。",
+            )
+            fast_report = await fast_reviewer.run(
+                prompt_for_review,
+                usage=usage,
+                usage_limits=limits,
+            )
+            verdict = fast_report.output
+            if verdict.valid and not verdict.issues:
+                return GuardrailResult.replace(answer)
+            escalated_to_thinking = True
+            if state.model_calls >= state.options.max_model_calls:
+                raise UsageLimitExceeded("no request left to escalate review")
+            toolkit.progress(
+                "checking",
+                "正在深入核对回答与原文",
+                "初步核对发现需确认之处，正在进行深度复核。",
+            )
+            report = await reviewer.run(
+                prompt_for_review,
+                usage=usage,
+                usage_limits=limits,
+            )
+            verdict = report.output
+        else:
+            toolkit.progress(
+                "checking", "正在核对回答与原文", "正在核对主题、条件、数字和来源性质。"
+            )
+            report = await reviewer.run(
+                prompt_for_review,
+                usage=usage,
+                usage_limits=limits,
+            )
+            verdict = report.output
         if verdict.valid and not verdict.issues:
             return GuardrailResult.replace(answer)
         if reviews >= MAX_REVIEW_ROUNDS:
@@ -480,7 +549,14 @@ async def _run(
                 "reasoning_effort": toolkit.effort if toolkit.check_access else None,
             },
         },
-        tools=[Tool(function, takes_ctx=False, sequential=True) for function in tool_functions],
+        tools=[
+            Tool(
+                function,
+                takes_ctx=False,
+                sequential=not _is_parallel_safe_tool(function, toolkit),
+            )
+            for function in tool_functions
+        ],
     )
 
     old_conversation = _history(history_json, toolkit)

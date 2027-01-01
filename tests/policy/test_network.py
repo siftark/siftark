@@ -395,3 +395,76 @@ class TestAllowlistAndPinnedHelpers:
         big_stream = httpx.Response(200, stream=_Chunked())
         with pytest.raises(ResponseTooLarge):
             read_bounded_bytes(big_stream, 5, label="stream")
+
+    def test_pinned_backend_dns_cache_ttl_and_keepalive_default(self, monkeypatch):
+        import httpcore
+
+        from siftark.policy import network as net_mod
+        from siftark.policy.network import (
+            DNS_PIN_CACHE_TTL_S,
+            PinnedHttpTransport,
+            _PinnedHttpBackend,
+        )
+
+        assert DNS_PIN_CACHE_TTL_S == 15.0
+        clock = [50.0]
+        monkeypatch.setattr(net_mod.time, "monotonic", lambda: clock[0])
+        calls: list[str] = []
+        mode = ["public"]
+
+        def resolver(host: str) -> list[str]:
+            calls.append(host)
+            if mode[0] == "private":
+                return ["127.0.0.1"]
+            if mode[0] == "fail":
+                raise socket.gaierror("boom")
+            return [PUBLIC_IP]
+
+        connected: list[str] = []
+
+        def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+            connected.append(host)
+            if mode[0] == "conn_fail":
+                raise httpcore.ConnectError("down")
+            return object()
+
+        monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect)
+        guard = _guard(resolver=resolver)
+        transport = PinnedHttpTransport(guard)
+        assert transport._pool._max_keepalive_connections == 8
+        transport.close()
+
+        backend = _PinnedHttpBackend(guard, dns_cache_ttl=999.0)  # clamped to <= 15s
+        assert backend._dns_cache_ttl == 15.0
+        backend.connect_tcp("cache.example.com", 443)
+        clock[0] += 14.0
+        backend.connect_tcp("cache.example.com", 443)
+        assert len(calls) == 1  # cached hit within TTL
+        assert connected == [PUBLIC_IP, PUBLIC_IP]
+
+        clock[0] += 2.0  # past 15s TTL
+        mode[0] = "private"
+        with pytest.raises(NetworkForbidden):
+            backend.connect_tcp("cache.example.com", 443)
+        assert len(calls) == 2
+
+        # Private lookup must never be cached.
+        mode[0] = "public"
+        backend.connect_tcp("cache.example.com", 443)
+        assert len(calls) == 3
+
+        # Failed lookup must never be cached.
+        mode[0] = "fail"
+        with pytest.raises(socket.gaierror):
+            backend.connect_tcp("fail.example.com", 443)
+        mode[0] = "public"
+        backend.connect_tcp("fail.example.com", 443)
+        assert calls.count("fail.example.com") == 2
+
+        # Connect failure invalidates cached entry.
+        mode[0] = "conn_fail"
+        with pytest.raises(httpcore.ConnectError):
+            backend.connect_tcp("cache.example.com", 443)
+        mode[0] = "public"
+        backend.connect_tcp("cache.example.com", 443)
+        assert calls.count("cache.example.com") == 4

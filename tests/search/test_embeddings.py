@@ -243,3 +243,176 @@ class TestWeightsDigest:
         provider = FastembedProvider()
         provider._embedding = _StubTextEmbedding(model_dir)
         assert provider.weights_digest() is None
+
+    def test_revision_cache_reuses_sha256_and_uses_0600_mode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import json
+        import stat
+
+        from siftark.search import embeddings
+
+        cache_dir = tmp_path / "cache"
+        model_dir = cache_dir / "models--x--y" / "snapshots" / "abc"
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"onnx-weights")
+        (model_dir / "onnx" / "model.onnx_data").write_bytes(b"external-weights")
+        (model_dir / "tokenizer.json").write_bytes(b'{"tok":1}')
+
+        calls: list[Path] = []
+        orig_sha256 = embeddings.sha256_file
+
+        def counting_sha256(path: Path) -> str:
+            calls.append(Path(path))
+            return orig_sha256(path)
+
+        monkeypatch.setattr(embeddings, "sha256_file", counting_sha256)
+
+        first = FastembedProvider(cache_dir=str(cache_dir), isolated=False)
+        first._embedding = _StubTextEmbedding(model_dir)
+        rev1 = first.local_revision()
+        assert len(calls) == 3
+
+        sidecar = cache_dir / embeddings.REVISION_CACHE_FILENAME
+        assert sidecar.is_file()
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+        raw_cache = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert set(raw_cache["files"]) == {
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "tokenizer.json",
+        }
+        assert all(
+            isinstance(v, list) and len(v) == 2 and len(v[0]) == 5 and len(v[1]) == 64
+            for v in raw_cache["files"].values()
+        )
+
+        # Fresh provider instance reuses cached SHA-256 with zero re-hashing.
+        calls.clear()
+        second = FastembedProvider(cache_dir=str(cache_dir), isolated=False)
+        second._embedding = _StubTextEmbedding(model_dir)
+        rev2 = second.local_revision()
+        assert rev2 == rev1
+        assert calls == []
+
+    def test_revision_cache_invalidates_on_change_extra_missing_corrupt_and_symlink(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from siftark.search import embeddings
+
+        cache_dir = tmp_path / "cache"
+        model_dir = cache_dir / "models--x--y" / "snapshots" / "abc"
+        (model_dir / "onnx").mkdir(parents=True)
+        onnx_file = model_dir / "onnx" / "model.onnx"
+        tok_file = model_dir / "tokenizer.json"
+        onnx_file.write_bytes(b"v1-onnx")
+        tok_file.write_bytes(b'{"v":1}')
+
+        calls: list[Path] = []
+        orig_sha256 = embeddings.sha256_file
+
+        def counting_sha256(path: Path) -> str:
+            calls.append(Path(path))
+            return orig_sha256(path)
+
+        monkeypatch.setattr(embeddings, "sha256_file", counting_sha256)
+
+        def run_rev() -> dict:
+            p = FastembedProvider(cache_dir=str(cache_dir), isolated=False)
+            p._embedding = _StubTextEmbedding(model_dir)
+            return p.local_revision()
+
+        run_rev()
+        assert len(calls) == 2
+
+        # Content/stamp mismatch recomputes and refreshes cache.
+        calls.clear()
+        onnx_file.write_bytes(b"v2-onnx-different")
+        rev_v2 = run_rev()
+        assert len(calls) == 2
+        assert rev_v2["weights"]["onnx/model.onnx"] == hashlib.sha256(
+            b"v2-onnx-different"
+        ).hexdigest()
+
+        # Extra file forces recompute.
+        calls.clear()
+        extra = model_dir / "onnx" / "model.onnx_extra"
+        extra.write_bytes(b"extra-data")
+        rev_extra = run_rev()
+        assert len(calls) == 3
+        assert "onnx/model.onnx_extra" in rev_extra["weights"]
+
+        # Missing file forces recompute.
+        calls.clear()
+        extra.unlink()
+        rev_missing = run_rev()
+        assert len(calls) == 2
+        assert "onnx/model.onnx_extra" not in rev_missing["weights"]
+
+        # Corrupt cache forces recompute and refreshes cache to valid JSON.
+        calls.clear()
+        sidecar = cache_dir / embeddings.REVISION_CACHE_FILENAME
+        sidecar.write_text("{corrupt", encoding="utf-8")
+        run_rev()
+        assert len(calls) == 2
+        calls.clear()
+        run_rev()
+        assert calls == []
+
+        # Symlink weight file never hits cache and recomputes SHA-256 every time.
+        blob = cache_dir / "blob-target"
+        blob.write_bytes(b"symlinked-weights")
+        onnx_file.unlink()
+        onnx_file.symlink_to(blob)
+        calls.clear()
+        rev_sym1 = run_rev()
+        assert len(calls) == 2
+        assert rev_sym1["weights"]["onnx/model.onnx"] == hashlib.sha256(
+            b"symlinked-weights"
+        ).hexdigest()
+        calls.clear()
+        run_rev()
+        assert len(calls) == 2
+
+    def test_revision_cache_ignores_readonly_write_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from siftark.search import embeddings
+
+        cache_dir = tmp_path / "readonly-cache"
+        model_dir = cache_dir / "models--x--y" / "snapshots" / "abc"
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"ro-weights")
+
+        def deny_mkstemp(**_kwargs):
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr(embeddings.tempfile, "mkstemp", deny_mkstemp)
+        provider = FastembedProvider(cache_dir=str(cache_dir), isolated=False)
+        provider._embedding = _StubTextEmbedding(model_dir)
+        rev = provider.local_revision()
+        assert rev["weights"] == {
+            "onnx/model.onnx": hashlib.sha256(b"ro-weights").hexdigest()
+        }
+        assert not (cache_dir / embeddings.REVISION_CACHE_FILENAME).exists()
+
+    def test_revision_cache_never_writes_inside_app_bundle(self, tmp_path: Path):
+        from siftark.search import embeddings
+
+        bundle_emb = tmp_path / "Test.app" / "Contents" / "Resources" / "embeddings"
+        model_dir = bundle_emb / "models--x--y" / "snapshots" / "abc"
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"bundle-weights")
+        (model_dir / "tokenizer.json").write_bytes(b'{"tok":1}')
+        before_entries = sorted(p.relative_to(bundle_emb).as_posix() for p in bundle_emb.rglob("*"))
+
+        provider = FastembedProvider(cache_dir=str(bundle_emb), isolated=False)
+        provider._embedding = _StubTextEmbedding(model_dir)
+        rev = provider.local_revision()
+        assert rev["weights"] == {
+            "onnx/model.onnx": hashlib.sha256(b"bundle-weights").hexdigest(),
+            "tokenizer.json": hashlib.sha256(b'{"tok":1}').hexdigest(),
+        }
+        after_entries = sorted(p.relative_to(bundle_emb).as_posix() for p in bundle_emb.rglob("*"))
+        assert after_entries == before_entries
+        assert not (bundle_emb / embeddings.REVISION_CACHE_FILENAME).exists()

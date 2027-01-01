@@ -9,8 +9,12 @@ import os
 import sys
 import threading
 
-from siftark.search.embedding_process import file_stamp
-from siftark.search.embeddings import FastembedProvider
+from siftark.search.embedding_process import (
+    MAX_EMBED_BATCH_SIZE,
+    MAX_EMBED_PAD_BUDGET,
+    file_stamp,
+)
+from siftark.search.embeddings import MAX_TEXT_CHARS, FastembedProvider
 
 MAX_REQUEST_BYTES = 512 * 1024
 
@@ -53,8 +57,14 @@ def main() -> None:
             with contextlib.redirect_stdout(sys.stderr):
                 if request["op"] == "embed":
                     texts = request["texts"]
-                    if not isinstance(texts, list) or not 1 <= len(texts) <= 8 or any(
-                        not isinstance(t, str) or len(t) > 8000 for t in texts
+                    if (
+                        not isinstance(texts, list)
+                        or not 1 <= len(texts) <= MAX_EMBED_BATCH_SIZE
+                        or any(not isinstance(t, str) or len(t) > MAX_TEXT_CHARS for t in texts)
+                        or (
+                            len(texts) > 1
+                            and len(texts) * max(len(t) for t in texts) > MAX_EMBED_PAD_BUDGET
+                        )
                     ):
                         raise ValueError("invalid_input")
                     if revision is None:
@@ -74,7 +84,7 @@ def main() -> None:
                      "loaded": provider.model_loaded, **data}
         except Exception:
             reply = {"id": request.get("id") if isinstance(request, dict) else None, "ok": False}
-        sys.stdout.write(json.dumps(reply, allow_nan=False) + "\n")
+        sys.stdout.write(json.dumps(reply, allow_nan=False, separators=(",", ":")) + "\n")
         sys.stdout.flush()
 
 

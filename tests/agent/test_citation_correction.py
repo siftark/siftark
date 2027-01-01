@@ -77,7 +77,8 @@ def test_source_index_and_name_hint_do_not_rebind_or_validate_other_facts(
             payload = next(json.loads(p.content) for m in messages for p in m.parts
                            if isinstance(p, UserPromptPart) and p.content.startswith("{"))
             assert payload["bound_claims"][0]["source_refs"] == ["来源2"]
-            assert payload["sources"][1]["text"] == texts[-1]
+            assert [s["ref"] for s in payload["sources"]] == ["来源2"]
+            assert payload["sources"][0]["text"] == texts[-1]
             return ModelResponse(parts=[TextPart('{"valid":true,"issues":[]}')])
         if not drafts:
             initial = next(p.content for m in messages for p in m.parts

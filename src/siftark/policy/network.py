@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -346,6 +347,11 @@ class NetworkGuard:
         return False
 
 
+#: Short-TTL verified public-IP pin cache duration inside _PinnedHttpBackend (seconds).
+DNS_PIN_CACHE_TTL_S = 15.0
+_DNS_PIN_CACHE_MAX_ENTRIES = 256
+
+
 class _PinnedHttpBackend(httpcore.SyncBackend):
     """Connect strictly to guard-validated public IP literals (DNS-rebinding safe)."""
 
@@ -355,10 +361,14 @@ class _PinnedHttpBackend(httpcore.SyncBackend):
         *,
         deadline: float | None = None,
         host_check: Callable[[str, int], None] | None = None,
+        dns_cache_ttl: float = DNS_PIN_CACHE_TTL_S,
     ) -> None:
         self._guard = guard
         self._deadline = deadline
         self._host_check = host_check
+        self._dns_cache_ttl = min(max(0.0, float(dns_cache_ttl)), DNS_PIN_CACHE_TTL_S)
+        self._dns_lock = threading.Lock()
+        self._dns_cache: dict[str, tuple[tuple[str, ...], float]] = {}
 
     def _remaining_timeout(self, timeout: float | None) -> float | None:
         if self._deadline is None:
@@ -367,6 +377,40 @@ class _PinnedHttpBackend(httpcore.SyncBackend):
         if remaining <= 0:
             raise httpcore.ConnectTimeout("total budget exceeded")
         return min(timeout, remaining) if timeout is not None else remaining
+
+    def _resolve_pinned_ips(self, raw_host: str, url: str) -> list[str]:
+        cache_key = _normalize_host(raw_host)
+        now = time.monotonic()
+        if self._dns_cache_ttl > 0:
+            with self._dns_lock:
+                entry = self._dns_cache.get(cache_key)
+                if entry is not None:
+                    cached_ips, expires_at = entry
+                    if now < expires_at:
+                        return list(cached_ips)
+                    self._dns_cache.pop(cache_key, None)
+        try:
+            ips = self._guard.resolve_public_ips(raw_host, url)
+        except BaseException:
+            if self._dns_cache_ttl > 0:
+                with self._dns_lock:
+                    self._dns_cache.pop(cache_key, None)
+            raise
+        if self._dns_cache_ttl > 0 and ips:
+            with self._dns_lock:
+                if len(self._dns_cache) >= _DNS_PIN_CACHE_MAX_ENTRIES:
+                    expired = [k for k, (_v, exp) in self._dns_cache.items() if now >= exp]
+                    for k in expired:
+                        self._dns_cache.pop(k, None)
+                    if len(self._dns_cache) >= _DNS_PIN_CACHE_MAX_ENTRIES:
+                        self._dns_cache.pop(next(iter(self._dns_cache)), None)
+                self._dns_cache[cache_key] = (tuple(ips), now + self._dns_cache_ttl)
+        return ips
+
+    def _invalidate_dns(self, raw_host: str) -> None:
+        if self._dns_cache_ttl > 0:
+            with self._dns_lock:
+                self._dns_cache.pop(_normalize_host(raw_host), None)
 
     def connect_tcp(
         self,
@@ -382,7 +426,7 @@ class _PinnedHttpBackend(httpcore.SyncBackend):
         if self._host_check is not None:
             self._host_check(raw_host, port)
         self._remaining_timeout(timeout)
-        ips = self._guard.resolve_public_ips(raw_host, f"{scheme}://{url_host}")
+        ips = self._resolve_pinned_ips(raw_host, f"{scheme}://{url_host}")
         last_error: Exception | None = None
         for ip in ips:
             eff_timeout = self._remaining_timeout(timeout)
@@ -396,6 +440,7 @@ class _PinnedHttpBackend(httpcore.SyncBackend):
                 )
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as exc:
                 last_error = exc
+        self._invalidate_dns(raw_host)
         if last_error is not None:
             raise last_error
         raise NetworkForbidden("internal_target", f"{scheme}://{url_host}")
@@ -421,8 +466,9 @@ class PinnedHttpTransport(httpx.HTTPTransport):
         verify: bool | str = True,
         deadline: float | None = None,
         max_connections: int = 8,
-        max_keepalive_connections: int = 0,
+        max_keepalive_connections: int = 8,
         host_check: Callable[[str, int], None] | None = None,
+        dns_cache_ttl: float = DNS_PIN_CACHE_TTL_S,
     ) -> None:
         super().__init__(
             verify=verify,
@@ -439,7 +485,9 @@ class PinnedHttpTransport(httpx.HTTPTransport):
             http1=True,
             http2=False,
             retries=0,
-            network_backend=_PinnedHttpBackend(guard, deadline=deadline, host_check=host_check),
+            network_backend=_PinnedHttpBackend(
+                guard, deadline=deadline, host_check=host_check, dns_cache_ttl=dns_cache_ttl
+            ),
         )
 
 
@@ -452,7 +500,7 @@ def make_pinned_client(
     verify: bool | str = True,
     deadline: float | None = None,
     max_connections: int = 8,
-    max_keepalive_connections: int = 0,
+    max_keepalive_connections: int = 8,
     host_check: Callable[[str, int], None] | None = None,
 ) -> httpx.Client:
     """Build an ``httpx.Client`` pinned to guard-verified public IPs with ``trust_env=False``."""
@@ -503,6 +551,7 @@ def read_bounded_bytes(
 
 
 __all__ = [
+    "DNS_PIN_CACHE_TTL_S",
     "FETCH_EXTERNAL",
     "LOCAL_MODEL",
     "VALID_PURPOSES",

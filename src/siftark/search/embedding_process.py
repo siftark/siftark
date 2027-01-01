@@ -11,10 +11,13 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 MAX_REPLY_BYTES = 2 * 1024 * 1024
-IDLE_SECONDS = 60.0
+MAX_EMBED_BATCH_SIZE = 32
+MAX_EMBED_PAD_BUDGET = 8192
+IDLE_SECONDS = 900.0
 REQUEST_TIMEOUT = 120.0
 
 
@@ -46,15 +49,52 @@ def file_stamp(path: str) -> list[int]:
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
+@lru_cache(maxsize=1)
+def default_embedding_threads() -> int:
+    """Resolve default CPU threads, capped at min(6, P-cores) on Apple Silicon."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                perf_cores = int(proc.stdout.strip())
+                if perf_cores > 0:
+                    return max(1, min(6, perf_cores))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return max(1, min(6, os.cpu_count() or 2))
+
+
+def _resolve_idle_seconds(default: float) -> float:
+    raw = os.environ.get("SIFTARK_EMBED_IDLE_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 class EmbeddingProcess:
     def __init__(
-        self, model: str, cache_dir: str, dim: int, *, threads: int = 2,
-        idle_seconds: float = IDLE_SECONDS, timeout: float = REQUEST_TIMEOUT,
+        self, model: str, cache_dir: str, dim: int, *, threads: int | None = None,
+        idle_seconds: float | None = None, timeout: float = REQUEST_TIMEOUT,
         command: list[str] | None = None,
     ) -> None:
         self.model, self.cache_dir, self.dim = model, cache_dir, dim
-        self.threads = threads
-        self.idle_seconds, self.timeout = idle_seconds, timeout
+        self.threads = default_embedding_threads() if threads is None else max(1, int(threads))
+        self.idle_seconds = (
+            _resolve_idle_seconds(IDLE_SECONDS) if idle_seconds is None else idle_seconds
+        )
+        self.timeout = timeout
         self._command = command
         self._process: subprocess.Popen | None = None
         self._lock = threading.RLock()  # Serializes inference, never shutdown.

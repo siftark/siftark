@@ -82,7 +82,14 @@ from siftark.catalog.evidence import (
     safe_document_text,
 )
 from siftark.contracts import effective_content_origin
-from siftark.search.scope import _SELECTED_CAPTURE_SQL, SearchScope, scope_where
+from siftark.search.scope import (
+    _SELECTED_CAPTURE_JSON_SQL,
+    _SELECTED_CAPTURE_SQL,
+    SearchScope,
+    resolve_selected_capture_filter,
+    scope_where,
+    selected_capture_ids,
+)
 
 __all__ = [
     "LIKE_CHANNEL_SCORE",
@@ -573,109 +580,393 @@ def _body_rows(
     ).fetchall()
 
 
-def _metadata_hit(row: sqlite3.Row, query: str) -> KeywordHit | None:
-    """标题/作者命中行 → KeywordHit（标题优先；都不含原词返回 None——防御）。"""
-    snippet: str | None = None
+@dataclass(frozen=True)
+class _KeywordCandidate:
+    """Internal lightweight search candidate before title/snippet hydration."""
+
+    doc_id: str | None
+    resource_id: str
+    capture_id: str | None
+    raw_title: str | None
+    platform: str | None
+    content_type: str | None
+    coverage: str | None
+    score: float
+    channel: str
+    origin: str
+    kind: str
+    locator: str | None = None
+    row: sqlite3.Row | None = None
+    raw_value: str | None = None
+    candidates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _KeywordCandidateOutcome:
+    hits: tuple[_KeywordCandidate, ...]
+    total: int
+    mode: str
+    note: str | None = None
+    selected_json: str | None = None
+    selected_ids: frozenset[str] | None = None
+
+
+def _metadata_candidate(row: sqlite3.Row, query: str) -> _KeywordCandidate | None:
+    """标题/作者命中行 → 轻量候选（标题优先；都不含原词返回 None）。"""
     if row["title"] is not None and _ci_contains(row["title"], query):
-        snippet = _sanitize_text(row["title"])[:SNIPPET_MAX_CHARS]
+        kind, raw_value = "title", row["title"]
     elif row["author"] is not None and _ci_contains(row["author"], query):
-        snippet = f"作者：{_sanitize_text(row['author'])}"[:SNIPPET_MAX_CHARS]
-    if snippet is None:
+        kind, raw_value = "author", row["author"]
+    else:
         return None
-    return KeywordHit(
+    return _KeywordCandidate(
         doc_id=None,
         resource_id=row["resource_id"],
         capture_id=None,
-        title=_clean_opt_title(row["title"]),
+        raw_title=row["title"],
         platform=row["platform"],
         content_type=row["content_type"],
         coverage=row["coverage_mode"],
-        snippet=snippet,
         score=METADATA_CHANNEL_SCORE,
         channel="metadata",
         origin="source",
+        kind=kind,
+        raw_value=raw_value,
     )
 
 
-def _tag_hit(row: sqlite3.Row) -> KeywordHit:
-    """标签命中行 → KeywordHit（snippet 固定「标签：×」，资源列由 JOIN 带齐）。"""
-    return KeywordHit(
+def _tag_candidate(row: sqlite3.Row) -> _KeywordCandidate:
+    """标签命中行 → 轻量候选（资源列由 JOIN 带齐）。"""
+    return _KeywordCandidate(
         doc_id=None,
         resource_id=row["resource_id"],
         capture_id=None,
-        title=_clean_opt_title(row["title"]),
+        raw_title=row["title"],
         platform=row["platform"],
         content_type=row["content_type"],
         coverage=row["coverage_mode"],
-        snippet=f"标签：{_sanitize_text(row['body'])}"[:SNIPPET_MAX_CHARS],
         score=METADATA_CHANNEL_SCORE,
         channel="metadata",
         origin="user_note",
+        kind="tag",
+        raw_value=row["body"],
     )
 
 
-def _note_hit(row: sqlite3.Row) -> KeywordHit:
-    """用户笔记命中行 → KeywordHit（origin=user_note；locator=note_id 供 QA
-    全文回读；同资源多条匹配时调用侧保最新匹配行）。"""
-    return KeywordHit(
+def _note_candidate(row: sqlite3.Row) -> _KeywordCandidate:
+    """用户笔记命中行 → 轻量候选（locator=note_id 供 QA 全文回读）。"""
+    return _KeywordCandidate(
         doc_id=None,
         resource_id=row["resource_id"],
         capture_id=None,
-        title=_clean_opt_title(row["title"]),
+        raw_title=row["title"],
         platform=row["platform"],
         content_type=row["content_type"],
         coverage=row["coverage_mode"],
-        snippet=f"笔记：{_sanitize_text(row['body'])}"[:SNIPPET_MAX_CHARS],
         score=METADATA_CHANNEL_SCORE,
         channel="user_note",
         origin="user_note",
+        kind="note",
         locator=row["note_id"],
+        raw_value=row["body"],
     )
 
 
-def _user_title_hit(row: sqlite3.Row) -> KeywordHit:
-    """个人命名命中行 → KeywordHit（origin=user_title；title_override 是资源
-    级单值列，无行 id——locator=None）。"""
-    return KeywordHit(
+def _user_title_candidate(row: sqlite3.Row) -> _KeywordCandidate:
+    """个人命名命中行 → 轻量候选（title_override 单值列，locator=None）。"""
+    return _KeywordCandidate(
         doc_id=None,
         resource_id=row["resource_id"],
         capture_id=None,
-        title=_clean_opt_title(row["title"]),
+        raw_title=row["title"],
         platform=row["platform"],
         content_type=row["content_type"],
         coverage=row["coverage_mode"],
-        snippet=f"个人命名：{_sanitize_text(row['title_override'])}"[:SNIPPET_MAX_CHARS],
         score=METADATA_CHANNEL_SCORE,
         channel="user_title",
         origin="user_title",
+        kind="user_title",
+        raw_value=row["title_override"],
     )
 
 
-def _date_hit(row: sqlite3.Row, query: str) -> KeywordHit | None:
-    """最新 capture 日期命中行 → KeywordHit（发布优先于归档；都不含原词 None——防御）。
-
-    回填与抓取管道的日期存储形态混存（纯 ``YYYY-MM-DD`` / 带时区 ISO），
-    子串包含即算命中（对 ISO 即前缀命中），与 SQL 侧 LIKE 同口径。
-    """
-    snippet: str | None = None
+def _date_candidate(row: sqlite3.Row, query: str) -> _KeywordCandidate | None:
+    """最新 capture 日期命中行 → 轻量候选（发布优先于归档）。"""
     if row["published_at"] is not None and _ci_contains(row["published_at"], query):
-        snippet = f"发布于 {row['published_at']}"[:SNIPPET_MAX_CHARS]
+        kind, raw_value = "published_at", row["published_at"]
     elif row["captured_at"] is not None and _ci_contains(row["captured_at"], query):
-        snippet = f"归档于 {row['captured_at']}"[:SNIPPET_MAX_CHARS]
-    if snippet is None:
+        kind, raw_value = "captured_at", row["captured_at"]
+    else:
         return None
-    return KeywordHit(
+    return _KeywordCandidate(
         doc_id=None,
         resource_id=row["resource_id"],
         capture_id=None,
-        title=_clean_opt_title(row["title"]),
+        raw_title=row["title"],
         platform=row["platform"],
         content_type=row["content_type"],
         coverage=row["coverage_mode"],
-        snippet=snippet,
         score=METADATA_CHANNEL_SCORE,
         channel="metadata",
         origin="source",
+        kind=kind,
+        raw_value=raw_value,
+    )
+
+
+def _hydrate_keyword_candidate(
+    conn: sqlite3.Connection, candidate: _KeywordCandidate
+) -> KeywordHit:
+    """Hydrate and redact a single selected keyword candidate."""
+    if candidate.kind == "body":
+        assert candidate.row is not None
+        snippet = _snippet_from_clean(safe_document_text(conn, candidate.row), candidate.candidates)
+    elif candidate.kind == "note":
+        snippet = f"笔记：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "user_title":
+        snippet = f"个人命名：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "title":
+        snippet = _sanitize_text(candidate.raw_value or "")[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "author":
+        snippet = f"作者：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "tag":
+        snippet = f"标签：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "published_at":
+        snippet = f"发布于 {candidate.raw_value}"[:SNIPPET_MAX_CHARS]
+    elif candidate.kind == "captured_at":
+        snippet = f"归档于 {candidate.raw_value}"[:SNIPPET_MAX_CHARS]
+    else:
+        msg = f"未知候选类型: {candidate.kind!r}"
+        raise ValueError(msg)
+    return KeywordHit(
+        doc_id=candidate.doc_id,
+        resource_id=candidate.resource_id,
+        capture_id=candidate.capture_id,
+        title=_clean_opt_title(candidate.raw_title),
+        platform=candidate.platform,
+        content_type=candidate.content_type,
+        coverage=candidate.coverage,
+        snippet=snippet,
+        score=candidate.score,
+        channel=candidate.channel,
+        origin=candidate.origin,
+        locator=candidate.locator,
+    )
+
+
+def _search_keyword_candidates(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    limit_per_resource: int = MAX_HITS_PER_RESOURCE,
+    total_limit: int | None = MAX_TOTAL_HITS,
+    filters: Mapping[str, str] | None = None,
+    include_history: bool = False,
+    scope: SearchScope | None = None,
+    selected_json: str | None = None,
+) -> _KeywordCandidateOutcome:
+    """Two-phase phase 1: rank, dedup, and slice keyword candidates without redaction."""
+    if scope is not None:
+        if filters:
+            msg = "scope 与 filters 不能同时提供（platform/content_type 请并入 scope）"
+            raise ValueError(msg)
+        if include_history:
+            msg = "scope 与 include_history 不能同时提供（历史范围用 scope.history 表达）"
+            raise ValueError(msg)
+        docs_where, res_where, scope_params = scope_where(scope)
+        extra_where = ""
+        extra_params: list[str] = []
+    else:
+        clean_filters = _validate_filters(filters)
+        extra_where, extra_params = _filter_sql(clean_filters)
+        docs_where = extra_where
+        res_where = extra_where
+        scope_params = extra_params
+
+    stripped = (query or "").strip()
+    notes: list[str] = []
+    if len(stripped) > MAX_QUERY_CHARS:
+        notes.append(f"查询超长截断：{len(stripped)} → {MAX_QUERY_CHARS} 字符")
+        stripped = stripped[:MAX_QUERY_CHARS]
+    if not _has_significant(stripped):
+        notes.append("查询为空或仅标点")
+        return _KeywordCandidateOutcome(
+            (), 0, "like", note="；".join(notes) or None, selected_json=selected_json
+        )
+
+    selected_ids: frozenset[str] | None = None
+    if scope is not None:
+        if _SELECTED_CAPTURE_SQL in docs_where:
+            if selected_json is None:
+                selected_json, selected_ids = selected_capture_ids(
+                    conn, include_derived_sets=True
+                )
+            docs_where, docs_params, selected_json = resolve_selected_capture_filter(
+                conn,
+                docs_where,
+                scope_params,
+                selected_json=selected_json,
+                include_derived_sets=True,
+            )
+        else:
+            docs_params = list(scope_params)
+    elif include_history:
+        docs_params = list(extra_params)
+    else:
+        if selected_json is None:
+            selected_json, selected_ids = selected_capture_ids(
+                conn, include_derived_sets=_derived_sets_ready(conn)
+            )
+        docs_where = extra_where + _SELECTED_CAPTURE_JSON_SQL
+        docs_params = [*extra_params, selected_json]
+
+    # 通道判定 + 程序化降级：fts 通道但拆不出 ≥3 字符 token（如「ab cd」
+    # 总长 ≥3 却全是短 token）→ 整体降级 LIKE，杜绝空 MATCH 表达式
+    channel = _pick_channel(stripped)
+    match_expr = _fts_match_expr(stripped) if channel == "fts" else None
+    engine = "fts" if match_expr is not None else "like"
+    short_tokens = _short_tokens(stripped) if engine == "fts" else []
+
+    candidates_tuple = tuple(
+        [stripped] + sorted([*_match_tokens(stripped), *short_tokens], key=len, reverse=True)
+    )
+    like_pattern = f"%{_escape_like(stripped)}%"
+
+    rows = _body_rows(
+        conn,
+        engine=engine,
+        match_expr=match_expr or "",
+        like_pattern=like_pattern,
+        short_tokens=short_tokens,
+        extra_where=docs_where,
+        extra_params=docs_params,
+    )
+
+    hits: list[_KeywordCandidate] = []
+    per_resource: dict[str, int] = {}
+    total = len(rows)
+    for position, row in enumerate(rows):
+        rid: str = row["resource_id"]
+        if per_resource.get(rid, 0) >= limit_per_resource or (
+            total_limit is not None and len(hits) >= total_limit
+        ):
+            continue
+        per_resource[rid] = per_resource.get(rid, 0) + 1
+        # FTS：score = 1/(1+rank)，rank 为本轮 0 基位次（口径见模块 docstring）
+        score = 1.0 / (1.0 + position) if engine == "fts" else LIKE_CHANNEL_SCORE
+        hits.append(
+            _KeywordCandidate(
+                doc_id=row["doc_id"],
+                resource_id=rid,
+                capture_id=row["capture_id"],
+                raw_title=row["title"],
+                platform=row["platform"],
+                content_type=row["content_type"],
+                coverage=row["coverage_mode"],
+                score=score,
+                channel=engine,
+                origin=effective_content_origin(row["origin"]),
+                kind="body",
+                row=row,
+                candidates=candidates_tuple,
+            )
+        )
+
+    # 资源级元数据通道族（R03-T09：来源元数据 + 用户笔记 + 个人命名）。
+    # 只保留正文零命中的资源（doc 级去重，语义等价迁移自 P1 标题路），
+    # 每资源至多一条（优先级 user_note > user_title > 标题/作者 > 标签 > 日期，
+    # 先到先占）。scope 下资源级维度走 resources 级片段（软移除/专题/标签/
+    # 读状态等在此生效）；origins 显式时**按通道路由**（含 source→标题/作者/
+    # 日期、含 user_note→笔记/标签、含 user_title→个人命名；legacy filters
+    # 路径 scope=None=全通道）——T08 假门的「整体停用」已废止
+    routing = scope.origins if scope is not None else None
+    wants_source = routing is None or "source" in routing
+    wants_note = routing is None or "user_note" in routing
+    wants_title = routing is None or "user_title" in routing
+    # legacy 路径的旧库兼容：schema 未就位的个人通道跳过（v5 库恒就位；
+    # 详见 _user_meta_schema_ready）。scope 路径的库必为 v5（T08 前提），
+    # 探测开销为两条常数查询，保守起见两条路径统一探测
+    note_schema_ready, title_schema_ready = _user_meta_schema_ready(conn)
+
+    body_resources = {row["resource_id"] for row in rows}
+    meta_by_resource: dict[str, _KeywordCandidate] = {}
+
+    def _claim(rid: str) -> bool:
+        """该资源是否已被正文命中或元数据族占位（先到先占，每资源一条）。"""
+        return rid in body_resources or rid in meta_by_resource
+
+    if wants_note and note_schema_ready:
+        for row in conn.execute(
+            _NOTE_SQL.format(extra_where=res_where),
+            (like_pattern, *scope_params),
+        ).fetchall():
+            rid = row["resource_id"]
+            if _claim(rid):
+                continue
+            meta_by_resource[rid] = _note_candidate(row)
+    if wants_title and title_schema_ready:
+        for row in conn.execute(
+            _TITLE_OVERRIDE_SQL.format(extra_where=res_where),
+            (like_pattern, *scope_params),
+        ).fetchall():
+            rid = row["resource_id"]
+            if _claim(rid):
+                continue
+            meta_by_resource[rid] = _user_title_candidate(row)
+    if wants_source:
+        for row in conn.execute(
+            _METADATA_SQL.format(extra_where=res_where),
+            (like_pattern, like_pattern, *scope_params),
+        ).fetchall():
+            rid = row["resource_id"]
+            if _claim(rid):
+                continue
+            cand = _metadata_candidate(row, stripped)
+            if cand is not None:
+                meta_by_resource[rid] = cand
+    if wants_note:
+        tag_status_where = (
+            "AND n.author = 'user' AND n.status = 'active'" if note_schema_ready else ""
+        )
+        for row in conn.execute(
+            _TAG_SQL.format(extra_where=res_where, tag_status_where=tag_status_where),
+            (like_pattern, *scope_params),
+        ).fetchall():
+            rid = row["resource_id"]
+            if _claim(rid):
+                continue
+            meta_by_resource[rid] = _tag_candidate(row)
+    if wants_source:
+        for row in conn.execute(
+            _DATE_SQL.format(extra_where=res_where),
+            (like_pattern, like_pattern, *scope_params),
+        ).fetchall():
+            rid = row["resource_id"]
+            if _claim(rid):
+                continue
+            cand = _date_candidate(row, stripped)
+            if cand is not None:
+                meta_by_resource[rid] = cand
+
+    total += len(meta_by_resource)
+    for rid in sorted(meta_by_resource):  # metadata 补尾（确定性排序）
+        if total_limit is not None and len(hits) >= total_limit:
+            break
+        hits.append(meta_by_resource[rid])
+
+    if meta_by_resource and body_resources:
+        mode = "mixed"
+    elif meta_by_resource:
+        mode = "metadata"
+    else:
+        mode = engine
+    return _KeywordCandidateOutcome(
+        tuple(hits),
+        total,
+        mode,
+        note="；".join(notes) or None,
+        selected_json=selected_json,
+        selected_ids=selected_ids,
     )
 
 
@@ -709,173 +1000,14 @@ def search_keyword(
         scope_from_legacy 迁移）。
     :return: :class:`KeywordOutcome`（hits 已截断；total = 截断前命中总数）
     """
-    if scope is not None:
-        if filters:
-            msg = "scope 与 filters 不能同时提供（platform/content_type 请并入 scope）"
-            raise ValueError(msg)
-        if include_history:
-            msg = "scope 与 include_history 不能同时提供（历史范围用 scope.history 表达）"
-            raise ValueError(msg)
-        docs_where, res_where, scope_params = scope_where(scope)
-    else:
-        clean_filters = _validate_filters(filters)
-        extra_where, extra_params = _filter_sql(clean_filters)
-        # 当前版本范围只作用于正文通道（引用 d/r 别名；元数据通道无 d 别名
-        # 且本就资源级，不受影响）
-        current_sql = (
-            _CURRENT_VERSION_SQL
-            if _derived_sets_ready(conn)
-            else _CURRENT_VERSION_LEGACY_SQL
-        )
-        docs_where = extra_where + ("" if include_history else current_sql)
-        res_where = extra_where
-        scope_params = extra_params
-
-    stripped = (query or "").strip()
-    notes: list[str] = []
-    if len(stripped) > MAX_QUERY_CHARS:
-        notes.append(f"查询超长截断：{len(stripped)} → {MAX_QUERY_CHARS} 字符")
-        stripped = stripped[:MAX_QUERY_CHARS]
-    if not _has_significant(stripped):
-        notes.append("查询为空或仅标点")
-        return KeywordOutcome((), 0, "like", note="；".join(notes) or None)
-
-    # 通道判定 + 程序化降级：fts 通道但拆不出 ≥3 字符 token（如「ab cd」
-    # 总长 ≥3 却全是短 token）→ 整体降级 LIKE，杜绝空 MATCH 表达式
-    channel = _pick_channel(stripped)
-    match_expr = _fts_match_expr(stripped) if channel == "fts" else None
-    engine = "fts" if match_expr is not None else "like"
-    short_tokens = _short_tokens(stripped) if engine == "fts" else []
-
-    candidates = [stripped] + sorted(
-        [*_match_tokens(stripped), *short_tokens], key=len, reverse=True
-    )
-    like_pattern = f"%{_escape_like(stripped)}%"
-
-    rows = _body_rows(
+    outcome = _search_keyword_candidates(
         conn,
-        engine=engine,
-        match_expr=match_expr or "",
-        like_pattern=like_pattern,
-        short_tokens=short_tokens,
-        extra_where=docs_where,
-        extra_params=scope_params,
+        query,
+        limit_per_resource=limit_per_resource,
+        total_limit=total_limit,
+        filters=filters,
+        include_history=include_history,
+        scope=scope,
     )
-
-    hits: list[KeywordHit] = []
-    per_resource: dict[str, int] = {}
-    total = len(rows)
-    for position, row in enumerate(rows):
-        rid: str = row["resource_id"]
-        if per_resource.get(rid, 0) >= limit_per_resource or (
-            total_limit is not None and len(hits) >= total_limit
-        ):
-            continue
-        per_resource[rid] = per_resource.get(rid, 0) + 1
-        # FTS：score = 1/(1+rank)，rank 为本轮 0 基位次（口径见模块 docstring）
-        score = 1.0 / (1.0 + position) if engine == "fts" else LIKE_CHANNEL_SCORE
-        hits.append(
-            KeywordHit(
-                doc_id=row["doc_id"],
-                resource_id=rid,
-                capture_id=row["capture_id"],
-                title=_clean_opt_title(row["title"]),
-                platform=row["platform"],
-                content_type=row["content_type"],
-                coverage=row["coverage_mode"],
-                snippet=_snippet_from_clean(safe_document_text(conn, row), candidates),
-                score=score,
-                channel=engine,
-                origin=effective_content_origin(row["origin"]),
-            )
-        )
-
-    # 资源级元数据通道族（R03-T09：来源元数据 + 用户笔记 + 个人命名）。
-    # 只保留正文零命中的资源（doc 级去重，语义等价迁移自 P1 标题路），
-    # 每资源至多一条（优先级 user_note > user_title > 标题/作者 > 标签 > 日期，
-    # 先到先占）。scope 下资源级维度走 resources 级片段（软移除/专题/标签/
-    # 读状态等在此生效）；origins 显式时**按通道路由**（含 source→标题/作者/
-    # 日期、含 user_note→笔记/标签、含 user_title→个人命名；legacy filters
-    # 路径 scope=None=全通道）——T08 假门的「整体停用」已废止
-    routing = scope.origins if scope is not None else None
-    wants_source = routing is None or "source" in routing
-    wants_note = routing is None or "user_note" in routing
-    wants_title = routing is None or "user_title" in routing
-    # legacy 路径的旧库兼容：schema 未就位的个人通道跳过（v5 库恒就位；
-    # 详见 _user_meta_schema_ready）。scope 路径的库必为 v5（T08 前提），
-    # 探测开销为两条常数查询，保守起见两条路径统一探测
-    note_schema_ready, title_schema_ready = _user_meta_schema_ready(conn)
-
-    body_resources = {row["resource_id"] for row in rows}
-    meta_by_resource: dict[str, KeywordHit] = {}
-
-    def _claim(rid: str) -> bool:
-        """该资源是否已被正文命中或元数据族占位（先到先占，每资源一条）。"""
-        return rid in body_resources or rid in meta_by_resource
-
-    if wants_note and note_schema_ready:
-        for row in conn.execute(
-            _NOTE_SQL.format(extra_where=res_where),
-            (like_pattern, *scope_params),
-        ).fetchall():
-            rid = row["resource_id"]
-            if _claim(rid):
-                continue
-            meta_by_resource[rid] = _note_hit(row)
-    if wants_title and title_schema_ready:
-        for row in conn.execute(
-            _TITLE_OVERRIDE_SQL.format(extra_where=res_where),
-            (like_pattern, *scope_params),
-        ).fetchall():
-            rid = row["resource_id"]
-            if _claim(rid):
-                continue
-            meta_by_resource[rid] = _user_title_hit(row)
-    if wants_source:
-        for row in conn.execute(
-            _METADATA_SQL.format(extra_where=res_where),
-            (like_pattern, like_pattern, *scope_params),
-        ).fetchall():
-            rid = row["resource_id"]
-            if _claim(rid):
-                continue
-            hit = _metadata_hit(row, stripped)
-            if hit is not None:
-                meta_by_resource[rid] = hit
-    if wants_note:
-        tag_status_where = (
-            "AND n.author = 'user' AND n.status = 'active'" if note_schema_ready else ""
-        )
-        for row in conn.execute(
-            _TAG_SQL.format(extra_where=res_where, tag_status_where=tag_status_where),
-            (like_pattern, *scope_params),
-        ).fetchall():
-            rid = row["resource_id"]
-            if _claim(rid):
-                continue
-            meta_by_resource[rid] = _tag_hit(row)
-    if wants_source:
-        for row in conn.execute(
-            _DATE_SQL.format(extra_where=res_where),
-            (like_pattern, like_pattern, *scope_params),
-        ).fetchall():
-            rid = row["resource_id"]
-            if _claim(rid):
-                continue
-            hit = _date_hit(row, stripped)
-            if hit is not None:
-                meta_by_resource[rid] = hit
-
-    total += len(meta_by_resource)
-    for rid in sorted(meta_by_resource):  # metadata 补尾（确定性排序）
-        if total_limit is not None and len(hits) >= total_limit:
-            break
-        hits.append(meta_by_resource[rid])
-
-    if meta_by_resource and body_resources:
-        mode = "mixed"
-    elif meta_by_resource:
-        mode = "metadata"
-    else:
-        mode = engine
-    return KeywordOutcome(tuple(hits), total, mode, note="；".join(notes) or None)
+    hits = tuple(_hydrate_keyword_candidate(conn, cand) for cand in outcome.hits)
+    return KeywordOutcome(hits, outcome.total, outcome.mode, note=outcome.note)

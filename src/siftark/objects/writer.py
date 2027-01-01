@@ -136,6 +136,7 @@ class CaptureWriter:
         self._resource_id = require_safe_id(resource_id, field="resource_id")
         self._capture_id = require_safe_id(capture_id, field="capture_id")
         self._records: dict[str, ArtifactRecord] = {}
+        self._written_stats: dict[str, tuple[int, str, int, int, int, int]] = {}
         self._manifest_written: Path | None = None
         self._declared_paths: frozenset[str] = frozenset()
 
@@ -207,6 +208,19 @@ class CaptureWriter:
 
         digest = hashlib.sha256(payload).hexdigest()
         atomic_write_bytes(target, payload)
+        try:
+            st = os.stat(target)
+        except OSError:
+            pass
+        else:
+            self._written_stats[rel_path] = (
+                len(payload),
+                digest,
+                st.st_dev,
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            )
         record = ArtifactRecord(
             kind=kind, path=rel_path, mime=mime, bytes=len(payload), sha256=digest
         )
@@ -268,7 +282,25 @@ class CaptureWriter:
         for path, artifact in declared.items():
             target = self.resource_dir / path
             reject_symlinked_ancestors(self._library_root, target)
-            digest, size = sha256_and_size(target)
+            cached = self._written_stats.get(path)
+            digest: str | None = None
+            size = -1
+            if cached is not None:
+                c_size, c_sha, c_dev, c_ino, c_mtime_ns, c_ctime_ns = cached
+                try:
+                    st = os.stat(target)
+                except OSError:
+                    st = None
+                if st is not None and (
+                    st.st_size == c_size
+                    and st.st_dev == c_dev
+                    and st.st_ino == c_ino
+                    and st.st_mtime_ns == c_mtime_ns
+                    and st.st_ctime_ns == c_ctime_ns
+                ):
+                    digest, size = c_sha, c_size
+            if digest is None:
+                digest, size = sha256_and_size(target)
             if size != artifact["bytes"] or digest != artifact["sha256"]:
                 raise ManifestMismatchError(
                     f"declared bytes/sha256 mismatch for artifact: {path!r}"
@@ -295,7 +327,7 @@ class CaptureWriter:
             raise CaptureIntegrityError("finish() called before write_manifest()")
         root = self.capture_dir
 
-        file_entries = self._scan_capture_entries()
+        file_entries, dir_entries = self._scan_capture_tree()
         prefix = f"captures/{self._capture_id}/"
         allowed_files = {path[len(prefix) :] for path in self._declared_paths}
         orphans = sorted(file_entries - allowed_files)
@@ -309,12 +341,9 @@ class CaptureWriter:
             segments = path.split("/")
             for i in range(1, len(segments)):
                 allowed_dirs.add("/".join(segments[:i]))
-        if root.is_dir():
-            for entry in root.rglob("*"):
-                if entry.is_dir() and not entry.is_symlink():
-                    rel = entry.relative_to(root).as_posix()
-                    if rel not in allowed_dirs:
-                        raise OrphanFileError(f"orphan directory in capture dir: {rel!r}")
+        orphan_dirs = sorted(dir_entries - allowed_dirs)
+        if orphan_dirs:
+            raise OrphanFileError(f"orphan directory in capture dir: {orphan_dirs[0]!r}")
 
         for path in sorted(self._declared_paths):
             if not (self.resource_dir / path).is_file():
@@ -326,17 +355,26 @@ class CaptureWriter:
             artifacts=tuple(self._records.values()),
         )
 
+    def _scan_capture_tree(self) -> tuple[set[str], set[str]]:
+        """Single-pass scan returning (non-dir/symlink entries, real dirs) relative to capture."""
+        root = self.capture_dir
+        if not root.exists():
+            return set(), set()
+        files: set[str] = set()
+        dirs: set[str] = set()
+        for entry in root.rglob("*"):
+            rel = entry.relative_to(root).as_posix()
+            if entry.is_dir() and not entry.is_symlink():
+                dirs.add(rel)
+            else:
+                files.add(rel)
+        return files, dirs
+
     def _scan_capture_entries(self) -> set[str]:
         """当前 capture 目录内所有非目录条目的相对 POSIX 路径（含 symlink 条目）。
 
         目录不存在返回空集（资料包尚未写任何文件时）。只扫当前 capture
         目录——resource 目录下其他（旧）capture 不在 manifest 检查范围。
         """
-        root = self.capture_dir
-        if not root.exists():
-            return set()
-        return {
-            entry.relative_to(root).as_posix()
-            for entry in root.rglob("*")
-            if not entry.is_dir() or entry.is_symlink()
-        }
+        files, _dirs = self._scan_capture_tree()
+        return files

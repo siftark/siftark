@@ -269,3 +269,57 @@ def test_packaged_siftark_and_browser_host_resolve_symlinks(tmp_path: Path) -> N
     lines = host_proc.stdout.splitlines()
     assert lines[0] == str(stub_py)
     assert "--client" in lines and lines[lines.index("--client") + 1] == "alt"
+
+
+def test_packaged_siftark_empty_embeddings_dir_falls_back_to_user_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from siftark.search import embeddings
+
+    fake_resources = tmp_path / "Siftark.app" / "Contents" / "Resources"
+    fake_bin = fake_resources / "bin"
+    fake_runtime_bin = fake_resources / "runtime" / "bin"
+    empty_embeddings = fake_resources / "embeddings"
+    fake_bin.mkdir(parents=True)
+    fake_runtime_bin.mkdir(parents=True)
+    empty_embeddings.mkdir(parents=True)
+
+    siftark_target = fake_bin / "siftark-empty-emb-test"
+    siftark_target.write_text(
+        (PACKAGING_DIR / "siftark").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    siftark_target.chmod(0o755)
+    stub_py = fake_runtime_bin / "python3"
+    stub_py.write_text(
+        '#!/bin/sh\nprintf "FASTEMBED=%s\\n" "${FASTEMBED_CACHE_PATH:-}"\n',
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+
+    env = {"PATH": "/usr/bin:/bin", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
+    proc = subprocess.run(
+        [str(siftark_target), "doctor"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == "FASTEMBED="
+
+    # Python's weight-validated resolver ignores empty Resources/embeddings and uses user cache.
+    fake_user_cache = tmp_path / "user-cache"
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
+    monkeypatch.setattr(sys, "executable", str(stub_py))
+    monkeypatch.setattr(embeddings, "USER_EMBEDDING_CACHE_DIR", fake_user_cache)
+    monkeypatch.setattr(embeddings, "LEGACY_EMBEDDING_CACHE_DIR", tmp_path / "missing-legacy")
+    assert embeddings._bundled_embedding_cache_dir() is None
+    assert embeddings.resolve_embedding_cache_dir() == fake_user_cache
+
+    # Once valid weights exist inside Resources/embeddings, resolver selects the bundled dir.
+    (empty_embeddings / "model.onnx").write_bytes(b"\x08\x07" + b"\x12\x02hi" * 8)
+    (empty_embeddings / "tokenizer.json").write_text('{"version":"1.0"}', encoding="utf-8")
+    assert embeddings._bundled_embedding_cache_dir() == empty_embeddings.resolve()
+    assert embeddings.resolve_embedding_cache_dir() == empty_embeddings.resolve()

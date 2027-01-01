@@ -49,6 +49,12 @@ def _pragma_user_version_sql(version: int) -> str:
     return sql
 
 
+class _CatalogConnection(sqlite3.Connection):
+    """Weak-referenceable sqlite3.Connection subclass for per-connection caches."""
+
+    _siftark_persistent_ro: bool = False
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     """打开 catalog.sqlite 连接：强制外键 + sqlite3.Row 行工厂。
 
@@ -59,14 +65,17 @@ def connect(path: str | Path) -> sqlite3.Connection:
     （本地向量构建持写事务）与用户快速连续导入/抓取并发时会以
     ``database is locked`` 直接失败——本地单用户场景宁可写者排队等待。
     """
-    conn = sqlite3.connect(path, timeout=30.0)
+    conn = sqlite3.connect(path, timeout=30.0, factory=_CatalogConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-4096")
     path_str = str(path)
     if path_str != ":memory:" and "mode=ro" not in path_str:
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
     enabled = conn.execute("PRAGMA foreign_keys").fetchone()[0]
     if enabled != 1:
         conn.close()

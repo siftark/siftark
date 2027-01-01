@@ -22,7 +22,7 @@ vecindex 与（P3-4）混合排序代码。
 真实运行边界（铁律「测试结论必须有证据」）：
 
 - 默认 :meth:`FastembedProvider.embed_texts` 在独立本地进程按需加载
-  已缓存权重，子进程强制离线；空闲 60 秒回收，主进程不导入 ONNX。
+  已缓存权重，子进程强制离线；空闲 900 秒回收，主进程不导入 ONNX。
   仅显式 ``isolated=False`` 的内部原生模式保留 fastembed 的缓存获取行为；
 - 离线测试 / CI 一律注入 :class:`FakeEmbeddingProvider`，绝不触发真实
   模型加载（本模块离线测试只覆盖清洗逻辑与 caps 的纯元数据查询）。
@@ -30,12 +30,15 @@ vecindex 与（P3-4）混合排序代码。
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import shutil
+import stat
 import sys
+import tempfile
 import threading
 import uuid
 from collections import OrderedDict
@@ -85,6 +88,152 @@ LEGACY_EMBEDDING_CACHE_DIR = Path("~/.cache/fastembed")
 EMBEDDING_DIM = 1024
 MAX_TEXT_CHARS = 8000
 _MIN_ONNX_BYTES = 16
+REVISION_CACHE_FILENAME = ".siftark_revision_cache.json"
+_REVISION_CACHE_VERSION = 1
+_MAX_REVISION_CACHE_BYTES = 1024 * 1024
+
+
+def _valid_file_stamp(value: object) -> bool:
+    return isinstance(value, list) and len(value) == 5 and all(type(x) is int for x in value)
+
+
+def _valid_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def _has_symlink(root: Path, paths: Sequence[Path]) -> bool:
+    try:
+        if stat.S_ISLNK(os.lstat(root).st_mode):
+            return True
+    except OSError:
+        return True
+    checked_dirs: set[Path] = {root}
+    for path in paths:
+        try:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                return True
+            parent = path.parent
+            while parent != root and parent not in checked_dirs:
+                if stat.S_ISLNK(os.lstat(parent).st_mode):
+                    return True
+                checked_dirs.add(parent)
+                if parent == parent.parent:
+                    break
+                parent = parent.parent
+        except OSError:
+            return True
+    return False
+
+
+def _read_revision_cache(
+    cache_root: Path, model_name: str, model_dir_key: str
+) -> dict[str, tuple[list[int], str]] | None:
+    sidecar = cache_root / REVISION_CACHE_FILENAME
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(sidecar, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= _MAX_REVISION_CACHE_BYTES:
+                return None
+            data = json.loads(fh.read())
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != _REVISION_CACHE_VERSION
+        or data.get("model") != model_name
+        or data.get("model_dir") != model_dir_key
+        or not isinstance(data.get("files"), dict)
+    ):
+        return None
+    parsed: dict[str, tuple[list[int], str]] = {}
+    for rel_path, entry in data["files"].items():
+        if (
+            not isinstance(rel_path, str)
+            or not isinstance(entry, list)
+            or len(entry) != 2
+            or not _valid_file_stamp(entry[0])
+            or not _valid_sha256_hex(entry[1])
+        ):
+            return None
+        parsed[rel_path] = (entry[0], entry[1])
+    return parsed
+
+
+def _is_inside_app_bundle(path: Path) -> bool:
+    return any(part.lower().endswith(".app") for part in path.parts)
+
+
+def _write_revision_cache(
+    cache_root: Path,
+    model_name: str,
+    model_dir_key: str,
+    entries: dict[str, tuple[list[int], str]],
+) -> None:
+    if _is_inside_app_bundle(cache_root):
+        return
+    payload = {
+        "version": _REVISION_CACHE_VERSION,
+        "model": model_name,
+        "model_dir": model_dir_key,
+        "files": {rel: [stamp, digest] for rel, (stamp, digest) in sorted(entries.items())},
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sidecar = cache_root / REVISION_CACHE_FILENAME
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f"{REVISION_CACHE_FILENAME}.",
+            suffix=".tmp",
+            dir=str(cache_root),
+        )
+        tmp_path = Path(tmp_name)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, sidecar)
+        tmp_path = None
+    except OSError as exc:
+        logger.debug("跳过写入 embedding 指纹缓存（%s）", type(exc).__name__)
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def _iter_embed_batches(
+    texts: Sequence[str], *, max_batch_size: int, max_pad_budget: int
+) -> list[list[str]]:
+    """Split texts into batches bounded by both item count and padded length product."""
+    batches: list[list[str]] = []
+    batch: list[str] = []
+    longest = 0
+    for text in texts:
+        next_longest = max(longest, len(text))
+        # Bound padding as well as count. Long texts remain intact and
+        # are embedded alone, rather than discarding source content.
+        if batch and (
+            len(batch) >= max_batch_size
+            or (len(batch) + 1) * next_longest > max_pad_budget
+        ):
+            batches.append(batch)
+            batch, longest = [], 0
+        batch.append(text)
+        longest = max(longest, len(text))
+    if batch:
+        batches.append(batch)
+    return batches
 
 
 def _valid_onnx_file(path: Path) -> bool:
@@ -346,8 +495,9 @@ def clean_text(text: str) -> str:
 class FastembedProvider:
     """fastembed 本地 embedding（重对象：构造轻，首次 embed 才加载模型）。
 
-    - 构造轻；默认通过可回收的离线子进程运行，同一时刻一个推理、两条
-      计算线程。批次限制数量与填充长度，单条文本的清洗口径不变；
+    - 构造轻；默认通过可回收的离线子进程运行，同一时刻一个推理，默认线程
+      按 Apple Silicon P 核上限取 ``min(6, P 核)``。批次限制数量与填充长度，
+      批内按长度排序减少 padding，单条文本的清洗口径不变；
     - 默认 :meth:`caps` 返回固定模型元信息，不导入重依赖；自定义模型
       查已安装 fastembed 的元数据，未知模型如实失败；
     - 空文本（strip 后为空）→ 全零向量 + warning，不 raise（索引侧对
@@ -356,15 +506,17 @@ class FastembedProvider:
 
     def __init__(
         self, *, model: str = DEFAULT_EMBEDDING_MODEL, cache_dir: str | None = None,
-        isolated: bool = True, threads: int = 2,
+        isolated: bool = True, threads: int | None = None,
     ) -> None:
+        from siftark.search.embedding_process import default_embedding_threads
+
         self._model_name = model
         self._cache_dir = str(resolve_embedding_cache_dir(cache_dir))
         self._embedding: TextEmbedding | None = None
         self._load_lock = threading.Lock()
         self._weights_digest: dict[str, str] | None = None
         self._isolated = isolated
-        self._threads = threads
+        self._threads = default_embedding_threads() if threads is None else max(1, int(threads))
         self._worker = None
         self._call_lock = threading.RLock()
         self._state_lock = threading.RLock()
@@ -431,21 +583,38 @@ class FastembedProvider:
         targets = [i for i, text in enumerate(cleaned) if text]
         results: list[list[float] | None] = [None] * len(texts)
         if targets:
-            nonempty = [cleaned[i] for i in targets]
+            ordered_targets = sorted(targets, key=lambda i: len(cleaned[i]))
+            nonempty = [cleaned[i] for i in ordered_targets]
             if self._isolated:
                 vectors = self._embed_isolated(nonempty)
             else:
+                from siftark.search.embedding_process import (
+                    MAX_EMBED_BATCH_SIZE,
+                    MAX_EMBED_PAD_BUDGET,
+                )
+
                 if self._embedding is None:
                     with self._load_lock:
                         if self._embedding is None:
                             self._load_model()
-                vectors = self._embedding.embed(nonempty, batch_size=8)
-            for i, vector in zip(targets, vectors, strict=True):
+                vectors = []
+                for batch in _iter_embed_batches(
+                    nonempty,
+                    max_batch_size=MAX_EMBED_BATCH_SIZE,
+                    max_pad_budget=MAX_EMBED_PAD_BUDGET,
+                ):
+                    vectors.extend(self._embedding.embed(batch, batch_size=MAX_EMBED_BATCH_SIZE))
+            for i, vector in zip(ordered_targets, vectors, strict=True):
                 results[i] = [float(x) for x in vector]
         zero_dim = self.caps().dim  # caps 离线元数据查询，不加载模型
         return [r if r is not None else [0.0] * zero_dim for r in results]
 
     def _embed_isolated(self, texts: list[str]) -> list[list[float]]:
+        from siftark.search.embedding_process import (
+            MAX_EMBED_BATCH_SIZE,
+            MAX_EMBED_PAD_BUDGET,
+        )
+
         with self._call_lock:
             process = self._process()
             pinned = process.ensure_revision()
@@ -457,18 +626,11 @@ class FastembedProvider:
                     self._query_cache.move_to_end(key)
                     return [list(self._query_cache[key])]
             out: list[list[float]] = []
-            batch: list[str] = []
-            longest = 0
-            for text in texts:
-                next_longest = max(longest, len(text))
-                # Bound padding as well as count. Long texts remain intact and
-                # are embedded alone, rather than discarding source content.
-                if batch and (len(batch) >= 8 or (len(batch) + 1) * next_longest > 8192):
-                    out.extend(process.embed(batch))
-                    batch, longest = [], 0
-                batch.append(text)
-                longest = max(longest, len(text))
-            if batch:
+            for batch in _iter_embed_batches(
+                texts,
+                max_batch_size=MAX_EMBED_BATCH_SIZE,
+                max_pad_budget=MAX_EMBED_PAD_BUDGET,
+            ):
                 out.extend(process.embed(batch))
             with self._state_lock:
                 if self._closed:
@@ -584,34 +746,7 @@ class FastembedProvider:
             self._weights_digest = self._hash_model_dir()
         return self._weights_digest
 
-    def local_revision(self) -> dict:
-        """Worker-only fingerprint and file stamps, without exposing file paths in logs."""
-        from siftark.search.embedding_process import file_stamp
-
-        if self._isolated:
-            raise RuntimeError("worker_only")
-        if self._embedding is None:
-            self._load_model()
-        model = getattr(self._embedding, "model", None)
-        model_dir = getattr(model, "_model_dir", None)
-        paths = []
-        if model_dir is not None:
-            root = Path(model_dir)
-            paths = [p for p in sorted(root.glob("onnx/model.onnx*")) + [root / "tokenizer.json"]
-                     if p.is_file()]
-        before = {str(p.absolute()): file_stamp(str(p)) for p in paths}
-        if self._native_load_stamps and any(
-            self._native_load_stamps.get(path) != stamp for path, stamp in before.items()
-        ):
-            raise RuntimeError("weights_changed")
-        weights = self.weights_digest() or {}
-        after = {str(p.absolute()): file_stamp(str(p)) for p in paths}
-        if before != after:
-            raise RuntimeError("weights_changed")
-        return {"weights": weights, "files": after}
-
-    def _hash_model_dir(self) -> dict[str, str] | None:
-        """解析模型目录并对关键文件求 sha256（目录不可解析 → None）。"""
+    def _model_dir_paths(self) -> tuple[Path, list[Path]] | None:
         # getattr 链防御：fastembed 内部属性（snapshot 目录，实测
         # TextEmbedding(...).model._model_dir，见模块 docstring 的实装纪律）
         model = getattr(self._embedding, "model", None)
@@ -622,12 +757,107 @@ class FastembedProvider:
         if not root.is_dir():
             return None
         candidates = sorted(root.glob("onnx/model.onnx*")) + [root / "tokenizer.json"]
+        paths = [path for path in candidates if path.is_file()]
+        return (root, paths) if paths else None
+
+    def _revision_cache_target(self, root: Path) -> tuple[Path, str] | None:
+        try:
+            cache_root = Path(self._cache_dir).resolve()
+            root_resolved = root.resolve()
+            if _is_inside_app_bundle(cache_root) or _is_inside_app_bundle(root_resolved):
+                return None
+            bundled = _bundled_embedding_cache_dir()
+            if bundled is not None and cache_root == bundled.resolve():
+                return None
+            if not cache_root.is_dir():
+                return None
+            if root_resolved == cache_root:
+                return cache_root, "."
+            if cache_root in root_resolved.parents:
+                return cache_root, root_resolved.relative_to(cache_root).as_posix()
+        except OSError:
+            return None
+        return None
+
+    def local_revision(self) -> dict:
+        """Worker-only fingerprint and file stamps, without exposing file paths in logs."""
+        from siftark.search.embedding_process import file_stamp
+
+        if self._isolated:
+            raise RuntimeError("worker_only")
+        if self._embedding is None:
+            self._load_model()
+        model_paths = self._model_dir_paths()
+        paths = model_paths[1] if model_paths is not None else []
+        before = {str(p.absolute()): file_stamp(str(p)) for p in paths}
+        if self._native_load_stamps and any(
+            self._native_load_stamps.get(path) != stamp for path, stamp in before.items()
+        ):
+            raise RuntimeError("weights_changed")
+        if self._weights_digest is None and model_paths is not None:
+            self._weights_digest = self._hash_model_dir(
+                model_paths=model_paths, before_stamps=before
+            )
+        weights = self._weights_digest or {}
+        after = {str(p.absolute()): file_stamp(str(p)) for p in paths}
+        if before != after:
+            raise RuntimeError("weights_changed")
+        return {"weights": weights, "files": after}
+
+    def _hash_model_dir(
+        self,
+        *,
+        model_paths: tuple[Path, list[Path]] | None = None,
+        before_stamps: dict[str, list[int]] | None = None,
+    ) -> dict[str, str] | None:
+        """解析模型目录并对关键文件求 sha256（命中 sidecar 5 元组缓存则跳过哈希）。"""
+        from siftark.search.embedding_process import file_stamp
+
+        resolved = model_paths if model_paths is not None else self._model_dir_paths()
+        if resolved is None:
+            return None
+        root, paths = resolved
+        try:
+            stamps = (
+                before_stamps
+                if before_stamps is not None
+                else {str(p.absolute()): file_stamp(str(p)) for p in paths}
+            )
+        except OSError:
+            return None
+        rel_stamps = {p.relative_to(root).as_posix(): stamps[str(p.absolute())] for p in paths}
+        target = self._revision_cache_target(root)
+        if target is not None:
+            cache_root, model_dir_key = target
+            if not _has_symlink(root, paths):
+                cached = _read_revision_cache(cache_root, self._model_name, model_dir_key)
+                if (
+                    cached is not None
+                    and set(cached.keys()) == set(rel_stamps.keys())
+                    and all(cached[rel][0] == stamp for rel, stamp in rel_stamps.items())
+                ):
+                    return {rel: cached[rel][1] for rel in rel_stamps}
         digests = {
             path.relative_to(root).as_posix(): sha256_file(path)
-            for path in candidates
+            for path in paths
             if path.is_file()
         }
-        return digests or None
+        if not digests:
+            return None
+        if target is not None and set(digests.keys()) == set(rel_stamps.keys()):
+            try:
+                after_stamps = {str(p.absolute()): file_stamp(str(p)) for p in paths}
+            except OSError:
+                after_stamps = None
+            if after_stamps == stamps:
+                cache_root, model_dir_key = target
+                _write_revision_cache(
+                    cache_root,
+                    self._model_name,
+                    model_dir_key,
+                    {rel: (rel_stamps[rel], digests[rel]) for rel in digests},
+                )
+        return digests
 
 
 class FakeEmbeddingProvider:

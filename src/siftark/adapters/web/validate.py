@@ -24,8 +24,8 @@ JS 渲染空壳都可能以 200 返回，把它们当正文抓取并总结 = 把
 
 from __future__ import annotations
 
-import copy
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import lxml.etree
@@ -118,7 +118,7 @@ _STRUCTURAL_MEDIA_TAGS = frozenset({"img", "video", "iframe"})
 _CHROME_TAGS = frozenset({"header", "nav", "footer", "aside"})
 
 #: 文本抽取前剔除的标签（脚本/样式内容不是「可见文本」）
-_NONVISIBLE_TAGS = ("script", "style", "noscript", "template", "head")
+_NONVISIBLE_TAGS = frozenset({"script", "style", "noscript", "template", "head"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,20 +138,51 @@ class PageVerdict:
 
 
 def _clean_tree(html: str):
-    """解析并返回剔除 script/style 等非可见标签后的树（深拷贝，不改入参）。"""
-    root = lxml.html.fromstring(html)
-    tree = copy.deepcopy(root)
-    # 先快照再删子树，防止迭代期间 drop_tree() 跳掉后续节点（如 <noscript><style>）。
+    """Parse HTML and drop non-visible tags in place (preserved for overlay compatibility)."""
+    tree = lxml.html.fromstring(html)
     for bad in list(tree.iter(_NONVISIBLE_TAGS)):
         if bad.getparent() is not None:
             bad.drop_tree()
     return tree
 
 
+def _iter_visible(root) -> Iterator:
+    """Yield elements outside non-visible subtrees without copying or mutating ``root``."""
+    stack = [root]
+    while stack:
+        el = stack.pop()
+        tag = el.tag
+        if isinstance(tag, str) and tag.lower() in _NONVISIBLE_TAGS:
+            continue
+        yield el
+        children = list(el)
+        if children:
+            stack.extend(reversed(children))
+
+
 def _visible_text(tree) -> str:
-    """可见文本：body 语义（文档树本身）的 text_content，空白折叠。"""
-    text = tree.text_content() or ""
-    return " ".join(text.split())
+    """Visible text excluding non-visible subtrees (preserving element tails), collapsed."""
+    parts: list[str] = []
+
+    def _collect(el) -> None:
+        tag = el.tag
+        if isinstance(tag, str) and tag.lower() in _NONVISIBLE_TAGS:
+            return
+        if el.text:
+            parts.append(el.text)
+        for child in el:
+            child_tag = child.tag
+            if not isinstance(child_tag, str):
+                if child.tail:
+                    parts.append(child.tail)
+                continue
+            if child_tag.lower() not in _NONVISIBLE_TAGS:
+                _collect(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    _collect(tree)
+    return " ".join("".join(parts).split())
 
 
 def _in_chrome(el) -> bool:
@@ -165,13 +196,13 @@ def _in_chrome(el) -> bool:
 
 def _has_structural_content(tree) -> bool:
     """是否存在位于站点导航壳（header/nav/footer/aside）之外的结构内容。"""
-    for el in tree.iter():
+    for el in _iter_visible(tree):
         if not isinstance(el.tag, str):
             continue
         tag = el.tag.lower()
         if tag in _CHROME_TAGS or _in_chrome(el):
             continue
-        if tag in _STRUCTURAL_TAGS and (el.text_content() or "").strip():
+        if tag in _STRUCTURAL_TAGS and _visible_text(el):
             return True
         if tag in _STRUCTURAL_MEDIA_TAGS and (el.get("src") or "").strip():
             return True
@@ -180,18 +211,21 @@ def _has_structural_content(tree) -> bool:
 
 def _has_login_form_feature(tree) -> bool:
     """登录表单特征：password 输入框，或表单标识含 login/passport/signin 提示。"""
-    for el in tree.iter("input"):
-        if (el.get("type") or "").lower() == "password":
+    for el in _iter_visible(tree):
+        if not isinstance(el.tag, str):
+            continue
+        tag = el.tag.lower()
+        if tag == "input" and (el.get("type") or "").lower() == "password":
             return True
-    for form in tree.iter("form"):
-        for attr in ("action", "id", "class", "name"):
-            value = (form.get(attr) or "").lower()
-            if value and _LOGIN_HINT_RE.search(value):
-                return True
+        if tag == "form":
+            for attr in ("action", "id", "class", "name"):
+                value = (el.get(attr) or "").lower()
+                if value and _LOGIN_HINT_RE.search(value):
+                    return True
     return False
 
 
-def classify_page(html: str, url: str) -> PageVerdict:
+def classify_page(html: str, url: str, *, page_root=None) -> PageVerdict:
     """判定一个 200 响应是不是真正文（HTTP 200 ≠ 正文，铁律 6）。
 
     判定顺序即优先级：captcha → login_wall → preview_page → empty_shell
@@ -201,18 +235,24 @@ def classify_page(html: str, url: str) -> PageVerdict:
 
     :param html: 原始响应 HTML（不是 readability 输出）
     :param url: 页面 URL（仅作诊断语境；判定本身与 URL 无关）
+    :param page_root: 可选预解析 DOM 树（只读遍历，不复制不修改）
     :return: PageVerdict；ok=False 时 failure ∈ PAGE_FAILURES
     """
-    try:
-        tree = _clean_tree(html)
-    except (lxml.etree.LxmlError, ValueError):
-        # 无法解析的响应体不可能是正文：按空壳处理（走 needs_client 旁路人工看）
-        return PageVerdict._fail("empty_shell")
+    if page_root is not None:
+        tree = page_root
+    else:
+        try:
+            tree = lxml.html.fromstring(html)
+        except (lxml.etree.LxmlError, ValueError):
+            # 无法解析的响应体不可能是正文：按空壳处理（走 needs_client 旁路人工看）
+            return PageVerdict._fail("empty_shell")
 
     text = _visible_text(tree)
     lowered = text.lower()
     text_len = len(text)
-    has_form = next(tree.iter("form"), None) is not None
+    has_form = any(
+        isinstance(el.tag, str) and el.tag.lower() == "form" for el in _iter_visible(tree)
+    )
 
     if (
         has_form

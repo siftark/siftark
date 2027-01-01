@@ -9,6 +9,7 @@ from typing import Any
 
 from siftark.jobs.ulid import new_ulid
 from siftark.objects.layout import capture_dir
+from siftark.search.vecindex import record_deleted_doc_ids
 
 
 def register_video_capture(
@@ -49,7 +50,15 @@ def register_video_capture(
                 capture_dir(".", resource_id, capture_id).as_posix(),
             ),
         )
+        removed_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT doc_id FROM documents WHERE capture_id = ?", (capture_id,)
+            ).fetchall()
+        ]
         conn.execute("DELETE FROM documents WHERE capture_id = ?", (capture_id,))
+        if removed_ids:
+            record_deleted_doc_ids(conn, capture_id, removed_ids)
         for order, (start_ms, end_ms, text) in enumerate(subtitle_spans):
             # 平台原字幕提供精确时间码，保留每个 cue 的范围及平台给出的来源。
             conn.execute(

@@ -907,6 +907,7 @@ impl Render for Desk {
         };
         row()
             .size_full()
+            .image_cache(self.image_cache.clone())
             .items_stretch()
             .bg(rgb(p.paper))
             .text_color(rgb(p.text))

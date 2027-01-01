@@ -436,21 +436,26 @@ def test_plan_uniform_and_interval_and_cap() -> None:
 
 
 def test_sample_frames_shape_and_argv_whitelist(tmp_path: Path) -> None:
+    import threading
+
     media = tmp_path / "m.mp4"
     media.write_bytes(b"fake-media")
     seen: list[list[str]] = []
+    lock = threading.Lock()
 
     def runner(argv: list[str]) -> None:
-        seen.append(argv)
+        with lock:
+            seen.append(argv)
         Path(argv[-1]).write_bytes(b"\xff\xd8jpg-bytes")
 
     frames = sample_frames(
         media, duration_ms=10_000, strategy=UniformStrategy(n_frames=2),
         tmp_dir=tmp_path, runner=runner,
     )
+    by_out = {argv[-1]: argv for argv in seen}
     # argv 是固定形状字面白名单（无 -exec/协议/管道注入面；路径为唯一变量位）
     allowed_opts = {"-hide_banner", "-loglevel", "-y", "-ss", "-i", "-frames:v", "-q:v"}
-    assert seen[0] == [
+    assert by_out[str(tmp_path / "frame-0000.jpg")] == [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
         "-ss", "0.000", "-i", str(media),
         "-frames:v", "1", "-q:v", "2", str(tmp_path / "frame-0000.jpg"),
@@ -462,6 +467,34 @@ def test_sample_frames_shape_and_argv_whitelist(tmp_path: Path) -> None:
     assert [f.t_ms for f in frames] == [0, 5_000]
     assert frames[0].jpeg == b"\xff\xd8jpg-bytes"
     assert frames[0].sha256 == hashlib.sha256(b"\xff\xd8jpg-bytes").hexdigest()
+
+
+def test_sample_frames_parallel_preserves_timestamp_order(tmp_path: Path) -> None:
+    import threading
+
+    media = tmp_path / "m.mp4"
+    media.write_bytes(b"fake-media")
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    def runner(argv: list[str]) -> None:
+        barrier.wait()  # proves frames are extracted concurrently
+        ss = argv[argv.index("-ss") + 1]
+        Path(argv[-1]).write_bytes(f"frame-{ss}".encode())
+
+    frames = sample_frames(
+        media,
+        duration_ms=8_000,
+        strategy=UniformStrategy(n_frames=4),
+        tmp_dir=tmp_path,
+        runner=runner,
+    )
+    assert [f.t_ms for f in frames] == [0, 2_000, 4_000, 6_000]
+    assert [f.jpeg for f in frames] == [
+        b"frame-0.000",
+        b"frame-2.000",
+        b"frame-4.000",
+        b"frame-6.000",
+    ]
 
 
 def test_sample_frames_runner_failure_and_empty(tmp_path: Path) -> None:

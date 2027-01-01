@@ -206,3 +206,65 @@ def test_verify_raster_bytes_accepts_uppercase_suffix():
     meta = verify_raster_bytes(_png_bytes(), ".PNG")
     assert meta.format == "PNG"
     assert meta.frames == 1
+
+
+def test_shared_byte_budget_enforces_aggregate_cap_concurrently(tmp_path):
+    """6 concurrent 7 MiB downloads under a 32 MiB cap never exceed 32 MiB."""
+    import struct
+    import threading
+    import zlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    from siftark.media.safe_media import SharedByteBudget
+
+    base_png = _png_bytes(size=(4, 4))
+    # Insert a valid PNG tEXt chunk so the image is 7 MiB yet Pillow decodes instantly.
+    target_bytes = 7 * 1024 * 1024
+    pad_len = target_bytes - len(base_png) - 12 - 4
+    chunk_data = b"pad\x00" + (b"x" * pad_len)
+    chunk_crc = zlib.crc32(b"tEXt" + chunk_data) & 0xFFFFFFFF
+    text_chunk = (
+        struct.pack(">I", len(chunk_data)) + b"tEXt" + chunk_data + struct.pack(">I", chunk_crc)
+    )
+    big_png = base_png[:-12] + text_chunk + base_png[-12:]
+    assert len(big_png) == target_bytes
+
+    cap = 32 * 1024 * 1024
+    chunk_size = 256 * 1024
+    barrier = threading.Barrier(6, timeout=5.0)
+    guard = _guard(tmp_path)
+    budget = SharedByteBudget(cap)
+    policy = MediaPolicy(
+        allowed_mime=STATIC_RASTER_MIME,
+        max_per_file_bytes=8 * 1024 * 1024,
+        max_total_bytes=cap,
+    )
+
+    class _BarrierStream(httpx.SyncByteStream):
+        def __iter__(self):
+            barrier.wait()
+            for off in range(0, len(big_png), chunk_size):
+                yield big_png[off : off + chunk_size]
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png"},
+            stream=_BarrierStream(),
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    def _download(idx: int):
+        with SafeMediaSession(guard, policy, transport=transport, budget=budget) as session:
+            return session.fetch(f"https://cdn.example.com/big-{idx}.png")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_download, range(6)))
+
+    saved = [r for r in results if r.status == "saved"]
+    accepted_bytes = sum(len(r.data) for r in saved if r.data is not None)
+    assert budget.used <= cap
+    assert accepted_bytes <= cap
+    assert len(saved) <= 4
+    assert any(r.reason == "budget_exceeded" for r in results)

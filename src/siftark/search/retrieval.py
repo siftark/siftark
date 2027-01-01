@@ -29,8 +29,13 @@ import sqlite3
 from dataclasses import dataclass
 
 from siftark.search.embeddings import EmbeddingProvider
-from siftark.search.hybrid import HybridHit, _as_hybrid, search_hybrid
-from siftark.search.keyword import MAX_HITS_PER_RESOURCE, search_keyword
+from siftark.search.hybrid import (
+    HybridHit,
+    _HybridCandidate,
+    _hydrate_hybrid_candidate,
+    _search_hybrid_candidates,
+)
+from siftark.search.keyword import MAX_HITS_PER_RESOURCE, _search_keyword_candidates
 from siftark.search.scope import SearchScope, scope_hash
 
 __all__ = [
@@ -177,31 +182,32 @@ def search_scoped(
         scope=effective_scope,
     )
     if embedder is None:
-        outcome = search_keyword(conn, query, **engine_common)
-        # 统一命中形态：keyword 路径的 KeywordHit → HybridHit 超集
+        outcome = _search_keyword_candidates(conn, query, **engine_common)
+        # 统一命中形态：keyword 路径候选 → HybridCandidate 超集
         # （channels=(channel,)；mode 保持 keyword 引擎口径——service 层
         # 纯关键词搜索的 mode 字符串不变）
         full = tuple(
-            _as_hybrid(hit, channels=(hit.channel,), final_score=hit.score)
-            for hit in outcome.hits
+            _HybridCandidate(keyword=cand, channels=(cand.channel,), final_score=cand.score)
+            for cand in outcome.hits
         )
         mode = outcome.mode
         note = outcome.note
     else:
-        outcome_h = search_hybrid(conn, query, embedder=embedder, **engine_common)
+        outcome_h = _search_hybrid_candidates(conn, query, embedder=embedder, **engine_common)
         full = outcome_h.hits
         mode = outcome_h.mode
         note = outcome_h.note
 
     total = len(full)
 
-    def _anchor_key(hit) -> str:
-        return hit.doc_id if hit.doc_id is not None else f"meta:{hit.resource_id}:{hit.channel}"
+    def _anchor_key(cand: _HybridCandidate) -> str:
+        kw = cand.keyword
+        return kw.doc_id if kw.doc_id is not None else f"meta:{kw.resource_id}:{kw.channel}"
 
     consistency: str | None = None
     if cursor is not None and anchor is not None:
         try:
-            anchor_index = [_anchor_key(hit) for hit in full].index(anchor)
+            anchor_index = [_anchor_key(cand) for cand in full].index(anchor)
         except ValueError:
             anchor_index = -1
         if anchor_index != offset - 1:
@@ -210,13 +216,14 @@ def search_scoped(
         # 锚点未漂移却翻出界 = 翻页参数错误（契约 §3.1：明确报错，非「无资料」）
         raise BadCursorError
 
-    page = full[offset : offset + limit]
+    page_cands = full[offset : offset + limit]
     next_cursor: str | None = None
     if offset + limit < total:
-        last_sort_key = _anchor_key(page[-1]) if page else anchor
+        last_sort_key = _anchor_key(page_cands[-1]) if page_cands else anchor
         next_cursor = _encode_cursor(current_hash, offset + limit, last_sort_key)
+    page = tuple(_hydrate_hybrid_candidate(conn, cand) for cand in page_cands)
     return ScopedOutcome(
-        hits=tuple(page),
+        hits=page,
         total=total,
         mode=mode,
         next_cursor=next_cursor,

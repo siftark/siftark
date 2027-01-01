@@ -110,6 +110,21 @@ def test_detect_pauses_midpoints(monkeypatch) -> None:
     assert str(Path("a.m4a")) in argv
 
 
+def test_detect_pauses_skips_ffmpeg_when_within_max_seg(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return _completed(argv, stderr=_SILENCE_STDERR)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert detect_pauses(Path("short.m4a"), duration_s=300.0) == ()
+    assert detect_pauses(Path("exact.m4a"), duration_s=900.0) == ()
+    assert calls == []
+    assert detect_pauses(Path("long.m4a"), duration_s=901.0) == pytest.approx((101.2, 901.2))
+    assert len(calls) == 1
+
+
 def test_detect_pauses_custom_params_in_argv(monkeypatch) -> None:
     seen: list[list[str]] = []
 

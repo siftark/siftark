@@ -86,7 +86,11 @@ from siftark.jobs.states import (
 from siftark.jobs.ulid import new_ulid
 from siftark.policy.engine import PermissionSnapshot
 from siftark.search.embeddings import EmbeddingProvider
-from siftark.search.vecindex import SourceChanged, prepare_capture_vectors
+from siftark.search.vecindex import (
+    SourceChanged,
+    prepare_capture_vectors,
+    record_deleted_doc_ids,
+)
 from siftark.service.derivations import current_derivation, new_derivation
 
 __all__ = [
@@ -322,12 +326,16 @@ def write_document_spans(
                 entry = bucket.pop(0)
                 chosen[ord_] = entry
                 reused_ids[entry[0]] = None
+        deleted_ids: list[str] = []
         for row in existing:
             if row["doc_id"] in reused_ids:
                 reused += 1
                 continue
             conn.execute("DELETE FROM documents WHERE doc_id=?", (row["doc_id"],))
+            deleted_ids.append(row["doc_id"])
             deleted += 1
+        if deleted_ids:
+            record_deleted_doc_ids(conn, capture_id, deleted_ids)
         for ord_, span in enumerate(kept):
             entry = chosen.get(ord_)
             if entry is not None:
