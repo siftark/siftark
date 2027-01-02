@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to build and publish (e.g. v0.1.1)"
+        description: "Git tag to build and publish (e.g. v0.2.0)"
         type: string
         required: true
       publish:
@@ -29,14 +29,52 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           test "$(uname -m)" = "arm64"
           printf '%s' "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+          echo "VERSION=${INPUT_TAG#v}" >> "$GITHUB_ENV"
 
       - name: Checkout tag
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
+
+      - name: Verify manifest versions match release tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 - "$INPUT_TAG" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import tomllib
+
+          expected = sys.argv[1].removeprefix("v")
+          cargo_ver = tomllib.loads(
+              pathlib.Path("desktop-native/Cargo.toml").read_text(encoding="utf-8")
+          )["package"]["version"]
+          pyproject_ver = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          manifest_ver = json.loads(
+              pathlib.Path("browser-extension/manifest.json").read_text(encoding="utf-8")
+          )["version"]
+
+          actual = {
+              "desktop-native/Cargo.toml": cargo_ver,
+              "pyproject.toml": pyproject_ver,
+              "browser-extension/manifest.json": manifest_ver,
+          }
+          mismatches = {k: v for k, v in actual.items() if v != expected}
+          if mismatches:
+              detail = ", ".join(f"{k}={v!r}" for k, v in mismatches.items())
+              raise SystemExit(
+                  f"Release tag version {expected!r} does not match manifests: {detail}"
+              )
+          print(f"Verified all release manifests equal {expected}")
+          PY
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -48,6 +86,14 @@ jobs:
           uv python install 3.12 --python-preference only-managed
           uv sync --frozen --python 3.12 --python-preference only-managed
 
+      - name: Pre-build architecture and OSS hygiene gates
+        run: |
+          set -euo pipefail
+          uv run --frozen --python 3.12 --python-preference only-managed \
+            python -B scripts/architecture.py --check
+          uv run --frozen --python 3.12 --python-preference only-managed \
+            python -B scripts/check_oss_hygiene.py
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -56,13 +102,184 @@ jobs:
         with:
           workspaces: desktop-native
 
-      - name: Build and verify release artifacts
+      - name: Configure optional Apple Developer ID signing
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGN_IDENTITY" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/siftark-signing.keychain-db"
+            KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+            CERT_PATH="$RUNNER_TEMP/siftark-dev-id.p12"
+            trap 'rm -f "$CERT_PATH"' EXIT
+
+            printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            chmod 600 "$CERT_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r kc; do
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              kc="${kc%\"}"
+              kc="${kc#\"}"
+              [ -n "$kc" ] && EXISTING_KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+
+            echo "SIGNING_MODE=developer_id" >> "$GITHUB_ENV"
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+            if [ -n "$APPLE_NOTARY_KEY_BASE64" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
+              echo "NOTARIZE_MODE=api_key" >> "$GITHUB_ENV"
+            elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
+              echo "NOTARIZE_MODE=apple_id" >> "$GITHUB_ENV"
+            else
+              echo "NOTARIZE_MODE=none" >> "$GITHUB_ENV"
+            fi
+            echo "Developer ID signing configured (notarization mode determined)."
+          else
+            echo "SIGNING_MODE=ad_hoc" >> "$GITHUB_ENV"
+            echo "NOTARIZE_MODE=none" >> "$GITHUB_ENV"
+            echo "Apple Developer ID secrets not configured; falling back to ad-hoc signing."
+          fi
+          echo "NOTARIZED=false" >> "$GITHUB_ENV"
+
+      - name: Build and verify release artifacts
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          BUILD_ARGS=(--without-embeddings --dmg --extension-zip)
+          if [ "$SIGNING_MODE" = "developer_id" ]; then
+            BUILD_ARGS+=(--sign-identity "$APPLE_SIGN_IDENTITY")
+          fi
           uv run --frozen --python 3.12 --python-preference only-managed \
-            python -B packaging/macos/build_native.py --without-embeddings --dmg --extension-zip
+            python -B packaging/macos/build_native.py "${BUILD_ARGS[@]}"
+
+          DIST_DIR="dist/Siftark-${VERSION}"
+          APP_BUNDLE="${DIST_DIR}/Siftark.app"
+          DMG_FILE="dist/Siftark-${VERSION}-arm64.dmg"
+          EXT_FILE="dist/siftark-browser-extension-${VERSION}.zip"
+
+          test -d "$APP_BUNDLE"
+          test -f "$DMG_FILE"
+          test -f "$EXT_FILE"
+          test -f dist/SHA256SUMS.txt
+
+          codesign --verify --deep --strict "$APP_BUNDLE"
+          uv run --frozen --python 3.12 --python-preference only-managed \
+            python -B scripts/check_oss_hygiene.py --scan-dir "$DIST_DIR"
+
+          CLI="${APP_BUNDLE}/Contents/Resources/bin/siftark"
+          SMOKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_HOME"' EXIT
+          HOME="$SMOKE_HOME" SIFTARK_LIBRARY_ROOT="$SMOKE_HOME/vault" "$CLI" --help
+          HOME="$SMOKE_HOME" SIFTARK_LIBRARY_ROOT="$SMOKE_HOME/vault" "$CLI" version --json
+          HOME="$SMOKE_HOME" SIFTARK_LIBRARY_ROOT="$SMOKE_HOME/vault" "$CLI" capabilities --json
+          HOME="$SMOKE_HOME" SIFTARK_LIBRARY_ROOT="$SMOKE_HOME/vault" "$CLI" embeddings status
+
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
-          codesign --verify --deep --strict dist/Siftark-*/Siftark.app
           cat dist/SHA256SUMS.txt
+
+      - name: Notarize, staple, and Gatekeeper-assess signed release
+        if: env.SIGNING_MODE == 'developer_id' && env.NOTARIZE_MODE != 'none'
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="dist/Siftark-${VERSION}"
+          APP_BUNDLE="${DIST_DIR}/Siftark.app"
+          DMG_FILE="dist/Siftark-${VERSION}-arm64.dmg"
+          EXT_FILE="dist/siftark-browser-extension-${VERSION}.zip"
+
+          if [ "$NOTARIZE_MODE" = "api_key" ]; then
+            NOTARY_KEY_FILE="$RUNNER_TEMP/notary-key.p8"
+            trap 'rm -f "$NOTARY_KEY_FILE"' EXIT
+            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_FILE"
+            chmod 600 "$NOTARY_KEY_FILE"
+            xcrun notarytool submit "$DMG_FILE" \
+              --key "$NOTARY_KEY_FILE" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait
+          else
+            xcrun notarytool submit "$DMG_FILE" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --wait
+          fi
+
+          xcrun stapler staple "$DMG_FILE"
+          xcrun stapler validate "$DMG_FILE"
+          xcrun stapler staple "$APP_BUNDLE"
+          xcrun stapler validate "$APP_BUNDLE"
+
+          spctl --assess --type open --context context:primary-signature -vv "$DMG_FILE"
+          spctl --assess --type execute -vv "$APP_BUNDLE"
+
+          # Refresh checksums and VERSION.json after stapling appends the ticket to the DMG.
+          python3 - "$VERSION" "$DMG_FILE" "$EXT_FILE" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          version, dmg_str, ext_str = sys.argv[1:4]
+          dmg_path = pathlib.Path(dmg_str)
+          ext_path = pathlib.Path(ext_str)
+
+          def sha256(path: pathlib.Path) -> str:
+              with path.open("rb") as fh:
+                  return hashlib.file_digest(fh, "sha256").hexdigest()
+
+          dmg_sha = sha256(dmg_path)
+          ext_sha = sha256(ext_path)
+          sums_lines = [
+              f"{sha}  {path.name}\n"
+              for sha, path in sorted(
+                  [(dmg_sha, dmg_path), (ext_sha, ext_path)],
+                  key=lambda item: item[1].name,
+              )
+          ]
+          pathlib.Path("dist/SHA256SUMS.txt").write_text("".join(sums_lines), encoding="utf-8")
+
+          manifest_path = pathlib.Path(f"dist/Siftark-{version}/VERSION.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          manifest["notarized"] = True
+          manifest["dmg"] = {
+              "file": dmg_path.name,
+              "bytes": dmg_path.stat().st_size,
+              "sha256": dmg_sha,
+          }
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          echo "NOTARIZED=true" >> "$GITHUB_ENV"
+
+      - name: Clean up ephemeral signing keychain
+        if: always() && env.KEYCHAIN_PATH != ''
+        run: |
+          security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -f "$RUNNER_TEMP/siftark-dev-id.p12" "$RUNNER_TEMP/notary-key.p8"
 
       - name: Generate release notes and publish GitHub Release
         env:
@@ -71,15 +288,16 @@ jobs:
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          python3 - "$TAG" "$RUNNER_TEMP/release-notes.md" <<'PY'
+          python3 - "$TAG" "$RUNNER_TEMP/release-notes.md" "$SIGNING_MODE" "$NOTARIZED" <<'PY'
           import json
           import pathlib
           import re
           import sys
 
-          tag = sys.argv[1]
-          notes_path = pathlib.Path(sys.argv[2])
+          tag, notes_str, signing_mode, notarized_str = sys.argv[1:5]
+          notes_path = pathlib.Path(notes_str)
           version = tag.removeprefix("v")
+          notarized = notarized_str.lower() == "true"
           manifest_path = pathlib.Path(f"dist/Siftark-{version}/VERSION.json")
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
           build = manifest["build"]
@@ -91,50 +309,78 @@ jobs:
           sums_bytes = pathlib.Path("dist/SHA256SUMS.txt").stat().st_size
 
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-          heading_re = re.compile(rf"^## v{re.escape(version)}\b.*?(?=^---\s*$|^## v|\Z)", re.MULTILINE | re.DOTALL)
+          heading_re = re.compile(
+              rf"^## v{re.escape(version)}\b.*?(?=^---\s*$|^## v|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
           match = heading_re.search(changelog)
           changelog_section = match.group(0).strip() if match else f"Release {tag} (Build {build})."
 
-          body = f"""# Siftark {tag} · 纸燕 Build {build}
+          if signing_mode == "developer_id" and notarized:
+              signing_step = (
+                  "2. Signed with Apple Developer ID (Hardened Runtime) and notarized by Apple "
+                  "(no quarantine workaround needed)."
+              )
+          elif signing_mode == "developer_id":
+              signing_step = (
+                  "2. Signed with Apple Developer ID (Hardened Runtime; not notarized on this build). "
+                  "If macOS Gatekeeper prompts on first launch, remove the quarantine attribute once:\n"
+                  "   ```bash\n"
+                  "   xattr -dr com.apple.quarantine /Applications/Siftark.app\n"
+                  "   ```"
+              )
+          else:
+              signing_step = (
+                  "2. This build is ad-hoc signed. Remove the macOS quarantine flag once before first launch:\n"
+                  "   ```bash\n"
+                  "   xattr -dr com.apple.quarantine /Applications/Siftark.app\n"
+                  "   ```"
+              )
 
-          {changelog_section}
-
-          ---
-
-          ## Install / 安装与升级
-
-          ### 1. macOS Desktop App (`{dmg['file']}`)
-          1. Download `{dmg['file']}` and drag **Siftark.app** into `/Applications`.
-          2. Wave 1 is ad-hoc signed. Remove the macOS quarantine flag once before first launch:
-             ```bash
-             xattr -dr com.apple.quarantine /Applications/Siftark.app
-             ```
-          3. Launch **Siftark.app** (existing vaults on Schema v8 prompt for backup-first upgrade before migrating).
-
-          ### 2. Browser Clipper Extension (`{ext['file']}`)
-          1. Unzip `{ext['file']}` into a permanent folder (deterministic ID `lelolfnjjhaojeebbomcagliehhmninm`).
-          2. Reload or load unpacked in `chrome://extensions` (or Arc / Brave / Edge / Vivaldi extensions) with **Developer mode** enabled.
-
-          ---
-
-          ## Checksums (SHA-256)
-
-          | Asset | Size | SHA-256 |
-          | :--- | :--- | :--- |
-          | `{dmg['file']}` | {dmg_mib} | `{dmg['sha256']}` |
-          | `{ext['file']}` | {ext_kib} | `{ext['sha256']}` |
-          | `SHA256SUMS.txt` | {sums_bytes} B | verifies both archives above |
-
-          Licensed under **Apache-2.0** (see [`TRADEMARKS.md`](https://github.com/siftark/siftark/blob/main/TRADEMARKS.md)).
-          """
-          notes_path.write_text("\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n", encoding="utf-8")
-          print(f"Generated release notes for {tag} (Build {build})")
+          body = "\n".join(
+              [
+                  f"# Siftark {tag} · 纸燕 Build {build}",
+                  "",
+                  changelog_section,
+                  "",
+                  "---",
+                  "",
+                  "## Install / 安装与升级",
+                  "",
+                  f"### 1. macOS Desktop App (`{dmg['file']}`)",
+                  f"1. Download `{dmg['file']}` and drag **Siftark.app** into `/Applications`.",
+                  signing_step,
+                  "3. Launch **Siftark.app** (existing vaults on older schemas prompt for backup-first upgrade before migrating).",
+                  "",
+                  f"### 2. Browser Clipper Extension (`{ext['file']}`)",
+                  f"1. Unzip `{ext['file']}` into a permanent folder (deterministic ID `lelolfnjjhaojeebbomcagliehhmninm`).",
+                  "2. Reload or load unpacked in `chrome://extensions` (or Arc / Brave / Edge / Vivaldi extensions) with **Developer mode** enabled.",
+                  "",
+                  "---",
+                  "",
+                  "## Checksums (SHA-256)",
+                  "",
+                  "| Asset | Size | SHA-256 |",
+                  "| :--- | :--- | :--- |",
+                  f"| `{dmg['file']}` | {dmg_mib} | `{dmg['sha256']}` |",
+                  f"| `{ext['file']}` | {ext_kib} | `{ext['sha256']}` |",
+                  f"| `SHA256SUMS.txt` | {sums_bytes} B | verifies both archives above |",
+                  "",
+                  "Licensed under **Apache-2.0** (see [`TRADEMARKS.md`](https://github.com/siftark/siftark/blob/main/TRADEMARKS.md)).",
+                  "",
+              ]
+          )
+          notes_path.write_text(body, encoding="utf-8")
+          print(f"Generated release notes for {tag} (Build {build}, signing={signing_mode}, notarized={notarized})")
           PY
 
-          BUILD="$(python3 -c "import json; print(json.load(open('dist/Siftark-${TAG#v}/VERSION.json'))['build'])")"
+          BUILD="$(python3 -c "import json; print(json.load(open('dist/Siftark-${VERSION}/VERSION.json'))['build'])")"
           TITLE="Siftark ${TAG} (纸燕 · Build ${BUILD})"
-          DMG_FILE="$(ls dist/Siftark-*-arm64.dmg)"
-          EXT_FILE="$(ls dist/siftark-browser-extension-*.zip)"
+          DMG_FILE="dist/Siftark-${VERSION}-arm64.dmg"
+          EXT_FILE="dist/siftark-browser-extension-${VERSION}.zip"
+          test -f "$DMG_FILE"
+          test -f "$EXT_FILE"
+          test -f dist/SHA256SUMS.txt
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DMG_FILE" "$EXT_FILE" dist/SHA256SUMS.txt --clobber

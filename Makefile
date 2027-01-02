@@ -1,4 +1,4 @@
-.PHONY: install test test-live lint format architecture hygiene gate gate-offline clipper-check clipper-status clean clean-check native native-check native-offscreen native-bundle native-bundle-with-search package-wave1
+.PHONY: install test test-live lint format architecture hygiene gate gate-offline clipper-check clipper-status clean clean-check native native-check native-offscreen native-bundle native-bundle-with-search package-release package-wave1
 
 install: ## Install dependencies (including dev group) and sync uv.lock
 	uv sync
@@ -60,5 +60,7 @@ native-bundle: ## Build lean macOS Siftark.app bundle without offline embeddings
 native-bundle-with-search: ## Download pinned Qwen3 weights and bundle offline embeddings
 	uv run --frozen python -B packaging/macos/build_native.py --with-embeddings
 
-package-wave1: ## Build Wave 1 Siftark.app, Siftark-0.1.1-arm64.dmg, and siftark-browser-extension-0.1.1.zip
+package-release: ## Build release Siftark.app, versioned arm64 DMG, browser extension ZIP, and SHA256SUMS.txt
 	uv run --frozen python -B packaging/macos/build_native.py --without-embeddings --dmg --extension-zip
+
+package-wave1: package-release ## Compatibility alias for package-release
