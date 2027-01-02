@@ -16,16 +16,20 @@ Siftark handles untrusted internet content, local API credentials, personal read
 
 ## 2. Implemented Engineering Safeguards
 
-### 2.1 Pinned-IP Anti-SSRF Media Pipeline (`NetworkGuard` & `SafeMediaSession`)
+### 2.1 Pinned-IP Anti-SSRF Media & Fetch Pipeline (`NetworkGuard` & `SafeMediaSession`)
 
-All external web fetches, RSS/OPML polls, oEmbed calls, and image/cover downloads pass through `siftark.policy.network.NetworkGuard` and `siftark.media.safe_media.SafeMediaSession`:
+All external web fetches, RSS/OPML polls, oEmbed calls, image/cover downloads, and custom model endpoint downloads pass through `siftark.policy.network.NetworkGuard` and `siftark.media.safe_media.SafeMediaSession`:
 
-- **Unconditional Internal Target Blocklist**: Blocks `localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local & cloud metadata (`169.254.0.0/16`, including `169.254.169.254`), `::/128`, `::1/128`, ULA (`fc00::/7`), `fe80::/10`, CGNAT (`100.64.0.0/10`), multicast, non-global ranges, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
+- **Unconditional Internal Target Blocklist**: Blocks `localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, link-local & cloud metadata (`169.254.0.0/16`, including `169.254.169.254`), `::/128`, `::1/128`, ULA (`fc00::/7`), `fe80::/10`, CGNAT (`100.64.0.0/10`), multicast, 6to4/Teredo/NAT64, non-global ranges, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`).
 - **Literal Bypass Resistance**: Evaluates POSIX `inet_aton` IPv4 variants directly (decimal integers such as `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, shorthand `127.1`) before DNS resolution so resolver/client discrepancies cannot bypass the guard.
-- **DNS-Rebinding Protection (Pinned-IP Transport)**: `_PinnedPublicBackend` resolves and validates all public IPs upfront and opens TCP connections directly to the pinned public IP literal while keeping original-host TLS SNI and strict certificate verification (`verify=True`, `trust_env=False`). Unix domain sockets are unconditionally denied.
-- **Hop-by-Hop Redirect & Header Hygiene**: Disables automatic redirects (`follow_redirects=False`), validates every redirect hop manually (up to 3 hops), clears cookies, and strips `Cookie`, `Authorization`, and `Referer` headers (re-attaching only a policy-sanitized origin referer when explicitly allowed).
-- **Resource Exhaustion & Polyglot Defense**: Forces `Accept-Encoding: identity` (preventing decompression bombs), enforces streaming per-file and per-clip byte caps (defaults: `8 MiB` per image / `32 MiB` per clip; `4 MiB` / `8 MiB` for video covers; `2 MiB` / `512 px` for avatars), enforces shared wall-clock deadlines (`8 s` per request / `30 s` total), and performs full Pillow pixel decoding (`frames == 1` static raster check) before writing any image to the vault.
-- **Explicit Local-Model Allowlist**: `purpose="local_model"` is strictly separated from `purpose="fetch_external"` and allows only explicitly configured local endpoints (e.g., `127.0.0.1:11434` for Ollama).
+- **DNS-Rebinding Protection & 15s Pinned-IP DNS Cache**: `_PinnedHttpBackend` (`PinnedHttpTransport`) and `SafeMediaSession`'s `PinnedMediaTransport` resolve and validate all target IPs upfront via `NetworkGuard.resolve_public_ips` and open TCP connections directly to the pinned public IP literal while keeping original-host TLS SNI and strict certificate verification (`verify=True`, `trust_env=False`). Verified public-IP pins are cached per host for at most `15 s` (`DNS_PIN_CACHE_TTL_S = 15.0`, capped at `256` entries, immediately evicted on lookup or connect failure) to avoid repeated DNS storms without expanding rebinding windows. Unix domain sockets are unconditionally denied.
+- **Hop-by-Hop Redirect & Header Hygiene**: Disables automatic redirects (`follow_redirects=False`), validates every redirect hop manually (up to 3 hops in `SafeMediaSession`, up to 5 hops in web/feed fetchers), clears cookies, and strips `Cookie`, `Authorization`, and `Referer` headers (re-attaching only a policy-sanitized origin referer when explicitly allowed).
+- **Resource Exhaustion, Bounded Decompression & Polyglot Defense**:
+  - `SafeMediaSession` (images, covers, avatars) and metadata/API fetchers (`github.py`, `youtube/pipeline.py`, `linkcheck.py`, `shortlink.py`, `agent/network.py`) send `Accept-Encoding: identity` to eliminate decompression-bomb exposure entirely.
+  - Web page capture (`siftark.adapters.web.fetch`) and RSS/Atom feed polling (`siftark.adapters.web.syndication`) advertise `Accept-Encoding: gzip, identity` and stream compressed responses (`gzip`, `x-gzip`, `deflate`) through bounded `zlib.decompressobj` loops that cap **both** raw wire bytes and decompressed output bytes (`MAX_ARTICLE_BYTES = 8 MiB` for pages; `MAX_XML = 2 MiB` and a `24 s` wall-clock deadline for feeds), rejecting unsupported encodings and truncating or failing closed before decompression bombs can expand in memory.
+  - Media downloads enforce streaming per-file and per-clip byte caps (defaults: `8 MiB` per image / `32 MiB` per clip; `4 MiB` / `8 MiB` for video covers; `2 MiB` / `512 px` for avatars), shared wall-clock deadlines (`8 s` per request / `30 s` total), and full Pillow pixel decoding (`frames == 1` static raster check) before writing any image to the vault.
+- **Explicit Local-Model Allowlist & `probe_local_asr` Enforcement**: `purpose="local_model"` (`LOCAL_MODEL`) is strictly separated from `purpose="fetch_external"` (`FETCH_EXTERNAL`) and allows only explicitly configured loopback endpoints listed in `policy.network.local_service_allowlist` (e.g., `127.0.0.1:11434` for Ollama or local ASR). Non-transcribing reachability probes (`siftark.asr.destination.probe_local_asr` and `is_local_asr_ready`) enforce the same `NetworkGuard(..., LOCAL_MODEL)` allowlist, set `trust_env=False` and `follow_redirects=False`, and never send audio.
+- **Supply-Chain Verified Offline Embedding Downloads (`download_embeddings`)**: `siftark.search.embeddings.download_embeddings` (and `packaging/macos/offline_model.py`) fetches only the 6 pinned ONNX files from `Qdrant/Qwen3-Embedding-0.6B-onnx` at immutable commit `af95f2c416ffe9379369ad64f9113e865db6112c` with `token=False` (never transmitting user Hugging Face credentials), verifies every file against hardcoded canonical SHA-256 digests (`EMBEDDING_PINNED_FILES`), and validates any optional custom `hf_endpoint` through `NetworkGuard(..., FETCH_EXTERNAL)` plus mandatory `https://` scheme (passed explicitly per call without mutating process-global `HF_ENDPOINT`).
 
 ### 2.2 Two-Stage Credential & URL Redaction
 
@@ -33,7 +37,7 @@ Boundary sanitization (`siftark.export.redact` and `siftark.export.public_text`)
 
 - **URL Sanitization**: Strips userinfo (`user:pass@`), query strings, and fragments from displayed/exported HTTP(S) URLs while preserving balanced bracket/punctuation boundaries.
 - **Credential Shape Redaction**: Detects and replaces both plaintext and bounded multi-pass percent-encoded (`%3D`, `%253D`, etc.) credential patterns — including `Authorization` / `Cookie` / `Set-Cookie` headers, sensitive key-value assignments, JWTs (`eyJ...`), `Bearer` tokens, RFC 7617 `Basic` credentials, bare API keys (`sk-...`, `gh[pousr]_...`, etc.), and local `/Users/...`, `/home/...`, `~/...`, or vault absolute paths (`<library_root>/...`).
-- **MCP Read Boundary**: All 19 OSS MCP tools sanitize returned URLs, titles, outline node titles/paths, document blocks, source spans, and notes (when `include_notes=true`) before sending payloads to external AI hosts. `decision_log_tail` reads from the tail in bounded chunks (capped at `500` entries).
+- **MCP Read Boundary**: All 21 core OSS MCP tools (including `list_topics` and `read_resource_summary`) sanitize returned URLs, titles, topic metadata, summaries, outline node titles/paths, document blocks, source spans, and notes (when `include_notes=true`) before sending payloads to external AI hosts. `decision_log_tail` reads from the tail in bounded chunks (capped at `500` entries).
 - **Post-Serialization Leak Assertion**: Exports run `assert_no_leaks()` over the serialized JSON and Markdown output before writing; any match aborts the export and reports only the matched category/pattern, never echoing the offending text.
 
 ### 2.3 Non-Bypassable Human-in-the-Loop Approval Queue
@@ -58,7 +62,7 @@ When the companion Q&A agent runs bounded calculation or text-processing command
 
 - **Minimal Permissions**: The MV3 extension requests `activeTab`, `scripting`, `storage`, `nativeMessaging`, `contextMenus`, and `alarms`. It sets `"incognito": "not_allowed"` and enforces CSP `script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'none'`.
 - **Trusted-Context Storage**: Calls `chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })` so page scripts and content scripts cannot read queued clips or notes.
-- **Single-Packet Stdio IPC**: The Native Messaging host (`app.siftark.clipper`) handles one JSON packet per invocation (`≤768 KiB`), binds strictly to the configured extension origin, exposes no listening TCP/HTTP port, and replies only with `{"v":1,"status":"..."}` — never leaking local paths, titles, notes, or error stack traces back to the browser.
+- **Persistent & One-Shot Stdio IPC with Allowlisted `v4` Receipts**: The Native Messaging host (`app.siftark.clipper`) supports both persistent stdio framing (`chrome.runtime.connectNative`, closed automatically after 15 s idle in the extension) and one-shot `sendNativeMessage` fallback, enforcing a hard `≤768 KiB` packet cap (`MAX_PACKET`), zero listening TCP/HTTP ports, and strict extension-origin binding. On every packet, the persistent loop re-validates both the authorized extension origin and the active vault root (failing closed and disconnecting if either changes mid-session). Replies are restricted to strictly allowlisted status/receipt schemas — `{"v":1,"status":"..."}` or `v4` structured receipts (`{"v":4,"status":"...","saved_as":"...","queued_capture":bool,"images_saved":int,"images_failed":int}`) — never leaking local paths, titles, notes, identifiers, or error stack traces back to the browser.
 
 ### 2.6 Renderer & Inline Player Isolation
 
@@ -71,6 +75,7 @@ When the companion Q&A agent runs bounded calculation or text-processing command
 
 | Version | Security Support |
 | --- | --- |
+| `0.2.x` | Supported |
 | `0.1.x` | Supported |
 
 ---

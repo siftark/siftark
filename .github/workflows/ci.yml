@@ -58,6 +58,14 @@ jobs:
       - name: OSS hygiene & governance guard
         run: uv run python -B scripts/check_oss_hygiene.py
 
+      - name: Rust UI i18n CJK leakage guard (when present)
+        run: |
+          if [ -f scripts/check_i18n.py ]; then
+            uv run python -B scripts/check_i18n.py
+          else
+            echo "scripts/check_i18n.py not present; skipping."
+          fi
+
       - name: Offline pytest suite
         run: uv run pytest
 

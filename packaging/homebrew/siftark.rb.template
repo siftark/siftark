@@ -1,0 +1,32 @@
+# Homebrew Cask template for siftark/homebrew-tap (Casks/siftark.rb).
+# Replace __VERSION__ and __SHA256__ using the release's dist/SHA256SUMS.txt.
+cask "siftark" do
+  version "__VERSION__"
+  sha256 "__SHA256__"
+
+  url "https://github.com/siftark/siftark/releases/download/v#{version}/Siftark-#{version}-arm64.dmg"
+  name "Siftark"
+  desc "Local-first native AI knowledge vault and MCP memory for your clips"
+  homepage "https://github.com/siftark/siftark"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+  depends_on macos: ">= :sonoma"
+
+  app "Siftark.app"
+  binary "#{appdir}/Siftark.app/Contents/Resources/bin/siftark"
+
+  # Strictly excludes user vaults (~/Documents/Siftark Library,
+  # ~/Documents/Siftark Backups) and user config/secrets.
+  zap trash: [
+    "~/Library/Application Support/Siftark/Sample Library",
+    "~/Library/Application Support/Siftark/models",
+    "~/Library/Caches/app.siftark.desktop",
+    "~/Library/Preferences/app.siftark.desktop.plist",
+    "~/Library/Saved Application State/app.siftark.desktop.savedState",
+  ]
+end

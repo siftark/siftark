@@ -27,7 +27,35 @@ DEFAULT_BUNDLE_ID = "app.siftark.desktop"
 DEFAULT_HOST_NAME = "app.siftark.clipper"
 LEGAL_RESOURCE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.txt")
 EXTENSION_LEGAL_FILES = ("LICENSE", "NOTICE")
+REQUIRED_EXTENSION_FILES = (
+    "manifest.json",
+    "background.js",
+    "popup.html",
+    "popup.js",
+    "i18n.js",
+    "collectors.js",
+    "collectors.local.js",
+    "host_config.js",
+)
 NEUTRAL_RUNTIME_PREFIX = "/opt/siftark-runtime"
+_MACHO_MAGICS = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+        b"\xca\xfe\xba\xbf",
+        b"\xbf\xba\xfe\xca",
+    }
+)
+_LOCAL_ESM_IMPORT_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:import|export)[ \t]+"
+    r"(?:(?:type[ \t]+)?(?:\*[^;\n]*|[\w$]+|\{[^}]*\})"
+    r"(?:[ \t]*,[ \t]*(?:\*[^;\n]*|[\w$]+|\{[^}]*\}))?[ \t]+from[ \t]+)?"
+    r"""["'](\.[^"']+)["']"""
+)
 
 _SAFE_ICON_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_LAUNCHER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}-host$")
@@ -106,6 +134,155 @@ def _slugify(value: str) -> str:
 
 def is_valid_host_name(value: str) -> bool:
     return len(value) <= 128 and bool(_SAFE_HOST_NAME_RE.fullmatch(value))
+
+
+def normalize_sign_identity(value: str | None) -> str | None:
+    """Validate optional codesign identity; returns None for local ad-hoc signing."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Invalid --sign-identity: value must not be empty")
+    if cleaned == "-":
+        return None
+    if cleaned.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid --sign-identity: {value!r}")
+    return cleaned
+
+
+def build_codesign_args(
+    target: Path,
+    *,
+    sign_identity: str | None,
+    hardened_runtime: bool = True,
+    entitlements: Path | None = None,
+) -> list[str | Path]:
+    """Build deterministic codesign arguments (Developer ID hardened runtime or ad-hoc)."""
+    if sign_identity is None:
+        return ["codesign", "--force", "--sign", "-", "--timestamp=none", target]
+    cmd: list[str | Path] = ["codesign", "--force", "--sign", sign_identity]
+    if hardened_runtime:
+        cmd.extend(["--options", "runtime"])
+    cmd.append("--timestamp")
+    if hardened_runtime and entitlements is not None:
+        cmd.extend(["--entitlements", entitlements])
+    cmd.append(target)
+    return cmd
+
+
+def _is_macho_binary(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as stream:
+            return stream.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def _sign_file(
+    target: Path,
+    *,
+    sign_identity: str | None,
+    hardened_runtime: bool,
+    entitlements: Path | None = None,
+) -> None:
+    orig_mode: int | None = None
+    if target.is_file() and not target.is_symlink():
+        mode = target.stat().st_mode
+        if not (mode & 0o200):
+            orig_mode = mode
+            target.chmod(mode | 0o200)
+    try:
+        run(
+            *build_codesign_args(
+                target,
+                sign_identity=sign_identity,
+                hardened_runtime=hardened_runtime,
+                entitlements=entitlements,
+            )
+        )
+    finally:
+        if orig_mode is not None:
+            target.chmod(orig_mode)
+
+
+def _sign_bundle(
+    bundle: Path,
+    *,
+    sign_identity: str | None,
+    entitlements: Path | None = None,
+) -> None:
+    """Sign a .app bundle (inside-out for Developer ID hardened runtime; ad-hoc otherwise)."""
+    if sign_identity is not None:
+        resources = bundle / "Contents" / "Resources"
+        if resources.is_dir():
+            macho_files = [
+                path for path in resources.rglob("*") if _is_macho_binary(path)
+            ]
+            macho_files.sort(key=lambda p: (-len(p.parts), p.as_posix()))
+            for path in macho_files:
+                is_shared_lib = path.suffix.lower() in {".dylib", ".so"}
+                _sign_file(
+                    path,
+                    sign_identity=sign_identity,
+                    hardened_runtime=not is_shared_lib,
+                    entitlements=None if is_shared_lib else entitlements,
+                )
+    run(
+        *build_codesign_args(
+            bundle,
+            sign_identity=sign_identity,
+            hardened_runtime=True,
+            entitlements=entitlements,
+        )
+    )
+    run("codesign", "--verify", "--deep", "--strict", bundle)
+
+
+def build_version_manifest(
+    *,
+    version: str,
+    build: str | int,
+    app_name: str,
+    bundle_id: str,
+    host_name: str,
+    meta: dict[str, str | bool],
+    overlay_meta: dict[str, str | bool] | None,
+    built_at: str,
+    embeddings_revision: str | None,
+    sign_identity: str | None,
+    plugin_info: dict[str, list[str]],
+    copied_icons: list[str],
+    apps_manifest: dict[str, dict[str, object]],
+    dmg_artifact: dict[str, object] | None,
+    ext_zip_artifact: dict[str, object] | None,
+    sha256sums_paths: list[Path],
+) -> dict[str, object]:
+    """Assemble VERSION.json payload (never embedding raw signing identity strings)."""
+    return {
+        "version": version,
+        "build": int(build),
+        "app_name": app_name,
+        "bundle_id": bundle_id,
+        "host_name": host_name,
+        "signing_mode": "developer_id" if sign_identity is not None else "ad_hoc",
+        "git_commit": meta["commit"],
+        "git_branch": meta["branch"],
+        "git_dirty": meta["dirty"],
+        "overlay_git_commit": overlay_meta["commit"] if overlay_meta is not None else None,
+        "overlay_git_branch": overlay_meta["branch"] if overlay_meta is not None else None,
+        "overlay_git_dirty": overlay_meta["dirty"] if overlay_meta is not None else None,
+        "built_at": built_at,
+        "embeddings_revision": embeddings_revision,
+        "plugins": plugin_info["plugins"],
+        "plugin_launchers": plugin_info["launchers"],
+        "plugin_icons": copied_icons,
+        "apps": apps_manifest,
+        "dmg": dmg_artifact,
+        "extension_zip": ext_zip_artifact,
+        "sha256sums": [p.name for p in sha256sums_paths],
+    }
 
 
 def resolve_archive_targets(
@@ -499,8 +676,16 @@ def inspect_staged_plugins(
     }
 
 
-def _copy_extension_overlay(overlay_dirs: list[Path], target_ext: Path) -> None:
+def _copy_extension_overlay(overlay_dirs: list[Path], target_ext: Path) -> list[str]:
+    """Copy one or more extension overlays into ``target_ext``.
+
+    When multiple overlays supply a root ``collectors.local.js``, each module is
+    copied alongside sibling files as ``collectors.overlay.<N>.js`` and a static
+    ESM ``collectors.local.js`` aggregator is generated so overlays compose cleanly
+    in CLI order without clobbering each other or breaking relative ``./`` imports.
+    """
     skip_names = {".DS_Store", "__pycache__", "node_modules"}
+    collector_sources: list[Path] = []
     for raw_dir in overlay_dirs:
         overlay_root = raw_dir.expanduser().resolve()
         if not overlay_root.is_dir():
@@ -516,9 +701,83 @@ def _copy_extension_overlay(overlay_dirs: list[Path], target_ext: Path) -> None:
                 src = resolved
             if not src.is_file():
                 continue
+            if rel == Path("collectors.local.js"):
+                collector_sources.append(src)
+                continue
             dest = target_ext / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest)
+
+    if not collector_sources:
+        return []
+    if len(collector_sources) == 1:
+        dest = target_ext / "collectors.local.js"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(collector_sources[0], dest)
+        return ["collectors.local.js"]
+
+    composed_modules: list[tuple[str, str]] = []
+    used_names: set[str] = set()
+    for idx, src in enumerate(collector_sources, start=1):
+        candidate = f"collectors.overlay.{idx}.js"
+        suffix = 1
+        while candidate in used_names or (target_ext / candidate).exists():
+            candidate = f"collectors.overlay.{idx}_{suffix}.js"
+            suffix += 1
+        used_names.add(candidate)
+        shutil.copy2(src, target_ext / candidate)
+        composed_modules.append((f"overlay{idx}", candidate))
+
+    import_lines = [
+        f'import {ident} from "./{filename}";'
+        for ident, filename in composed_modules
+    ]
+    spread_lines = [f"  ...normalize({ident})," for ident, _ in composed_modules]
+    aggregator = "\n".join(
+        [
+            "// Auto-generated by build_native.py to compose multiple --extension-overlay"
+            " collector modules.",
+            *import_lines,
+            "",
+            "const normalize = (value) => (Array.isArray(value) ? value : value ? [value] : []);",
+            "",
+            "export default [",
+            *spread_lines,
+            "];",
+            "",
+        ]
+    )
+    (target_ext / "collectors.local.js").write_text(aggregator, encoding="utf-8")
+    return [filename for _, filename in composed_modules]
+
+
+def verify_extension_bundle(extension_dir: Path) -> None:
+    """Assert core MV3 files (including i18n.js) and all relative ES module imports exist."""
+    ext_root = extension_dir.resolve()
+    missing_core = [
+        name for name in REQUIRED_EXTENSION_FILES if not (ext_root / name).is_file()
+    ]
+    if missing_core:
+        raise RuntimeError(
+            "Packaged browser extension is missing required file(s): "
+            + ", ".join(missing_core)
+        )
+    missing_imports: list[str] = []
+    for js_file in sorted(ext_root.rglob("*")):
+        if not js_file.is_file() or js_file.suffix.lower() not in {".js", ".mjs"}:
+            continue
+        text = js_file.read_text(encoding="utf-8")
+        for match in _LOCAL_ESM_IMPORT_RE.finditer(text):
+            specifier = match.group(1)
+            resolved = (js_file.parent / specifier).resolve()
+            if not resolved.is_relative_to(ext_root) or not resolved.is_file():
+                rel_src = js_file.relative_to(ext_root).as_posix()
+                missing_imports.append(f"{rel_src} -> {specifier}")
+    if missing_imports:
+        raise RuntimeError(
+            "Packaged browser extension has unresolved ES module import(s): "
+            + ", ".join(missing_imports)
+        )
 
 
 def _copy_icons_overlay(overlay_dirs: list[Path], target_icons: Path) -> list[str]:
@@ -581,7 +840,13 @@ def write_sha256sums(artifacts: list[Path]) -> list[Path]:
     return written
 
 
-def _build_dmg(app_bundle: Path, dmg_path: Path, volume_name: str) -> Path:
+def _build_dmg(
+    app_bundle: Path,
+    dmg_path: Path,
+    volume_name: str,
+    *,
+    sign_identity: str | None = None,
+) -> Path:
     dmg_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dmg_path.parent, prefix=".dmg-") as temp:
         stage = Path(temp) / "root"
@@ -602,10 +867,21 @@ def _build_dmg(app_bundle: Path, dmg_path: Path, volume_name: str) -> Path:
             dmg_path,
             cwd=dmg_path.parent,
         )
+    if sign_identity is not None:
+        run(
+            *build_codesign_args(
+                dmg_path,
+                sign_identity=sign_identity,
+                hardened_runtime=False,
+            ),
+            cwd=dmg_path.parent,
+        )
+        run("codesign", "--verify", "--verbose=2", dmg_path, cwd=dmg_path.parent)
     return dmg_path
 
 
 def _build_extension_zip(extension_dir: Path, zip_path: Path, *, archive_dir: str) -> Path:
+    verify_extension_bundle(extension_dir)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     top_dir = Path(archive_dir)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
@@ -688,6 +964,21 @@ def main() -> None:
         help="Optional overlay Git repository path recorded in VERSION.json",
     )
     parser.add_argument(
+        "--sign-identity",
+        default=None,
+        help=(
+            "Optional macOS codesign identity (e.g. 'Developer ID Application: ...') "
+            "enabling hardened runtime (--options runtime --timestamp); "
+            "defaults to local ad-hoc signing ('-')"
+        ),
+    )
+    parser.add_argument(
+        "--entitlements",
+        type=Path,
+        default=None,
+        help="Optional entitlements plist path passed to codesign when --sign-identity is set",
+    )
+    parser.add_argument(
         "--dmg",
         action="store_true",
         help="Package the main .app bundle into a compressed UDZO .dmg",
@@ -739,6 +1030,17 @@ def main() -> None:
             f"Invalid --host-name: {args.host_name!r} "
             "(expected lowercase dot-separated ASCII/digits/underscores, <=128 chars)"
         )
+    try:
+        sign_identity = normalize_sign_identity(args.sign_identity)
+    except ValueError as exc:
+        parser.error(str(exc))
+    entitlements_path: Path | None = None
+    if args.entitlements is not None:
+        if sign_identity is None:
+            parser.error("--entitlements requires a non-ad-hoc --sign-identity.")
+        entitlements_path = args.entitlements.expanduser().resolve()
+        if not entitlements_path.is_file():
+            raise SystemExit(f"--entitlements file not found: {entitlements_path}")
     if args.sample_only and (args.embedding_cache or args.download_embeddings):
         parser.error("Sample-only bundle uses keyword search and does not bundle embeddings.")
 
@@ -891,6 +1193,7 @@ def main() -> None:
                         f"export const HOST_NAME = {json.dumps(args.host_name)};\n",
                         encoding="utf-8",
                     )
+                verify_extension_bundle(ext_target)
                 host_dest = browser / "host"
                 shutil.copy2(HERE / "browser-host", host_dest)
                 host_dest.chmod(0o755)
@@ -900,14 +1203,18 @@ def main() -> None:
                     extra_host.chmod(0o755)
             if not demo and snapshot is not None:
                 offline_model.bundle(snapshot, resources / "embeddings")
-            run("codesign", "--force", "--sign", "-", "--timestamp=none", bundle)
-            run("codesign", "--verify", "--deep", "--strict", bundle)
+            _sign_bundle(
+                bundle,
+                sign_identity=sign_identity,
+                entitlements=entitlements_path,
+            )
             _assert_no_host_path_leaks(bundle)
             apps_manifest[f"{name}.app"] = {
                 "bundle_id": bundle_id,
                 "executable": exe,
                 "executable_sha256": sha256_file(contents / "MacOS" / exe),
                 "codesign_verified": True,
+                "signing_mode": "developer_id" if sign_identity is not None else "ad_hoc",
             }
 
         if not args.sample_only:
@@ -916,7 +1223,12 @@ def main() -> None:
 
         dmg_artifact: dict[str, object] | None = None
         if dmg_target is not None:
-            _build_dmg(staging / f"{app_name}.app", dmg_target, app_name)
+            _build_dmg(
+                staging / f"{app_name}.app",
+                dmg_target,
+                app_name,
+                sign_identity=sign_identity,
+            )
             dmg_artifact = {
                 "file": dmg_target.name,
                 "bytes": dmg_target.stat().st_size,
@@ -945,27 +1257,24 @@ def main() -> None:
         for sums_path in sha256sums_paths:
             print(sums_path)
 
-        manifest = {
-            "version": version,
-            "build": int(build),
-            "app_name": app_name,
-            "bundle_id": args.bundle_id,
-            "host_name": args.host_name,
-            "git_commit": meta["commit"],
-            "git_branch": meta["branch"],
-            "git_dirty": meta["dirty"],
-            "overlay_git_commit": overlay_meta["commit"] if overlay_meta is not None else None,
-            "overlay_git_dirty": overlay_meta["dirty"] if overlay_meta is not None else None,
-            "built_at": built_at,
-            "embeddings_revision": offline_model.REVISION if snapshot is not None else None,
-            "plugins": plugin_info["plugins"],
-            "plugin_launchers": plugin_info["launchers"],
-            "plugin_icons": copied_icons,
-            "apps": apps_manifest,
-            "dmg": dmg_artifact,
-            "extension_zip": ext_zip_artifact,
-            "sha256sums": [p.name for p in sha256sums_paths],
-        }
+        manifest = build_version_manifest(
+            version=version,
+            build=build,
+            app_name=app_name,
+            bundle_id=args.bundle_id,
+            host_name=args.host_name,
+            meta=meta,
+            overlay_meta=overlay_meta,
+            built_at=built_at,
+            embeddings_revision=offline_model.REVISION if snapshot is not None else None,
+            sign_identity=sign_identity,
+            plugin_info=plugin_info,
+            copied_icons=copied_icons,
+            apps_manifest=apps_manifest,
+            dmg_artifact=dmg_artifact,
+            ext_zip_artifact=ext_zip_artifact,
+            sha256sums_paths=sha256sums_paths,
+        )
         (staging / "VERSION.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
