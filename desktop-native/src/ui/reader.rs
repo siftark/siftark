@@ -1,5 +1,46 @@
 use super::*;
-use gpui_component::label::Label;
+use gpui_component::{Selectable, label::Label, popover::Popover, text::TextView};
+
+#[derive(IntoElement)]
+struct RailOverflowTrigger {
+    id: ElementId,
+    label: &'static str,
+    p: Ink,
+    selected: bool,
+}
+
+impl Selectable for RailOverflowTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl RenderOnce for RailOverflowTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let p = self.p;
+        let label = self.label;
+        let btn = div();
+        #[cfg(feature = "ui-test")]
+        let btn = crate::ui_test::register(btn, self.id.clone());
+        btn.id(self.id)
+            .size(px(29.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .when(self.selected, |e| e.bg(rgb(p.hover)))
+            .hover(move |s| s.bg(rgb(p.hover)))
+            .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+            .child(glyph("ellipsis", 16., p.ink))
+    }
+}
 
 fn format_timecode(ms: u64) -> String {
     let total_secs = ms / 1000;
@@ -118,7 +159,10 @@ fn clean_x_block_text(raw: &str, role: Option<&str>) -> String {
         return raw.to_owned();
     };
     let head = first.trim();
-    let is_raw_url_header = (head.starts_with("引用帖 ") || head.starts_with("作者回复"))
+    let is_raw_url_header = (head.starts_with("引用帖 ")
+        || head.starts_with("作者回复")
+        || head.starts_with("Quoted post ")
+        || head.starts_with("Author reply"))
         && (head.contains("https://") || head.contains("http://"));
     if is_raw_url_header {
         let rest: Vec<&str> = lines.collect();
@@ -127,12 +171,101 @@ fn clean_x_block_text(raw: &str, role: Option<&str>) -> String {
     raw.to_owned()
 }
 
+fn responsive_player_height(reader_pane_w: f32) -> f32 {
+    let media_w = (reader_pane_w.min(824.) - 100. - 26.).clamp(240., 680.);
+    (media_w * 9. / 16.).round().clamp(156., 382.)
+}
+
 impl Ui<'_, '_> {
     pub(super) fn rail(&self, a: &Article) -> Div {
         let p = self.p;
         let mark = |field: &str, enabled: bool| {
             Act::Command("mark", json!({"rid":a.id,"field":field,"enabled":enabled}))
         };
+        let desk_weak = self.cx.entity().downgrade();
+        let has_capture = a.capture.is_some();
+        let article_url = a.url.clone();
+        let lbl_topics = self.t("加入专题", "Topics");
+        let lbl_details = self.t("标题与标签", "Title & Tags");
+        let lbl_export = self.t("导出此版本", "Export");
+        let lbl_versions = self.t("历史版本", "Versions");
+        let lbl_copy_url = self.t("复制原文链接", "Copy URL");
+        let more_popover = Popover::new("rail-overflow")
+            .anchor(Anchor::TopRight)
+            .p(px(5.))
+            .min_w(px(164.))
+            .trigger(RailOverflowTrigger {
+                id: "rail-more".into(),
+                label: self.t("更多操作", "More"),
+                p,
+                selected: false,
+            })
+            .content(move |_, _, cx| {
+                let pop = cx.entity().downgrade();
+                let menu_row =
+                    |id: &'static str, icon_name: &'static str, text: &'static str, act: Act| {
+                        let desk = desk_weak.clone();
+                        let pop = pop.clone();
+                        let item = div();
+                        #[cfg(feature = "ui-test")]
+                        let item = crate::ui_test::register(item, ElementId::from(id));
+                        item.id(id)
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .gap(px(8.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(p.hover)))
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                let _ = pop.update(cx, |st, cx| st.dismiss(w, cx));
+                                let _ = desk.update(cx, |s, cx| s.act(act.clone(), w, cx));
+                            })
+                            .child(glyph(icon_name, 14., p.muted))
+                            .child(type_size(13., p.ink).child(text))
+                    };
+                col()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(menu_row(
+                        "file-under",
+                        "folder",
+                        lbl_topics,
+                        Act::OpenPanel(Panel::Topics),
+                    ))
+                    .child(menu_row(
+                        "details",
+                        "tags",
+                        lbl_details,
+                        Act::OpenPanel(Panel::Details),
+                    ))
+                    .when(has_capture, |el| {
+                        el.child(menu_row(
+                            "export-file",
+                            "download",
+                            lbl_export,
+                            Act::OpenExport(true),
+                        ))
+                    })
+                    .child(menu_row(
+                        "history",
+                        "clock-arrow-left",
+                        lbl_versions,
+                        Act::OpenPanel(Panel::Versions),
+                    ))
+                    .when(!article_url.is_empty(), |el| {
+                        el.child(div().h(px(1.)).bg(rgb(p.line)).my(px(2.)))
+                            .child(menu_row(
+                                "link",
+                                "link",
+                                lbl_copy_url,
+                                Act::Copy(article_url.clone()),
+                            ))
+                    })
+            });
         col()
             .absolute()
             .right(px(12.))
@@ -145,27 +278,31 @@ impl Ui<'_, '_> {
             .border_color(rgb(p.line))
             .shadow_sm()
             .child(self.icon(
-                "pin-article",
-                if a.pinned { "pin-off" } else { "pin" },
-                if a.pinned { "取消置顶" } else { "置顶" },
-                mark("pin", !a.pinned),
-            ))
-            .child(self.icon(
                 "read-article",
                 if a.read { "book-open-check" } else { "check" },
                 if a.read {
-                    "标为未读"
+                    self.t("标为未读", "Mark unread")
                 } else {
-                    "标为已读"
+                    self.t("标为已读", "Mark read")
                 },
                 mark("read", !a.read),
+            ))
+            .child(self.icon(
+                "pin-article",
+                if a.pinned { "pin-off" } else { "pin" },
+                if a.pinned {
+                    self.t("取消置顶", "Unpin")
+                } else {
+                    self.t("置顶", "Pin")
+                },
+                mark("pin", !a.pinned),
             ))
             .child(div().h(px(1.)).bg(rgb(p.line)).mx(px(4.)))
             .when(a.has_companion_access() && a.capture.is_some(), |e| {
                 e.child(self.icon(
                     "open-companion",
                     "messages-square",
-                    "边读边问",
+                    self.t("边读边问", "Companion"),
                     if matches!(self.d.route, Route::Beside(..)) {
                         Act::CloseCompanion
                     } else {
@@ -174,40 +311,31 @@ impl Ui<'_, '_> {
                 ))
             })
             .child(self.icon(
-                "file-under",
-                "folder",
-                "加入专题",
-                Act::OpenPanel(Panel::Topics),
-            ))
-            .child(self.icon(
                 "show-notes",
                 "notebook-pen",
-                "笔记与批注",
+                self.t("笔记与批注", "Notes"),
                 Act::OpenPanel(Panel::Notes),
             ))
-            .child(self.icon(
-                "details",
-                "tags",
-                "标题与标签",
-                Act::OpenPanel(Panel::Details),
-            ))
-            .when(a.capture.is_some(), |e| {
-                e.child(self.icon(
-                    "export-file",
-                    "download",
-                    "导出此版本",
-                    Act::OpenExport(true),
-                ))
-            })
-            .child(self.icon(
-                "history",
-                "clock-arrow-left",
-                "历史版本",
-                Act::OpenPanel(Panel::Versions),
-            ))
-            .when(!a.url.is_empty(), |e| {
-                e.child(self.icon("link", "link", "复制原文链接", Act::Copy(a.url.clone())))
-            })
+            .child(more_popover)
+    }
+    fn hover_tool_icon(
+        &self,
+        id: (&'static str, usize),
+        name: &str,
+        label: &'static str,
+        act: Act,
+    ) -> Stateful<Div> {
+        let p = self.p;
+        press(id, act, self.cx)
+            .size(px(18.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .hover(move |s| s.bg(rgb(p.hover)))
+            .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+            .child(glyph(name, 12., p.ink))
     }
     fn paragraph(&self, a: &Article, i: usize, b: &Block) -> Div {
         let p = self.p;
@@ -229,26 +357,44 @@ impl Ui<'_, '_> {
         } else {
             &b.parts
         };
-        let label = |text: &String| {
+        let label = |part_idx: usize, text: &String| {
             let cleaned = clean_x_block_text(text, b.x_role.as_deref());
-            let (md_text, styles) = if b.kind == "code_block" {
-                (cleaned, Vec::new())
-            } else {
-                parse_inline_md(&cleaned, p)
-            };
             let is_table = b.kind != "code_block"
-                && md_text.trim_start().starts_with('|')
-                && md_text.trim_end().ends_with('|');
-            let base = if styles.is_empty() {
-                Label::new(md_text)
+                && cleaned.trim_start().starts_with('|')
+                && cleaned.trim_end().ends_with('|');
+            let base = if b.kind == "code_block" || is_table {
+                Label::new(cleaned)
                     .selectable(true)
                     .w_full()
                     .into_any_element()
             } else {
-                div()
-                    .w_full()
-                    .child(StyledText::new(md_text).with_highlights(styles))
-                    .into_any_element()
+                let parsed = parse_inline_md_cached(&cleaned, p);
+                if parsed.styles.is_empty() && parsed.links.is_empty() {
+                    Label::new(parsed.text)
+                        .selectable(true)
+                        .w_full()
+                        .into_any_element()
+                } else {
+                    let tv_id = SharedString::from(format!(
+                        "md-{}-{}-{i}-{part_idx}-{}",
+                        a.id,
+                        b.id,
+                        usize::from(translated)
+                    ));
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            TextView::markdown(tv_id, cleaned)
+                                .selectable(true)
+                                .on_link_click(|url, _, _, cx| {
+                                    if url.starts_with("https://") || url.starts_with("http://") {
+                                        cx.open_url(url.as_ref());
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                }
             };
             div()
                 .w_full()
@@ -268,20 +414,26 @@ impl Ui<'_, '_> {
         let exact_time = b.time_precision.as_deref() == Some("exact");
         let extra_prefixes = &self.d.nav.features.external_url_prefixes;
         let embed_rules = &self.d.nav.features.embed_rules;
-        let cue_url = b.ms.filter(|_| exact_time).and_then(|ms| {
-            a.playback
-                .as_ref()
-                .and_then(|pb| time_jump_url(pb, ms, extra_prefixes))
-        });
+        let cue_act = b
+            .ms
+            .filter(|_| exact_time)
+            .and_then(|ms| video_jump_action(a, ms, self.d.sample, extra_prefixes, embed_rules));
         let position = if let Some(ms) = b.ms {
             if exact_time {
                 format_timecode(ms)
             } else {
-                format!("{} 附近", format_timecode(ms))
+                let tc = format_timecode(ms);
+                match self.d.locale {
+                    UiLocale::ZhCn => format!("{tc} 附近"),
+                    UiLocale::EnUs => format!("~{tc}"),
+                }
             }
         } else {
             b.pos
-                .map(|n| format!("第 {} 段", n + 1))
+                .map(|n| match self.d.locale {
+                    UiLocale::ZhCn => format!("第 {} 段", n + 1),
+                    UiLocale::EnUs => format!("¶{}", n + 1),
+                })
                 .unwrap_or_default()
         };
         let body_box = col()
@@ -294,32 +446,16 @@ impl Ui<'_, '_> {
                         .gap(px(6.))
                         .when(focus, |e| {
                             e.child(title(12., p.amber).flex_shrink_0().child(if translated {
-                                "对应译文"
+                                self.t("对应译文", "Translated Passage")
                             } else {
-                                "定位到原文"
+                                self.t("定位到原文", "Cited Passage")
                             }))
                         })
                         .when(bookmark, |e| {
                             e.child(glyph("bookmark-check", 14., p.accent))
                         })
-                        .child(if let Some(jump) = cue_url.clone() {
-                            let cue_act =
-                                b.ms.filter(|_| !self.d.sample)
-                                    .and_then(|ms| {
-                                        let secs = u32::try_from(ms / 1000).ok()?;
-                                        a.playback
-                                            .as_ref()
-                                            .and_then(|pb| {
-                                                crate::player::build_embed_url(
-                                                    pb,
-                                                    Some(secs),
-                                                    embed_rules,
-                                                )
-                                            })
-                                            .map(|_| Act::PlayInline(Some(secs)))
-                                    })
-                                    .unwrap_or_else(|| Act::OpenExternal(jump));
-                            press(("cue-jump", i), cue_act, self.cx)
+                        .child(if let Some(act) = cue_act {
+                            press(("cue-jump", i), act, self.cx)
                                 .flex()
                                 .items_center()
                                 .gap(px(3.))
@@ -338,9 +474,9 @@ impl Ui<'_, '_> {
                         .audit_landmark("paragraph-meta"),
                 )
             })
-            .when(parts.is_empty(), |e| e.child(label(text)))
+            .when(parts.is_empty(), |e| e.child(label(0, text)))
             .children(parts.iter().enumerate().map(|(idx, part)| match part {
-                ReadingPart::Text(t) => label(t).into_any_element(),
+                ReadingPart::Text(t) => label(idx, t).into_any_element(),
                 ReadingPart::Picture(pic) => self.figure("inline", idx, pic).into_any_element(),
             }))
             .when(self.d.parallel, |d| {
@@ -378,28 +514,34 @@ impl Ui<'_, '_> {
                 if focus {
                     self.icon(id, name, label_text, act)
                 } else {
-                    self.small_icon(id, name, label_text, act)
+                    self.hover_tool_icon(id, name, label_text, act)
                 }
             };
         let show_meta_pos = focus || bookmark || b.ms.is_some();
         let toolbar = row()
             .gap(px(2.))
-            .h(px(if focus { 27. } else { 24. }))
+            .h(px(if focus { 27. } else { 19. }))
             .when(!focus, |e| {
                 let e = e
                     .absolute()
                     .right(px(6.))
-                    .top(px(0.))
+                    .top(px(-6.))
                     .bg(rgb(p.paper))
-                    .rounded(px(8.))
-                    .px(px(5.))
+                    .rounded(px(7.))
+                    .px(px(4.))
                     .gap(px(2.))
                     .border_1()
                     .border_color(rgb(p.line))
+                    .shadow_sm()
                     .invisible()
                     .group_hover("paragraph", |s| s.visible())
                     .when(!show_meta_pos, |el| {
-                        el.child(type_size(11.5, p.hint).flex_shrink_0().child(position))
+                        el.child(
+                            type_size(11., p.hint)
+                                .line_height(px(15.))
+                                .flex_shrink_0()
+                                .child(position),
+                        )
                     });
                 #[cfg(feature = "ui-test")]
                 let e = e.child(audit_visible_probe("paragraph-toolbar"));
@@ -410,7 +552,7 @@ impl Ui<'_, '_> {
                 tool_btn(
                     ("ask-passage", i),
                     "messages-square",
-                    "带着这段原文提问",
+                    self.t("带着这段原文提问", "Ask about this passage"),
                     Act::AskPassage(b.id.clone()),
                 )
                 .audit_landmark("paragraph-toolbar-action"),
@@ -419,9 +561,9 @@ impl Ui<'_, '_> {
                 ("collect-passage", i),
                 if clipped { "check" } else { "highlighter" },
                 if clipped {
-                    "已在摘录本中"
+                    self.t("已在摘录本中", "Saved in Notebook")
                 } else {
-                    "把这段原文存入摘录本"
+                    self.t("把这段原文存入摘录本", "Save passage to Notebook")
                 },
                 if clipped {
                     Act::Go(Route::notebook())
@@ -435,19 +577,19 @@ impl Ui<'_, '_> {
             .child(tool_btn(
                 ("note", i),
                 "message-square-plus",
-                "批注本段",
+                self.t("批注本段", "Annotate passage"),
                 Act::NoteAt(Some(b.id.clone())),
             ))
             .child(tool_btn(
                 ("pin", i),
                 "bookmark",
-                "记下阅读位置",
+                self.t("记下阅读位置", "Bookmark position"),
                 Act::Command("bookmark", json!({"capture":a.capture,"doc":b.id})),
             ))
             .child(tool_btn(
                 ("copy", i),
                 "copy",
-                "复制本段",
+                self.t("复制本段", "Copy passage"),
                 Act::Copy(text.clone()),
             ));
         col()
@@ -455,7 +597,7 @@ impl Ui<'_, '_> {
             .group("paragraph")
             .gap(px(3.))
             .mx(px(-10.))
-            .pt(px(if focus { 11. } else { 25. }))
+            .pt(px(if focus { 11. } else { 13. }))
             .pb(px(7.))
             .px(px(10.))
             .flex_shrink_0()
@@ -475,9 +617,9 @@ impl Ui<'_, '_> {
             .gap(px(7.))
             .child(glyph("sparkles", 16., p.ink))
             .child(title(14., p.ink).flex_shrink_0().child(if expanded {
-                "摘要"
+                self.t("摘要", "Summary")
             } else {
-                "速览"
+                self.t("速览", "Overview")
             }))
             .child(fill())
             .when(!a.overview.is_empty() || !a.points.is_empty(), |e| {
@@ -485,11 +627,11 @@ impl Ui<'_, '_> {
                     self.button(
                         "summary-toggle",
                         if expanded {
-                            "收起"
+                            self.t("收起", "Collapse")
                         } else if a.summary_clipped {
-                            "展开摘要"
+                            self.t("展开摘要", "Expand")
                         } else {
-                            "完整摘要"
+                            self.t("完整摘要", "Full Summary")
                         },
                         Act::ToggleSummary,
                         false,
@@ -555,7 +697,10 @@ impl Ui<'_, '_> {
                         })
                 }))
                 .when(a.summary_clipped, |e| {
-                    e.child(type_size(13., p.amber).child("摘要较长，这里显示前 256 KB。"))
+                    e.child(type_size(13., p.amber).child(self.t(
+                        "摘要较长，这里显示前 256 KB。",
+                        "Summary truncated to the first 256 KB.",
+                    )))
                 })
                 .audit_landmark("summary-card");
         }
@@ -606,82 +751,154 @@ impl Ui<'_, '_> {
 
     fn language_bar(&self, a: &Article, translation: &Translation) -> Div {
         let p = self.p;
-        let bar = row().gap(px(9.)).flex_wrap();
+        let bar = row().gap(px(8.)).flex_wrap();
         match translation {
-            Translation::Ready { .. } => bar
-                .child(type_size(13., p.muted).child(if self.d.parallel {
-                    "双语"
-                } else if self.d.original {
-                    "原文"
+            Translation::Ready { .. } => {
+                let mode_parallel = self.d.parallel;
+                let mode_original = !self.d.parallel && self.d.original;
+                let mode_translated = !self.d.parallel && !self.d.original;
+                let orig_id = if mode_translated {
+                    "toggle-language"
                 } else {
-                    "中文译文"
-                }))
-                .child(self.button(
-                    "toggle-language",
-                    if self.d.original {
-                        "看中文译文"
-                    } else {
-                        "查看原文"
-                    },
-                    Act::ToggleLanguage,
-                    false,
-                ))
-                .child(self.button(
-                    "parallel-text",
-                    if self.d.parallel {
-                        "退出双语"
-                    } else {
-                        "双语对照"
-                    },
-                    Act::ParallelText,
-                    self.d.parallel,
-                ))
+                    "lang-original"
+                };
+                let trans_id = if mode_translated {
+                    "lang-translated"
+                } else {
+                    "toggle-language"
+                };
+                let seg_btn = |id: &'static str,
+                               label: &'static str,
+                               active: bool,
+                               on_select: fn(&mut Desk, &mut Window, &mut Context<Desk>)| {
+                    let el = div();
+                    #[cfg(feature = "ui-test")]
+                    let el = crate::ui_test::register(el, ElementId::from(id));
+                    el.id(id)
+                        .h(px(25.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(rgb(if active { p.text } else { p.muted }))
+                        .when(active, |e| {
+                            e.bg(rgb(if p.dark { p.hover } else { p.paper }))
+                                .shadow_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!active, |e| e.hover(move |s| s.text_color(rgb(p.text))))
+                        .on_click(self.cx.listener(move |s, _: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            on_select(s, w, cx);
+                        }))
+                        .child(label)
+                };
+                bar.child(
+                    row()
+                        .p(px(2.))
+                        .gap(px(1.))
+                        .rounded(px(8.))
+                        .bg(rgb(p.soft))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .flex_shrink_0()
+                        .child(seg_btn(
+                            orig_id,
+                            self.t("原文", "Original"),
+                            mode_original,
+                            |s, w, cx| {
+                                if !s.parallel && !s.original {
+                                    s.act(Act::ToggleLanguage, w, cx);
+                                } else {
+                                    s.original = true;
+                                    s.last_original_mode = true;
+                                    s.parallel = false;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .child(seg_btn(
+                            trans_id,
+                            self.t("译文", "Translated"),
+                            mode_translated,
+                            |s, w, cx| {
+                                if s.parallel || s.original {
+                                    s.act(Act::ToggleLanguage, w, cx);
+                                }
+                            },
+                        ))
+                        .child(seg_btn(
+                            "parallel-text",
+                            self.t("双语", "Bilingual"),
+                            mode_parallel,
+                            |s, w, cx| s.act(Act::ParallelText, w, cx),
+                        )),
+                )
                 .when(!self.d.sample && self.d.nav.ai_ready, |e| {
-                    e.child(self.button(
+                    e.child(self.icon(
                         "retranslate",
-                        "重新翻译",
+                        "refresh-cw",
+                        self.t("重新翻译", "Retranslate"),
                         Act::Command(
                             "translate",
                             json!({"capture": a.capture, "force_retranslate": true}),
                         ),
-                        false,
                     ))
-                }),
-            Translation::TooLong => {
-                bar.child(type_size(13., p.muted).child("全文较长，暂时只能阅读原文。"))
+                })
             }
-            _ if self.d.sample => {
-                bar.child(type_size(13., p.muted).child("体验库仅读取本机内容。"))
-            }
+            Translation::TooLong => bar.child(type_size(13., p.muted).child(self.t(
+                "全文较长，暂时只能阅读原文。",
+                "Article is too long for full-text translation.",
+            ))),
+            _ if self.d.sample => bar.child(type_size(13., p.muted).child(self.t(
+                "体验库仅读取本机内容。",
+                "Sample vault displays bundled content only.",
+            ))),
             _ if !self.d.nav.ai_ready => bar
-                .child(type_size(13., p.muted).child(
+                .child(type_size(13., p.muted).child(self.t(
                     "尚未配置可用翻译模型（支持公网或本机回环 Ollama / LM Studio / oMLX）。",
-                ))
+                    "No translation model configured (supports cloud or local Ollama / LM Studio / oMLX).",
+                )))
                 .child(self.button(
                     "settings-for-translation",
-                    "AI 设置",
+                    self.t("AI 设置", "AI Settings"),
                     Act::OpenSettings(AiTab::Models),
                     false,
                 )),
             Translation::Queued => bar
                 .child(glyph("loader-circle", 13., p.accent))
-                .child(type_size(13., p.muted).child("正在后台分段翻译全文，完成后自动刷新显示…")),
-            Translation::Available | Translation::Failed { .. } => bar
-                .child(type_size(13., p.muted).child(
+                .child(type_size(13., p.muted).child(self.t(
+                    "正在后台分段翻译全文，完成后自动刷新显示…",
+                    "Translating in the background; this view will refresh automatically…",
+                ))),
+            Translation::Available | Translation::Failed { .. } => {
+                let translate_btn = match self.d.locale {
+                    UiLocale::ZhCn => format!("用 {} 翻译全文", self.d.nav.model),
+                    UiLocale::EnUs => format!("Translate with {}", self.d.nav.model),
+                };
+                bar.child(type_size(13., p.muted).child(
                     if let Translation::Failed { reason } = translation {
-                        reason
-                            .clone()
-                            .unwrap_or_else(|| "没有可用译文，可重新提交。".to_owned())
+                        reason.clone().unwrap_or_else(|| {
+                            self.t(
+                                "没有可用译文，可重新提交。",
+                                "Translation unavailable; try again.",
+                            )
+                            .to_owned()
+                        })
                     } else {
-                        "外文内容".to_owned()
+                        self.t("外文内容", "Foreign-language content").to_owned()
                     },
                 ))
                 .child(self.button(
                     "translate",
-                    format!("用 {} 翻译全文", self.d.nav.model),
+                    translate_btn,
                     Act::Command("translate", json!({"capture":a.capture})),
                     false,
-                )),
+                ))
+            }
         }
     }
 
@@ -693,11 +910,14 @@ impl Ui<'_, '_> {
             pb.provider.as_str()
         };
         let base_label = if kind == "youtube" {
-            "YouTube 视频".to_owned()
+            self.t("YouTube 视频", "YouTube Video").to_owned()
         } else if !a.source_label.is_empty() {
-            format!("{} 视频", a.source_label)
+            match self.d.locale {
+                UiLocale::ZhCn => format!("{} 视频", a.source_label),
+                UiLocale::EnUs => format!("{} Video", a.source_label),
+            }
         } else {
-            "在线视频".to_owned()
+            self.t("在线视频", "Online Video").to_owned()
         };
         let label = if let Some(part) = pb.part.filter(|n| *n > 1) {
             format!("{base_label} · P{part}")
@@ -712,85 +932,73 @@ impl Ui<'_, '_> {
             let active = ctrl.is_active_for(&a.id, a.capture.as_deref());
             (active, active.then(|| ctrl.active_start_secs()).flatten())
         };
-        let poster_path = pb
-            .poster
-            .as_ref()
-            .and_then(|f| f.path.as_deref())
-            .filter(|s| !s.is_empty());
-        let poster_content = if let Some(path) = poster_path {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(std::path::PathBuf::from(path))
-                        .w_full()
-                        .h_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .size_full()
-                .bg(rgb(bg))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(self.brand_glyph(kind, 26., fg))
-                .child(type_size(12., fg).child("未获取到静态封面"))
-                .into_any_element()
-        };
+        let player_h = responsive_player_height(self.reader_pane_w);
         let media_box = if playing {
             div()
                 .relative()
                 .w_full()
-                .h(px(340.))
+                .h(px(player_h))
                 .rounded(px(9.))
                 .overflow_hidden()
-                .bg(rgb(p.paper))
+                .bg(rgb(p.media_bg))
                 .border_1()
                 .border_color(rgb(p.line))
-                .child(poster_content)
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(crate::player::PlayerSlot::new(self.d.player.clone())),
-                )
+                .child(crate::player::PlayerSlot::new(self.d.player.clone()))
         } else {
+            let poster_arc = pb.poster.as_ref().and_then(Figure::path_arc);
+            let has_poster = poster_arc.is_some();
+            let poster_content = if let Some(path) = poster_arc {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(path).w_full().h_full().object_fit(ObjectFit::Contain))
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .bg(rgb(bg))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .child(self.brand_glyph(kind, 26., fg))
+                    .child(
+                        type_size(12., fg).child(self.t("未获取到静态封面", "No video thumbnail")),
+                    )
+                    .into_any_element()
+            };
             div()
                 .w_full()
-                .h(px(if poster_path.is_some() {
-                    if self.compact { 210. } else { 276. }
-                } else {
-                    120.
-                }))
+                .h(px(if has_poster { player_h.min(300.) } else { 120. }))
                 .rounded(px(9.))
                 .overflow_hidden()
-                .bg(rgb(if poster_path.is_some() {
-                    p.media_bg
-                } else {
-                    bg
-                }))
-                .when(poster_path.is_some(), |e| {
-                    e.border_1().border_color(rgb(p.line))
-                })
+                .bg(rgb(if has_poster { p.media_bg } else { bg }))
+                .when(has_poster, |e| e.border_1().border_color(rgb(p.line)))
                 .child(poster_content)
         };
         let status_text = if playing {
             if let Some(secs) = start_secs.filter(|&s| s > 0) {
-                format!(
-                    "官方在线嵌入 · 零本地缓存 · 从 {}",
-                    format_timecode(u64::from(secs) * 1000)
-                )
+                let tc = format_timecode(u64::from(secs) * 1000);
+                match self.d.locale {
+                    UiLocale::ZhCn => format!("官方在线嵌入 · 零本地缓存 · 从 {tc}"),
+                    UiLocale::EnUs => format!("Official embed · no local cache · from {tc}"),
+                }
             } else {
-                "官方在线嵌入 · 零本地缓存".to_owned()
+                self.t(
+                    "官方在线嵌入 · 零本地缓存",
+                    "Official embed · no local cache",
+                )
+                .to_owned()
             }
         } else {
-            "在线播放 · 零本地视频缓存".to_owned()
+            self.t(
+                "在线播放 · 零本地视频缓存",
+                "Stream online · no local video cache",
+            )
+            .to_owned()
         };
         col()
             .w_full()
@@ -820,7 +1028,7 @@ impl Ui<'_, '_> {
                             .when(playing, |e| {
                                 e.child(self.button(
                                     "stop-inline-player",
-                                    "收起播放器",
+                                    self.t("收起播放器", "Close Player"),
                                     Act::StopInline,
                                     true,
                                 ))
@@ -828,20 +1036,20 @@ impl Ui<'_, '_> {
                             .when(!playing && can_embed, |e| {
                                 e.child(self.button(
                                     "play-inline-player",
-                                    "应用内播放",
+                                    self.t("应用内播放", "Play Inline"),
                                     Act::PlayInline(None),
                                     true,
                                 ))
                             })
                             .child(self.button(
                                 "open-watch-url",
-                                "在原站观看",
+                                self.t("在原站观看", "Watch Original"),
                                 Act::OpenExternal(pb.watch_url.clone()),
                                 !playing && !can_embed,
                             ))
                             .child(self.button(
                                 "copy-watch-url",
-                                "复制链接",
+                                self.t("复制链接", "Copy Link"),
                                 Act::Copy(pb.watch_url.clone()),
                                 false,
                             )),
@@ -922,7 +1130,7 @@ impl Ui<'_, '_> {
                         |e| {
                             e.child(self.button(
                                 "open-github-repo",
-                                "打开仓库",
+                                self.t("打开仓库", "Open Repo"),
                                 Act::OpenExternal(format!("https://github.com/{}", repo.full_name)),
                                 false,
                             ))
@@ -995,16 +1203,19 @@ impl Ui<'_, '_> {
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(title(13.5, p.text).child("这条剪藏来自旧版网页抓取"))
-                        .child(
-                            type_size(12.5, p.muted)
-                                .child("重新解析后可补全标准播放器、时长、简介、章节与转写入口。"),
-                        ),
+                        .child(title(13.5, p.text).child(self.t(
+                            "这条剪藏来自旧版网页抓取",
+                            "Clipped with an older web parser",
+                        )))
+                        .child(type_size(12.5, p.muted).child(self.t(
+                            "重新解析后可补全标准播放器、时长、简介、章节与转写入口。",
+                            "Reparse to restore the standard player, duration, chapters, and transcription.",
+                        ))),
                 )
                 .when(!self.d.sample, |r| {
                     r.child(self.button(
                         "reparse-video-btn",
-                        "重新解析为标准视频",
+                        self.t("重新解析为标准视频", "Reparse Video"),
                         Act::ReparseVideo(a.id.clone()),
                         true,
                     ))
@@ -1042,41 +1253,54 @@ impl Ui<'_, '_> {
             s.label.clone()
         } else if let Some(act) = tx.and_then(|t| t.action.as_ref()) {
             match act.state.as_str() {
-                "pending_confirmation" => "等待确认本地转写".to_owned(),
-                "confirmed" | "queued" => "正在排队转写".to_owned(),
-                "running" => "正在本地转写".to_owned(),
-                "failed" => "转写未完成".to_owned(),
-                "partial" => "已生成部分文字稿".to_owned(),
-                _ => "本地转写".to_owned(),
+                "pending_confirmation" => {
+                    self.t("等待确认本地转写", "Awaiting transcription confirmation")
+                }
+                "confirmed" | "queued" => self.t("正在排队转写", "Queued for transcription"),
+                "running" => self.t("正在本地转写", "Transcribing locally"),
+                "failed" => self.t("转写未完成", "Transcription incomplete"),
+                "partial" => self.t("已生成部分文字稿", "Partial transcript ready"),
+                _ => self.t("本地转写", "Local Transcription"),
             }
+            .to_owned()
         } else if let Some(t) = tx {
             match t.state.as_str() {
-                "running" => "正在本地转写".to_owned(),
-                "queued" => "正在排队转写".to_owned(),
-                "failed" => "转写未完成".to_owned(),
-                "awaiting_authorization" => "待本地转写".to_owned(),
-                _ => "尚未生成文字稿".to_owned(),
+                "running" => self.t("正在本地转写", "Transcribing locally"),
+                "queued" => self.t("正在排队转写", "Queued for transcription"),
+                "failed" => self.t("转写未完成", "Transcription incomplete"),
+                "awaiting_authorization" => self.t("待本地转写", "Ready to transcribe"),
+                _ => self.t("尚未生成文字稿", "No transcript yet"),
             }
+            .to_owned()
         } else {
-            "处理中".to_owned()
+            self.t("处理中", "Processing").to_owned()
         };
         let chunk_note = tx
             .and_then(|t| {
                 if t.chunk_total > 0 {
-                    Some(format!("第 {}/{} 段", t.chunk_done, t.chunk_total))
+                    Some(match self.d.locale {
+                        UiLocale::ZhCn => format!("第 {}/{} 段", t.chunk_done, t.chunk_total),
+                        UiLocale::EnUs => format!("Part {}/{}", t.chunk_done, t.chunk_total),
+                    })
                 } else {
                     t.action
                         .as_ref()
                         .and_then(|act| match (act.segment, act.total_segments) {
-                            (Some(s), Some(total)) if total > 0 => {
-                                Some(format!("第 {s}/{total} 段"))
-                            }
+                            (Some(s), Some(total)) if total > 0 => Some(match self.d.locale {
+                                UiLocale::ZhCn => format!("第 {s}/{total} 段"),
+                                UiLocale::EnUs => format!("Part {s}/{total}"),
+                            }),
                             _ => None,
                         })
                 }
             })
             .or_else(|| {
-                sp.and_then(|s| (s.total > 0).then(|| format!("步骤 {}/{}", s.step, s.total)))
+                sp.and_then(|s| {
+                    (s.total > 0).then(|| match self.d.locale {
+                        UiLocale::ZhCn => format!("步骤 {}/{}", s.step, s.total),
+                        UiLocale::EnUs => format!("Step {}/{}", s.step, s.total),
+                    })
+                })
             });
         let progress_opt = sp
             .and_then(|s| s.progress)
@@ -1095,7 +1319,8 @@ impl Ui<'_, '_> {
             .or_else(|| {
                 tx.filter(|t| !t.reason.is_empty())
                     .map(|t| t.reason.clone())
-            });
+            })
+            .or_else(|| (!a.message.is_empty()).then(|| a.message.clone()));
         let show_start_local =
             !self.d.sample && !active_action && tx.is_some_and(|t| t.can_start_local);
         let show_legacy_request = !self.d.sample
@@ -1105,6 +1330,8 @@ impl Ui<'_, '_> {
         let show_configure_local = !self.d.sample
             && !show_start_local
             && tx.is_some_and(|t| t.can_request_local && !t.local_ready && t.action.is_none());
+        let show_import_fallback =
+            !a.readable && matches!(a.action.as_str(), "import" | "login") && tx.is_none();
         let show_tx_card = tx.and_then(|t| t.action.as_ref()).filter(|act| {
             !matches!(act.state.as_str(), "completed" | "cancelled" | "denied") || a.docs.is_empty()
         });
@@ -1143,14 +1370,14 @@ impl Ui<'_, '_> {
                     .when(show_start_local, |r| {
                         r.child(self.button(
                             "start-local-tx",
-                            "开始本地转写",
+                            self.t("开始本地转写", "Transcribe"),
                             Act::StartLocalTranscription(a.id.clone(), a.capture.clone()),
                             true,
                         ))
                         .when(tx.is_some_and(|t| !t.local_ready), |r| {
                             r.child(self.button(
                                 "open-tx-settings",
-                                "转写设置",
+                                self.t("转写设置", "Settings"),
                                 Act::Ai(AiAction::Tab(AiTab::Transcription)),
                                 false,
                             ))
@@ -1159,7 +1386,7 @@ impl Ui<'_, '_> {
                     .when(show_legacy_request, |r| {
                         r.child(self.button(
                             "request-local-tx",
-                            "本地转写",
+                            self.t("本地转写", "Transcribe"),
                             Act::Command(
                                 "request_transcription",
                                 json!({
@@ -1172,7 +1399,7 @@ impl Ui<'_, '_> {
                         ))
                         .child(self.button(
                             "open-tx-settings",
-                            "转写设置",
+                            self.t("转写设置", "Settings"),
                             Act::Ai(AiAction::Tab(AiTab::Transcription)),
                             false,
                         ))
@@ -1180,9 +1407,17 @@ impl Ui<'_, '_> {
                     .when(show_configure_local, |r| {
                         r.child(self.button(
                             "configure-local-tx",
-                            "配置本地转写",
+                            self.t("配置本地转写", "Set Up Transcription"),
                             Act::Ai(AiAction::Tab(AiTab::Transcription)),
                             true,
+                        ))
+                    })
+                    .when(show_import_fallback, |r| {
+                        r.child(self.button(
+                            "import-source",
+                            self.t("导入本地文件…", "Import File…"),
+                            Act::ImportSource(a.url.clone()),
+                            false,
                         ))
                     }),
             )
@@ -1190,7 +1425,10 @@ impl Ui<'_, '_> {
                 c.child(self.progress_bar(progress_opt, bar_tone, 3.5))
             })
             .when(show_start_local || show_legacy_request, |c| {
-                c.child(type_size(11.5, p.hint).child("在本机转写，默认不长期保留音频"))
+                c.child(type_size(11.5, p.hint).child(self.t(
+                    "在本机转写，默认不长期保留音频",
+                    "Runs locally; audio is not kept by default.",
+                )))
             })
             .when_some(detail_text, |c, detail| {
                 c.child(type_size(12., p.muted).child(detail))
@@ -1246,7 +1484,11 @@ impl Ui<'_, '_> {
                                 14.,
                                 p.muted,
                             ))
-                            .child(title(12.5, p.ink).flex_shrink_0().child("视频简介"))
+                            .child(
+                                title(12.5, p.ink)
+                                    .flex_shrink_0()
+                                    .child(self.t("视频简介", "Description")),
+                            )
                             .when(!expanded, |r| {
                                 r.child(
                                     type_size(12., p.hint)
@@ -1283,9 +1525,10 @@ impl Ui<'_, '_> {
                         .px(px(12.))
                         .py(px(10.))
                         .gap(px(6.))
-                        .child(
-                            title(12.5, p.ink).child(format!("章节目录 · {}", vm.chapters.len())),
-                        )
+                        .child(title(12.5, p.ink).child(match self.d.locale {
+                            UiLocale::ZhCn => format!("章节目录 · {}", vm.chapters.len()),
+                            UiLocale::EnUs => format!("Chapters · {}", vm.chapters.len()),
+                        }))
                         .children(vm.chapters.iter().enumerate().map(|(i, ch)| {
                             let tc = format_timecode(ch.start_ms);
                             let jump_act = video_jump_action(
@@ -1365,7 +1608,7 @@ impl Ui<'_, '_> {
         };
         let is_bookmark = !self.d.sample
             && self.d.nav.features.vault_enabled
-            && a.tags.iter().any(|t| t == "X 书签");
+            && a.tags.iter().any(|t| t == "X 书签" || t == "X Bookmarks");
         let source_kind = if a.source_kind.is_empty() {
             if a.post_author.is_some() { "x" } else { "web" }
         } else {
@@ -1393,7 +1636,7 @@ impl Ui<'_, '_> {
             .when(!start, |e| {
                 e.child(self.button(
                     "read-from-start",
-                    "从头阅读",
+                    self.t("从头阅读", "Back to Top"),
                     Act::Locate(a.target(None)),
                     false,
                 ))
@@ -1402,7 +1645,7 @@ impl Ui<'_, '_> {
                 e.when_some(a.bookmark.clone(), |e, doc| {
                     e.child(self.button(
                         "continue",
-                        "上次读到",
+                        self.t("上次读到", "Resume"),
                         Act::Locate(a.target(Some(doc))),
                         false,
                     ))
@@ -1410,6 +1653,16 @@ impl Ui<'_, '_> {
             });
         let header = if is_x {
             let (x_fg, x_bg) = self.source_palette("x");
+            let x_replies_text = match self.d.locale {
+                UiLocale::ZhCn => format!("· {} 条作者回复", a.reply_count),
+                UiLocale::EnUs => {
+                    if a.reply_count == 1 {
+                        "· 1 author reply".into()
+                    } else {
+                        format!("· {} author replies", a.reply_count)
+                    }
+                }
+            };
             col()
                 .w_full()
                 .gap(px(10.))
@@ -1417,14 +1670,15 @@ impl Ui<'_, '_> {
                 .child(
                     row()
                         .w_full()
+                        .flex_wrap()
                         .gap(px(12.))
                         .child(
                             div()
                                 .relative()
                                 .size(px(42.))
                                 .flex_shrink_0()
-                                .child(self.avatar_badge(
-                                    a.avatar.as_deref(),
+                                .child(self.avatar_badge_arc(
+                                    a.avatar_arc(),
                                     Some(x_display_name),
                                     "x",
                                     42.,
@@ -1446,7 +1700,7 @@ impl Ui<'_, '_> {
                         .child(
                             col()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(140.))
                                 .gap(px(2.))
                                 .child(
                                     row()
@@ -1489,12 +1743,7 @@ impl Ui<'_, '_> {
                                             )
                                         })
                                         .when(a.reply_count > 0, |e| {
-                                            e.child(
-                                                type_size(12., p.muted).child(format!(
-                                                    "· {} 条作者回复",
-                                                    a.reply_count
-                                                )),
-                                            )
+                                            e.child(type_size(12., p.muted).child(x_replies_text))
                                         }),
                                 ),
                         )
@@ -1552,7 +1801,11 @@ impl Ui<'_, '_> {
                             },
                         )
                         .when_some(a.total.filter(|n| *n > 0), |e, n| {
-                            e.child(type_size(12.5, p.hint).child(format!("{n} 段")))
+                            let para_text = match self.d.locale {
+                                UiLocale::ZhCn => format!("{n} 段"),
+                                UiLocale::EnUs => format!("{n} ¶"),
+                            };
+                            e.child(type_size(12.5, p.hint).child(para_text))
                         })
                         .when(a.pinned, |e| e.child(glyph("pin", 13., p.accent)))
                         .when(a.read, |e| e.child(glyph("book-open-check", 15., p.good)))
@@ -1583,7 +1836,7 @@ impl Ui<'_, '_> {
                             .gap(px(5.))
                             .mb(px(2.))
                             .child(self.brand_glyph("x", 10.5, p.muted))
-                            .child(title(11.5, p.muted).child("引用帖")),
+                            .child(title(11.5, p.muted).child(self.t("引用帖", "Quoted Post"))),
                     );
                 while idx < a.docs.len() && a.docs[idx].x_role.as_deref() == Some("quote") {
                     let b = &a.docs[idx];
@@ -1625,21 +1878,29 @@ impl Ui<'_, '_> {
             if is_x && role == Some("reply") {
                 if !reply_header_shown {
                     reply_header_shown = true;
+                    let replies_heading = if a.reply_count > 0 {
+                        match self.d.locale {
+                            UiLocale::ZhCn => format!("作者回复 · {} 条", a.reply_count),
+                            UiLocale::EnUs => format!("Author Replies · {}", a.reply_count),
+                        }
+                    } else {
+                        self.t("作者回复", "Author Replies").to_owned()
+                    };
                     rendered_blocks = rendered_blocks.child(
                         row()
                             .w_full()
+                            .flex_wrap()
                             .gap(px(8.))
                             .mt(px(18.))
                             .mb(px(8.))
                             .pt(px(14.))
                             .border_t_1()
                             .border_color(rgb(p.line))
-                            .child(title(13., p.ink).child(if a.reply_count > 0 {
-                                format!("作者回复 · {} 条", a.reply_count)
-                            } else {
-                                "作者回复".into()
-                            }))
-                            .child(type_size(11.5, p.hint).child("按归档顺序展示")),
+                            .child(title(13., p.ink).child(replies_heading))
+                            .child(
+                                type_size(11.5, p.hint)
+                                    .child(self.t("按归档顺序展示", "Shown in archived order")),
+                            ),
                     );
                 }
                 let post_id = a.docs[idx].x_post.as_deref();
@@ -1729,6 +1990,7 @@ impl Ui<'_, '_> {
             );
             idx += 1;
         }
+        let show_video_strip = start && should_show_video_status_strip(a);
         self.column()
             .max_w(px(824.))
             .pr(px(68.))
@@ -1766,9 +2028,7 @@ impl Ui<'_, '_> {
                     })
                 },
             )
-            .when(start && should_show_video_status_strip(a), |e| {
-                e.child(self.video_status_strip(a))
-            })
+            .when(show_video_strip, |e| e.child(self.video_status_strip(a)))
             .when(start, |e| {
                 e.when_some(
                     a.video_metadata
@@ -1802,6 +2062,7 @@ impl Ui<'_, '_> {
             })
             .when(
                 start
+                    && !show_video_strip
                     && !matches!(a.status.as_str(), "ready" | "saved")
                     && (a.docs.is_empty() || a.status != "needs_ai"),
                 |e| {
@@ -1817,7 +2078,7 @@ impl Ui<'_, '_> {
                             .when(!a.readable && !a.notes.is_empty(), |e| {
                                 e.child(row().mt(px(7.)).child(self.button(
                                     "view-note",
-                                    "查看我的笔记",
+                                    self.t("查看我的笔记", "View My Notes"),
                                     Act::OpenPanel(Panel::Notes),
                                     false,
                                 )))
@@ -1835,7 +2096,7 @@ impl Ui<'_, '_> {
                                         )
                                         .child(self.button(
                                             "copy-site",
-                                            "复制链接",
+                                            self.t("复制链接", "Copy Link"),
                                             Act::Copy(a.url.clone()),
                                             false,
                                         )),
@@ -1849,14 +2110,14 @@ impl Ui<'_, '_> {
                                         .flex_wrap()
                                         .child(self.button(
                                             "retry-post",
-                                            "重新获取公开文字",
+                                            self.t("重新获取公开文字", "Retry Public Text"),
                                             Act::Command("retry_public_post", json!({"rid":a.id})),
                                             true,
                                         ))
                                         .when(a.url.starts_with("https://x.com/"), |r| {
                                             r.child(self.button(
                                                 "open-post",
-                                                "打开原帖",
+                                                self.t("打开原帖", "Open Post"),
                                                 Act::OpenPost,
                                                 false,
                                             ))
@@ -1866,7 +2127,7 @@ impl Ui<'_, '_> {
                             .when(!self.d.sample && a.action == "refetch", |e| {
                                 e.child(row().mt(px(7.)).child(self.button(
                                     "retry-resource",
-                                    "重新获取",
+                                    self.t("重新获取", "Refetch"),
                                     Act::Command("retry", json!({"rid":a.id, "refetch":true})),
                                     false,
                                 )))
@@ -1879,17 +2140,17 @@ impl Ui<'_, '_> {
                                 |e| {
                                     e.child(row().mt(px(5.)).child(self.button(
                                         "import-source",
-                                        "导入本地文件…",
+                                        self.t("导入本地文件…", "Import File…"),
                                         Act::ImportSource(a.url.clone()),
                                         false,
                                     )))
                                 },
                             )
                             .when(a.action == "login" && a.transcription.is_none(), |e| {
-                                e.child(
-                                    type_size(12., p.muted)
-                                        .child("此平台需要登录态或导入本地文件后才能读取。"),
-                                )
+                                e.child(type_size(12., p.muted).child(self.t(
+                                    "此平台需要登录态或导入本地文件后才能读取。",
+                                    "Sign in via browser or import a local file to read this source.",
+                                )))
                             }),
                     )
                 },
@@ -1905,7 +2166,7 @@ impl Ui<'_, '_> {
                         .flex_wrap()
                         .child(match &a.translation {
                             Some(tr @ Translation::Ready { .. }) => self.language_bar(a, tr),
-                            _ => title(13., p.muted).child("原文"),
+                            _ => title(13., p.muted).child(self.t("原文", "Original")),
                         })
                         .child(fill())
                         .when(
@@ -1918,9 +2179,9 @@ impl Ui<'_, '_> {
                                 e.child(self.button(
                                     "summarize",
                                     if has_summary {
-                                        "重新整理"
+                                        self.t("重新整理", "Refresh Summary")
                                     } else {
-                                        "生成摘要"
+                                        self.t("生成摘要", "Summarize")
                                     },
                                     Act::Command(
                                         "summarize",
@@ -1931,9 +2192,17 @@ impl Ui<'_, '_> {
                             },
                         )
                         .when(!self.d.sample && a.repairable_images > 0, |e| {
+                            let repair_label = match self.d.locale {
+                                UiLocale::ZhCn => {
+                                    format!("补齐缺失配图（{} 张）", a.repairable_images)
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Repair Images ({})", a.repairable_images)
+                                }
+                            };
                             e.child(self.button(
                                 "repair-images",
-                                format!("补齐缺失配图（{} 张）", a.repairable_images),
+                                repair_label,
                                 Act::Command(
                                     "repair_images",
                                     json!({"rid": a.id, "capture": a.capture}),
@@ -1941,7 +2210,12 @@ impl Ui<'_, '_> {
                                 false,
                             ))
                         })
-                        .child(self.button("write-note", "写笔记", Act::NoteAt(None), false)),
+                        .child(self.button(
+                            "write-note",
+                            self.t("写笔记", "Add Note"),
+                            Act::NoteAt(None),
+                            false,
+                        )),
                 )
             })
             .when(!a.embedded_media.is_empty() && start, |e| {
@@ -1991,7 +2265,7 @@ impl Ui<'_, '_> {
                                 r.when_some(m.resource_id.clone(), |r, target_rid| {
                                     r.child(self.button(
                                         ("open-embed", i),
-                                        "查看",
+                                        self.t("查看", "Open"),
                                         Act::Locate(Target::latest(&target_rid)),
                                         false,
                                     ))
@@ -2003,6 +2277,10 @@ impl Ui<'_, '_> {
             })
             .child(rendered_blocks)
             .when(a.next.is_none() && !a.comments.is_empty(), |e| {
+                let comments_heading = match self.d.locale {
+                    UiLocale::ZhCn => format!("可见评论 · {} 条", a.comments.len()),
+                    UiLocale::EnUs => format!("Visible Comments · {}", a.comments.len()),
+                };
                 e.child(
                     col()
                         .w_full()
@@ -2016,15 +2294,11 @@ impl Ui<'_, '_> {
                                 .w_full()
                                 .flex_wrap()
                                 .gap(px(8.))
-                                .child(
-                                    title(13., p.ink)
-                                        .flex_shrink_0()
-                                        .child(format!("可见评论 · {} 条", a.comments.len())),
-                                )
-                                .child(
-                                    type_size(11.5, p.hint)
-                                        .child("收藏时已展开，独立于作者正文与 AI 摘要"),
-                                ),
+                                .child(title(13., p.ink).flex_shrink_0().child(comments_heading))
+                                .child(type_size(11.5, p.hint).child(self.t(
+                                    "收藏时已展开，独立于作者正文与 AI 摘要",
+                                    "Captured at clip time; separate from body text and AI summary",
+                                ))),
                         )
                         .children(a.comments.iter().map(|c| {
                             col()
@@ -2052,7 +2326,7 @@ impl Ui<'_, '_> {
                                                 } else if !c.handle.is_empty() {
                                                     format!("@{}", c.handle)
                                                 } else {
-                                                    "用户".to_owned()
+                                                    self.t("用户", "User").to_owned()
                                                 }),
                                         )
                                         .when(!c.handle.is_empty(), |e| {
@@ -2072,17 +2346,21 @@ impl Ui<'_, '_> {
             })
             .when(!a.unplaced.is_empty(), |e| {
                 let count = a.unplaced.len();
+                let unplaced_label = if self.d.unplaced {
+                    self.t("收起图片", "Hide Images").to_owned()
+                } else {
+                    match self.d.locale {
+                        UiLocale::ZhCn => format!("未定位图片 · {count} 张"),
+                        UiLocale::EnUs => format!("Unplaced Images · {count}"),
+                    }
+                };
                 e.child(
                     col()
                         .mt(px(13.))
                         .gap(px(9.))
                         .child(row().child(self.button(
                             "unplaced",
-                            if self.d.unplaced {
-                                "收起图片".to_string()
-                            } else {
-                                format!("未定位图片 · {count} 张")
-                            },
+                            unplaced_label,
                             Act::Unplaced,
                             false,
                         )))
@@ -2109,7 +2387,7 @@ impl Ui<'_, '_> {
                 };
                 e.child(row().justify_center().mt(px(18.)).child(self.button(
                     "next-text",
-                    "接着读",
+                    self.t("接着读", "Continue Reading"),
                     next_act,
                     false,
                 )))
@@ -2121,7 +2399,7 @@ impl Ui<'_, '_> {
 mod tests {
     use super::{
         Article, Playback, TranscriptionSummary, clean_x_block_text, format_duration,
-        should_show_video_status_strip, time_jump_url,
+        responsive_player_height, should_show_video_status_strip, time_jump_url,
     };
 
     #[test]
@@ -2145,9 +2423,80 @@ mod tests {
             "补充说明"
         );
         assert_eq!(
+            clean_x_block_text(
+                "Quoted post https://x.com/gridlab/status/920002\nBody text",
+                Some("quote")
+            ),
+            "Body text"
+        );
+        assert_eq!(
+            clean_x_block_text(
+                "Author reply 1 https://x.com/u/status/1\nFollow-up",
+                Some("reply")
+            ),
+            "Follow-up"
+        );
+        assert_eq!(
             clean_x_block_text("引用帖 https://x.com/gridlab/status/920002", Some("main")),
             "引用帖 https://x.com/gridlab/status/920002"
         );
+    }
+
+    #[test]
+    fn responsive_player_height_tracks_16_by_9_across_split_and_wide_panes() {
+        assert_eq!(responsive_player_height(452.), 183.);
+        assert_eq!(responsive_player_height(850.), 382.);
+        assert_eq!(responsive_player_height(320.), 156.);
+    }
+
+    #[test]
+    fn video_jump_action_allows_inline_embed_even_without_external_supports_time() {
+        let mut a: Article = serde_json::from_value(serde_json::json!({
+            "id": "v1",
+            "title": "Embed Video",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "platform": "youtube",
+            "capture": "c1",
+            "read": false,
+            "pinned": false,
+            "status": "ready",
+            "action": "",
+            "message": "",
+            "label": "Saved",
+            "readable": true,
+            "overview": "",
+            "points": [],
+            "summary": [],
+            "summary_clipped": false,
+            "docs": [],
+            "next": null,
+            "total": 0,
+            "focus": null,
+            "version_note": null,
+            "bookmark": null,
+            "versions": [],
+            "images": [],
+            "unplaced": [],
+            "topics": [],
+            "tags": [],
+            "notes": [],
+            "threads": [],
+            "chat": null
+        }))
+        .unwrap();
+        a.playback = Some(Playback {
+            provider: "youtube".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            part: None,
+            watch_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            supports_time: false,
+            poster: None,
+            embed_url: None,
+            time_param: None,
+        });
+        let act = super::video_jump_action(&a, 65_000, false, &[], &[]);
+        assert!(matches!(act, Some(super::Act::PlayInline(Some(65)))));
+        assert!(super::video_jump_action(&a, 65_000, true, &[], &[]).is_none());
     }
 
     #[test]
@@ -2236,5 +2585,107 @@ mod tests {
             ..Default::default()
         });
         assert!(!should_show_video_status_strip(&ready_video));
+    }
+
+    #[cfg(feature = "ui-test")]
+    #[::core::prelude::v1::test]
+    fn english_inline_markdown_and_split_reader_pass_layout_audit() {
+        use crate::desk::*;
+        use crate::i18n::UiLocale;
+        use crate::protocol::*;
+        use crate::ui::{assert_layout_clean, clear_audit};
+        use gpui::*;
+        use gpui_platform_apple::AppleTextSystem;
+        use std::sync::Arc;
+
+        for &(w, h) in &[(980., 680.), (1190., 800.)] {
+            let mut app = HeadlessAppContext::new(Arc::new(AppleTextSystem::new()));
+            app.update(crate::initialize);
+            let win = app
+                .open_window(size(px(w), px(h)), move |window, cx| {
+                    let desk = cx.new(|cx| {
+                        let mut d = Desk::new_detached(window, cx);
+                        d.connected = true;
+                        d.locale = UiLocale::EnUs;
+                        d.nav.ui_language = UiLocale::EnUs;
+                        d.nav.total = 4;
+                        d.nav.unread = 2;
+                        d.nav.pinned = 1;
+                        d.nav.active_tasks_count = 1;
+                        d.nav.sources = vec![
+                            Link {
+                                id: "youtube".into(),
+                                title: "YouTube".into(),
+                                count: 1,
+                            },
+                            Link {
+                                id: "github".into(),
+                                title: "GitHub".into(),
+                                count: 1,
+                            },
+                        ];
+                        let article: Article = serde_json::from_value(serde_json::json!({
+                            "id": "r-md",
+                            "title": "Understanding Distributed Consensus Algorithms in Production",
+                            "url": "https://example.com/consensus",
+                            "platform": "web",
+                            "source_kind": "web",
+                            "source_label": "Engineering Blog",
+                            "capture": "c1",
+                            "read": false,
+                            "pinned": true,
+                            "status": "ready",
+                            "action": "",
+                            "message": "",
+                            "label": "Saved",
+                            "readable": true,
+                            "translation": {"state": "ready", "title": "Distributed Consensus"},
+                            "overview": "Concise overview of consensus safety and liveness guarantees.",
+                            "points": [],
+                            "summary": [],
+                            "summary_clipped": false,
+                            "docs": [
+                                {"id": "d1", "kind": "paragraph", "text": "Read **Raft** and *Paxos* with `quorum` semantics at [Docs](https://example.com/raft).", "pos": 0, "ms": null, "translated": "阅读 **Raft** 与 *Paxos*。"},
+                                {"id": "d2", "kind": "paragraph", "text": "Plain follow-up paragraph verifying natural vertical spacing rhythm.", "pos": 1, "ms": null, "translated": null}
+                            ],
+                            "next": null,
+                            "total": 2,
+                            "focus": null,
+                            "version_note": null,
+                            "bookmark": null,
+                            "versions": [],
+                            "images": [],
+                            "unplaced": [],
+                            "topics": [],
+                            "tags": ["distributed-systems"],
+                            "notes": [],
+                            "threads": [],
+                            "chat": null
+                        }))
+                        .unwrap();
+                        d.route = Route::home();
+                        d.page = Page::Shelf(Listing {
+                            items: vec![],
+                            total: 0,
+                            page: 1,
+                            pages: 1,
+                            actions: vec![],
+                            counts: ActivityCounts::default(),
+                        });
+                        d.split_article = SplitDetail::Ready(Box::new(article));
+                        d
+                    });
+                    cx.new(|cx| gpui_component::Root::new(desk, window, cx))
+                })
+                .expect("open window");
+            app.update_window(win.into(), |_, window, cx| {
+                clear_audit();
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_layout_clean(window.viewport_size())
+                    .unwrap_or_else(|e| panic!("EN split reader {w}x{h}: {e}"));
+            })
+            .expect("draw EN split reader");
+        }
     }
 }

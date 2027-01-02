@@ -21,7 +21,7 @@ mod updates;
 mod vault;
 pub(crate) use study::prepare_cover;
 
-use crate::{desk::*, protocol::*};
+use crate::{desk::*, i18n::UiLocale, protocol::*};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme,
@@ -34,6 +34,14 @@ use layout_audit::audit_visible_probe;
 #[cfg(feature = "ui-test")]
 pub(crate) use layout_audit::{assert_layout_clean, clear_audit, snapshot_audit};
 use serde_json::json;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    ops::Range,
+    path::Path,
+    sync::Arc,
+};
 
 /// Semantic colours for both appearances. Only selection, references and state use colour.
 #[derive(Clone, Copy)]
@@ -98,12 +106,12 @@ impl Ink {
                 text: 0x202125,
                 ink: 0x42444a,
                 muted: 0x676973,
-                hint: 0x868892,
+                hint: 0x6e707a,
                 primary: 0x26272a,
                 on_primary: 0xffffff,
                 accent: 0x4068c4,
                 wash: 0xedf2fc,
-                amber: 0xa46921,
+                amber: 0x905815,
                 quote: 0xfff5dc,
                 good: 0x28745e,
                 error: 0xb34534,
@@ -151,7 +159,7 @@ fn builtin_palette(source: &str, dark: bool) -> (u32, u32) {
         ("x", true) => (0xf3f3f5, 0x2a2b31),
         ("github", false) => (0x24292f, 0xedeff2),
         ("github", true) => (0xe2e4ea, 0x2a2c33),
-        ("youtube", false) => (0xd92638, 0xfdecee),
+        ("youtube", false) => (0xc21e2f, 0xfdecee),
         ("youtube", true) => (0xf87171, 0x382024),
         ("image", false) => (0x4f46e5, 0xeeeffe),
         ("image", true) => (0xa5b4fc, 0x252640),
@@ -169,20 +177,156 @@ fn monogram(label: &str) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
-fn truncate_cjk(raw: &str, max_chars: usize) -> String {
+/// Visual-width-aware truncation: ASCII chars count as 0.5 CJK units (1 half-unit)
+/// and wider Unicode/CJK chars count as 1.0 CJK unit (2 half-units), preventing
+/// English titles and excerpts from being cut in half.
+fn truncate_cjk(raw: &str, max_units: usize) -> String {
     let flat = raw.replace('\n', " ");
-    if flat.chars().count() <= max_chars {
+    let budget = max_units.saturating_mul(2);
+    let char_weight = |c: char| -> usize { if c.is_ascii() { 1 } else { 2 } };
+    let total_weight: usize = flat.chars().map(char_weight).sum();
+    if total_weight <= budget {
         return flat;
     }
-    let mut out: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    let target = budget.saturating_sub(2);
+    let mut used = 0usize;
+    let mut out = String::with_capacity(flat.len().min(budget + 4));
+    for c in flat.chars() {
+        let w = char_weight(c);
+        if used + w > target {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    let trimmed = out.trim_end();
+    let mut result = trimmed.to_owned();
+    result.push('…');
+    result
 }
 
-/// Lightweight inline Markdown parser for `**bold**`, `*italic*`, `` `code` ``, and `[text](url)`.
-fn parse_inline_md(raw: &str, p: Ink) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+const MAX_INLINE_MD_CACHE: usize = 512;
+
+#[derive(Clone)]
+struct ParsedInlineMd {
+    text: SharedString,
+    styles: Arc<[(Range<usize>, HighlightStyle)]>,
+    links: Arc<[(Range<usize>, SharedString)]>,
+}
+
+struct InlineMdCacheEntry {
+    raw: Arc<str>,
+    dark: bool,
+    last_used: u64,
+    parsed: ParsedInlineMd,
+}
+
+#[derive(Default)]
+struct InlineMdCache {
+    tick: u64,
+    count: usize,
+    buckets: HashMap<u64, Vec<InlineMdCacheEntry>>,
+}
+
+impl InlineMdCache {
+    fn hash_key(raw: &str, dark: bool) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        dark.hash(&mut hasher);
+        raw.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn get(&mut self, raw: &str, dark: bool) -> Option<ParsedInlineMd> {
+        let hash = Self::hash_key(raw, dark);
+        let bucket = self.buckets.get_mut(&hash)?;
+        for entry in bucket.iter_mut() {
+            if entry.dark == dark && entry.raw.as_ref() == raw {
+                self.tick = self.tick.wrapping_add(1);
+                entry.last_used = self.tick;
+                return Some(entry.parsed.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, raw: &str, dark: bool, parsed: ParsedInlineMd) {
+        if self.count >= MAX_INLINE_MD_CACHE {
+            self.evict_oldest_half();
+        }
+        let hash = Self::hash_key(raw, dark);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|e| e.dark == dark && e.raw.as_ref() == raw)
+        {
+            existing.last_used = tick;
+            existing.parsed = parsed;
+            return;
+        }
+        bucket.push(InlineMdCacheEntry {
+            raw: Arc::from(raw),
+            dark,
+            last_used: tick,
+            parsed,
+        });
+        self.count += 1;
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let mut ticks: Vec<u64> = self
+            .buckets
+            .values()
+            .flat_map(|b| b.iter().map(|e| e.last_used))
+            .collect();
+        if ticks.is_empty() {
+            self.count = 0;
+            return;
+        }
+        let mid = ticks.len() / 2;
+        ticks.select_nth_unstable(mid);
+        let cutoff = ticks[mid];
+        let mut kept = 0usize;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|e| e.last_used > cutoff);
+            kept += bucket.len();
+            !bucket.is_empty()
+        });
+        self.count = kept;
+    }
+}
+
+thread_local! {
+    static INLINE_MD_CACHE: RefCell<InlineMdCache> = RefCell::new(InlineMdCache::default());
+}
+
+fn is_safe_markdown_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn find_markdown_link_url_end(after_open_paren: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in after_open_paren.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_inline_md_uncached(raw: &str, p: Ink) -> ParsedInlineMd {
     let mut out = String::with_capacity(raw.len());
     let mut spans = Vec::new();
+    let mut links = Vec::new();
     let mut rest = raw;
     while !rest.is_empty() {
         if let Some(after_tick) = rest.strip_prefix('`')
@@ -220,20 +364,33 @@ fn parse_inline_md(raw: &str, p: Ink) -> (String, Vec<(std::ops::Range<usize>, H
         }
         if let Some(after_bracket) = rest.strip_prefix('[')
             && !after_bracket.starts_with("来源")
+            && !after_bracket.starts_with("Source ")
+            && !after_bracket.starts_with("source ")
             && let Some(close_b) = after_bracket.find("](")
-            && let Some(close_p) = after_bracket[close_b + 2..].find(')')
+            && let Some(close_p) = find_markdown_link_url_end(&after_bracket[close_b + 2..])
         {
             let label = &after_bracket[..close_b];
+            let url = after_bracket[close_b + 2..close_b + 2 + close_p].trim();
             if !label.is_empty() {
                 let start = out.len();
                 out.push_str(label);
+                let end = out.len();
+                let clickable = is_safe_markdown_url(url);
                 spans.push((
-                    start..out.len(),
+                    start..end,
                     HighlightStyle {
                         color: Some(rgb(p.accent).into()),
+                        underline: clickable.then(|| UnderlineStyle {
+                            thickness: px(1.),
+                            color: Some(rgb(p.accent).into()),
+                            wavy: false,
+                        }),
                         ..Default::default()
                     },
                 ));
+                if clickable {
+                    links.push((start..end, SharedString::from(url.to_owned())));
+                }
                 rest = &after_bracket[close_b + 2 + close_p + 1..];
                 continue;
             }
@@ -263,7 +420,29 @@ fn parse_inline_md(raw: &str, p: Ink) -> (String, Vec<(std::ops::Range<usize>, H
             break;
         }
     }
-    (out, spans)
+    ParsedInlineMd {
+        text: SharedString::from(out),
+        styles: Arc::from(spans),
+        links: Arc::from(links),
+    }
+}
+
+/// Cached lightweight inline Markdown parser for `**bold**`, `*italic*`, `` `code` ``,
+/// and `[text](url)` with bounded thread-local LRU caching so 120fps `render()` frames
+/// skip re-parsing unchanged paragraphs.
+fn parse_inline_md_cached(raw: &str, p: Ink) -> ParsedInlineMd {
+    if let Some(hit) = INLINE_MD_CACHE.with(|cache| cache.borrow_mut().get(raw, p.dark)) {
+        return hit;
+    }
+    let parsed = parse_inline_md_uncached(raw, p);
+    INLINE_MD_CACHE.with(|cache| cache.borrow_mut().insert(raw, p.dark, parsed.clone()));
+    parsed
+}
+
+/// Lightweight inline Markdown parser returning owned text/styles (backed by `parse_inline_md_cached`).
+fn parse_inline_md(raw: &str, p: Ink) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let parsed = parse_inline_md_cached(raw, p);
+    (parsed.text.to_string(), parsed.styles.to_vec())
 }
 fn press(id: impl Into<ElementId>, a: Act, cx: &Context<Desk>) -> Stateful<Div> {
     let id = id.into();
@@ -288,6 +467,7 @@ struct Ui<'a, 'b> {
     split_mode: bool,
     side_w: f32,
     stream_w: f32,
+    reader_pane_w: f32,
 }
 impl Ui<'_, '_> {
     #[allow(dead_code)]
@@ -297,7 +477,11 @@ impl Ui<'_, '_> {
     }
     pub(super) fn vault_label(&self) -> &str {
         let raw = self.d.nav.features.vault_label.trim();
-        if raw.is_empty() { "归档资料" } else { raw }
+        if raw.is_empty() {
+            self.t("归档资料", "Archive")
+        } else {
+            raw
+        }
     }
     pub(super) fn source_icon_key(&self, source: &str) -> String {
         if let Some(meta) = self.d.nav.source_meta.get(source)
@@ -351,7 +535,7 @@ impl Ui<'_, '_> {
                         .line_height(px(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(fg))
-                        .max_w(px(96.))
+                        .max_w(px(116.))
                         .truncate()
                         .child(label.to_owned()),
                 )
@@ -360,6 +544,15 @@ impl Ui<'_, '_> {
     fn avatar_badge(
         &self,
         avatar: Option<&str>,
+        author: Option<&str>,
+        source_kind: &str,
+        size: f32,
+    ) -> Div {
+        self.avatar_badge_arc(avatar.and_then(intern_arc_path), author, source_kind, size)
+    }
+    fn avatar_badge_arc(
+        &self,
+        avatar: Option<Arc<Path>>,
         author: Option<&str>,
         source_kind: &str,
         size: f32,
@@ -381,7 +574,7 @@ impl Ui<'_, '_> {
                 .border_1()
                 .border_color(rgb(p.line))
                 .child(
-                    img(std::path::PathBuf::from(path))
+                    img(path)
                         .size(px(size))
                         .rounded_full()
                         .object_fit(ObjectFit::Cover)
@@ -434,23 +627,38 @@ impl Ui<'_, '_> {
         match &self.d.split_article {
             SplitDetail::Idle => self.column().child(self.empty(
                 "book-open",
-                "选择一篇收藏开始阅读",
-                "在中间卡片流点击任意内容，这里会就地展开正文与深度资料。",
+                self.t("选择一篇收藏开始阅读", "Select a clip to start reading"),
+                self.t(
+                    "在中间卡片流点击任意内容，这里会就地展开正文与深度资料。",
+                    "Click any card in the list to read its full text and archive details here.",
+                ),
             )),
             SplitDetail::Loading => self
                 .column()
-                .child(type_size(14., p.muted).child("正在加载正文…")),
+                .child(type_size(14., p.muted).child(self.t("正在加载正文…", "Loading article…"))),
             SplitDetail::Error(msg) => self
                 .column()
                 .items_center()
-                .child(self.empty("circle-alert", "这篇没能展开", msg))
+                .child(self.empty(
+                    "circle-alert",
+                    self.t("这篇没能展开", "Couldn't open this clip"),
+                    msg,
+                ))
                 .when(self.d.split_selected.is_some(), |e| {
-                    e.child(self.button("retry-split", "重新读取", Act::Reload, false))
+                    e.child(self.button(
+                        "retry-split",
+                        self.t("重新读取", "Retry"),
+                        Act::Reload,
+                        false,
+                    ))
                 }),
             SplitDetail::Ready(article) => {
                 let is_bookmark = !self.d.sample
                     && self.d.nav.features.vault_enabled
-                    && article.tags.iter().any(|t| t == "X 书签");
+                    && article
+                        .tags
+                        .iter()
+                        .any(|t| t == "X 书签" || t == "X Bookmarks");
                 match &self.d.split_tab {
                     SplitTab::Reader => self.reader(article),
                     SplitTab::Vault(kind) if self.d.nav.features.vault_enabled => col()
@@ -464,11 +672,18 @@ impl Ui<'_, '_> {
                             e.child(row().mb(px(16.)).child(self.split_tab_bar(article, true)))
                         })
                         .child(match &self.d.split_vault {
-                            SplitVault::Idle | SplitVault::Loading => type_size(14., p.muted)
-                                .child(format!("正在读取 {}…", self.vault_label())),
-                            SplitVault::Error(msg) => {
-                                self.empty("circle-alert", "深度资料暂不可用", msg)
+                            SplitVault::Idle | SplitVault::Loading => {
+                                let label = self.vault_label();
+                                type_size(14., p.muted).child(match self.d.locale {
+                                    UiLocale::ZhCn => format!("正在读取 {label}…"),
+                                    UiLocale::EnUs => format!("Loading {label}…"),
+                                })
                             }
+                            SplitVault::Error(msg) => self.empty(
+                                "circle-alert",
+                                self.t("深度资料暂不可用", "Archive details unavailable"),
+                                msg,
+                            ),
                             SplitVault::Ready(vault) => {
                                 self.vault_content(vault, Some(&article.target(None)), kind, true)
                             }
@@ -483,6 +698,14 @@ impl Ui<'_, '_> {
         let vault_kind = match &self.d.split_tab {
             SplitTab::Vault(k) => k.clone(),
             SplitTab::Reader => "thread".into(),
+        };
+        let vault_tab_text = if a.reply_count > 0 {
+            match self.d.locale {
+                UiLocale::ZhCn => format!("深度资料 · {}", a.reply_count),
+                UiLocale::EnUs => format!("Archive · {}", a.reply_count),
+            }
+        } else {
+            self.t("深度资料", "Archive").to_owned()
         };
         row()
             .p(px(3.))
@@ -508,7 +731,7 @@ impl Ui<'_, '_> {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(in_vault, |e| e.hover(move |s| s.text_color(rgb(p.text))))
-                    .child("正文精读"),
+                    .child(self.t("正文精读", "Reader")),
             )
             .child(
                 press(
@@ -531,11 +754,7 @@ impl Ui<'_, '_> {
                 })
                 .when(!in_vault, |e| e.hover(move |s| s.text_color(rgb(p.text))))
                 .child(self.brand_glyph("x", 11., if in_vault { p.text } else { p.muted }))
-                .child(if a.reply_count > 0 {
-                    format!("深度资料 · {}", a.reply_count)
-                } else {
-                    "深度资料".into()
-                }),
+                .child(vault_tab_text),
             )
     }
     fn icon(
@@ -691,38 +910,45 @@ impl Ui<'_, '_> {
         match &d.page {
             Page::Loading => self.column().child(type_size(14., self.p.muted).child(
                 if matches!(d.route, Route::Search(_, _, _, SearchMode::Semantic)) {
-                    "正在用本地模型搜索相近内容…"
+                    self.t(
+                        "正在用本地模型搜索相近内容…",
+                        "Searching with local semantic model…",
+                    )
                 } else {
-                    "正在读取资料…"
+                    self.t("正在读取资料…", "Loading…")
                 },
             )),
             Page::Error(msg) => self
                 .column()
                 .items_center()
                 .gap(px(12.))
-                .child(self.empty("circle-alert", "这次没能打开", msg))
+                .child(self.empty(
+                    "circle-alert",
+                    self.t("这次没能打开", "Couldn't load this view"),
+                    msg,
+                ))
                 .when_some(d.upgrade_target.as_ref(), |e, target| {
                     let from_v = target.from_version;
                     let to_v = target.to_version;
+                    let upgrade_label = if d.upgrading_vault {
+                        self.t("正在备份并升级…", "Backing up & upgrading…")
+                            .to_owned()
+                    } else {
+                        match self.d.locale {
+                            UiLocale::ZhCn => format!("备份并升级 (v{from_v} → v{to_v})"),
+                            UiLocale::EnUs => format!("Back Up & Upgrade (v{from_v} → v{to_v})"),
+                        }
+                    };
                     e.child(
                         row()
                             .flex_wrap()
                             .justify_center()
                             .gap(px(8.))
-                            .child(self.button(
-                                "upgrade-vault",
-                                if d.upgrading_vault {
-                                    "正在备份并升级…".to_owned()
-                                } else {
-                                    format!("备份并升级 (v{from_v} → v{to_v})")
-                                },
-                                Act::UpgradeVault,
-                                true,
-                            ))
+                            .child(self.button("upgrade-vault", upgrade_label, Act::UpgradeVault, true))
                             .when(d.connected, |r| {
                                 r.child(self.button(
                                     "choose-other-vault",
-                                    "选择其他目录",
+                                    self.t("选择其他目录", "Choose Another Folder"),
                                     Act::ChooseLibraryRoot,
                                     false,
                                 ))
@@ -730,7 +956,12 @@ impl Ui<'_, '_> {
                     )
                 })
                 .when(d.connected && d.upgrade_target.is_none(), |e| {
-                    e.child(self.button("retry-read", "重新读取", Act::Reload, false))
+                    e.child(self.button(
+                        "retry-read",
+                        self.t("重新读取", "Retry"),
+                        Act::Reload,
+                        false,
+                    ))
                 }),
             Page::Inbox(list) => self.inbox(list),
             Page::Vault(v) => self.vault(v),
@@ -749,8 +980,11 @@ impl Ui<'_, '_> {
             Page::Static => match &d.route {
                 Route::Search(..) => self.column().child(self.empty(
                     "search",
-                    "搜索收藏",
-                    "输入标题、正文关键词或笔记里的内容。选择结果可直接读到对应段落。",
+                    self.t("搜索收藏", "Search Clips"),
+                    self.t(
+                        "输入标题、正文关键词或笔记里的内容。选择结果可直接读到对应段落。",
+                        "Search titles, body text, or notes. Select a result to jump straight to the passage.",
+                    ),
                 )),
                 Route::NewChat | Route::Restart { .. } => self.start_chat(),
                 Route::Capture => self.capture(),
@@ -799,6 +1033,7 @@ impl Render for Desk {
             }
             player.sync_overlay_hidden(self.player_overlay_blocked());
         }
+        panels::sync_armed_delete_for_panel(self.panel);
         let show_stream = split_mode && self.panel.is_none();
         let side = self.sidebar
             && if beside {
@@ -807,11 +1042,23 @@ impl Render for Desk {
                 self.panel.is_none() || viewport_w >= px(1050.)
             };
         let side_w = if split_mode && viewport_w < px(1140.) {
-            184.
+            200.
         } else {
             204.
         };
         let stream_w = if viewport_w < px(1140.) { 328. } else { 384. };
+        let right_pane_w = if self.panel.is_some() {
+            300.
+        } else if beside {
+            if viewport_w < px(1000.) { 292. } else { 360. }
+        } else {
+            0.
+        };
+        let reader_pane_w = (f32::from(viewport_w)
+            - if side { side_w } else { 0. }
+            - if show_stream { stream_w } else { 0. }
+            - right_pane_w)
+            .max(320.);
         let ui = Ui {
             d: self,
             p,
@@ -820,6 +1067,7 @@ impl Render for Desk {
             split_mode,
             side_w,
             stream_w,
+            reader_pane_w,
         };
         let can_ask = matches!(
             self.ask_scope(),
@@ -844,7 +1092,7 @@ impl Render for Desk {
                 ))
                 .child(type_size(13., p.ink).flex_1().min_w_0().child(msg.clone()))
                 .child(
-                    ui.icon("dismiss", "x", "关闭提示", Act::Dismiss)
+                    ui.icon("dismiss", "x", ui.t("关闭提示", "Dismiss"), Act::Dismiss)
                         .audit_landmark("dismiss"),
                 )
                 .audit_landmark("notice-bar")
@@ -954,6 +1202,14 @@ impl Render for Desk {
             .text_size(px(14.))
             .line_height(px(21.))
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    if panels::clear_armed_delete() {
+                        cx.notify();
+                    }
+                }),
+            )
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_2().border_color(rgb(p.accent)))
             .on_drop(cx.listener(Desk::drop_files))
             .on_action(cx.listener(|s, _: &crate::ChatHistory, w, cx| {
@@ -1011,7 +1267,13 @@ impl Render for Desk {
             .on_action(
                 cx.listener(|s, _: &crate::NewChat, w, cx| s.act(Act::Go(Route::NewChat), w, cx)),
             )
-            .on_action(cx.listener(|s, _: &crate::Escape, w, cx| s.act(Act::Escape, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::Escape, w, cx| {
+                if panels::clear_armed_delete() {
+                    cx.notify();
+                    return;
+                }
+                s.act(Act::Escape, w, cx)
+            }))
             .on_action(cx.listener(|s, _: &crate::Back, w, cx| s.act(Act::Back, w, cx)))
             .on_action(cx.listener(|s, _: &crate::Forward, w, cx| s.act(Act::Forward, w, cx)))
             .on_action(cx.listener(|s, _: &crate::Refresh, w, cx| s.act(Act::Reload, w, cx)))
@@ -1042,5 +1304,65 @@ impl Render for Desk {
             .when_some(self.preview.as_ref(), |el, image| {
                 el.child(ui.preview(image))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Arc, INLINE_MD_CACHE, Ink, MAX_INLINE_MD_CACHE, parse_inline_md_cached, truncate_cjk,
+    };
+
+    #[::core::prelude::v1::test]
+    fn truncate_cjk_weights_ascii_at_half_cjk_width() {
+        let english = "Understanding Distributed Consensus Algorithms in Production Systems Today";
+        // 38 CJK units = 76 ASCII half-units; a 72-char English headline must NOT be chopped in half.
+        assert_eq!(truncate_cjk(english, 38), english);
+
+        let long_en = "A".repeat(90);
+        let cut = truncate_cjk(&long_en, 38);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.chars().count(), 75);
+
+        let cjk = "这是一段用于测试中文视觉宽度截断逻辑的长标题文本内容示例";
+        let cut_cjk = truncate_cjk(cjk, 10);
+        assert!(cut_cjk.ends_with('…'));
+        assert_eq!(cut_cjk.chars().count(), 10);
+    }
+
+    #[::core::prelude::v1::test]
+    fn parse_inline_md_cached_reuses_arc_extracts_links_and_preserves_citations() {
+        let light = Ink::new(false);
+        let dark = Ink::new(true);
+        let sample = "See **bold**, *italic*, `code`, [Docs](https://example.com/a), [Bad](javascript:alert(1)), [来源 1] and [Source 2].";
+
+        let first = parse_inline_md_cached(sample, light);
+        let second = parse_inline_md_cached(sample, light);
+        assert!(Arc::ptr_eq(&first.styles, &second.styles));
+        assert!(Arc::ptr_eq(&first.links, &second.links));
+        assert_eq!(
+            first.text.as_ref(),
+            "See bold, italic, code, Docs, Bad, [来源 1] and [Source 2]."
+        );
+        assert_eq!(first.links.len(), 1);
+        assert_eq!(first.links[0].1.as_ref(), "https://example.com/a");
+        assert_eq!(&first.text[first.links[0].0.clone()], "Docs");
+
+        let dark_res = parse_inline_md_cached(sample, dark);
+        assert!(!Arc::ptr_eq(&first.styles, &dark_res.styles));
+        assert_eq!(dark_res.text, first.text);
+    }
+
+    #[::core::prelude::v1::test]
+    fn parse_inline_md_cache_evicts_when_exceeding_capacity() {
+        let p = Ink::new(false);
+        for i in 0..(MAX_INLINE_MD_CACHE + 64) {
+            let s = format!("Paragraph **{i}** with [link](https://example.com/{i})");
+            let parsed = parse_inline_md_cached(&s, p);
+            assert_eq!(parsed.links.len(), 1);
+        }
+        let count = INLINE_MD_CACHE.with(|c| c.borrow().count);
+        assert!(count <= MAX_INLINE_MD_CACHE);
+        assert!(count > 0);
     }
 }

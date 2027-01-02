@@ -1,16 +1,16 @@
 use super::*;
-use std::path::PathBuf;
 
 impl Ui<'_, '_> {
     pub(super) fn figure(&self, kind: &'static str, index: usize, image: &Figure) -> Div {
         let p = self.p;
+        let fallback_msg = self.t("这张图片无法显示。", "This image couldn't be displayed.");
         let frame = col()
             .flex_shrink_0()
             .w_full()
             .mt(px(11.))
             .mb(px(18.))
             .gap(px(7.));
-        let image_part = if let Some(path) = &image.path {
+        let image_part = if let Some(path) = image.path_arc() {
             press((kind, index), Act::Preview(Some(image.clone())), self.cx)
                 .w_full()
                 .rounded(px(11.))
@@ -18,14 +18,14 @@ impl Ui<'_, '_> {
                 .bg(rgb(p.soft))
                 .hover(|s| s.opacity(0.9))
                 .child(
-                    img(PathBuf::from(path))
+                    img(path)
                         .w_full()
                         .h(px(310.))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
                             type_size(13., p.muted)
                                 .p(px(16.))
-                                .child("这张图片无法显示。")
+                                .child(fallback_msg)
                                 .into_any_element()
                         }),
                 )
@@ -59,7 +59,8 @@ impl Ui<'_, '_> {
     }
 
     pub(super) fn preview(&self, image: &Figure) -> Stateful<Div> {
-        let Some(raw_path) = image.path.as_deref() else {
+        let fallback_msg = self.t("这张图片无法显示。", "This image couldn't be displayed.");
+        let Some(path) = image.path_arc() else {
             return press("picture-preview", Act::Preview(None), self.cx)
                 .absolute()
                 .inset_0()
@@ -68,9 +69,8 @@ impl Ui<'_, '_> {
                 .items_center()
                 .justify_center()
                 .bg(rgba(0x14151bf5))
-                .child(type_size(14., 0xf3f3f3).child("这张图片无法显示。"));
+                .child(type_size(14., 0xf3f3f3).child(fallback_msg));
         };
-        let path = PathBuf::from(raw_path);
         press("picture-preview", Act::Preview(None), self.cx)
             .absolute()
             .inset_0()
@@ -85,7 +85,10 @@ impl Ui<'_, '_> {
             .child(
                 row()
                     .child(fill())
-                    .child(type_size(13., 0xcacbd1).child("点击图片或按 Esc 返回"))
+                    .child(
+                        type_size(13., 0xcacbd1)
+                            .child(self.t("点击图片或按 Esc 返回", "Click or press Esc to close")),
+                    )
                     .child(glyph("x", 18., 0xffffff).ml(px(9.))),
             )
             .child(
@@ -94,10 +97,10 @@ impl Ui<'_, '_> {
                     .min_h_0()
                     .w_full()
                     .object_fit(ObjectFit::Contain)
-                    .with_fallback(|| {
+                    .with_fallback(move || {
                         type_size(14., 0xf3f3f3)
                             .p(px(22.))
-                            .child("这张图片无法显示。")
+                            .child(fallback_msg)
                             .into_any_element()
                     }),
             )
