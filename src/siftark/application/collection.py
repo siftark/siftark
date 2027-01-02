@@ -9,6 +9,7 @@ from typing import Annotated
 from pydantic import Field
 
 from siftark.application.workspace import Workspace
+from siftark.i18n import tr
 from siftark.identity import (
     IdentityError,
     ShortLinkUnresolved,
@@ -28,15 +29,42 @@ class CollectionError(Exception):
 def capture_notice(state: str) -> str:
     """A saved row can still need attention. Never present it as a readable article."""
     return {
-        "needs_login": "需要登录。打开记录查看补充原文的方法。",
-        "needs_file": "需要补充文件。打开记录继续导入。",
-        "needs_client": "还没有取得正文。打开记录查看补充方式。",
-        "awaiting_deep_read": "已登记媒体。转写和画面分析需另行授权。",
-        "partial": "只取得部分内容。打开记录查看详情。",
-        "retryable_failure": "获取失败。打开记录后可以重试。",
-        "unavailable": "来源暂不可用。打开记录查看详情。",
-        "cancelled": "上次获取已取消。",
-    }.get(state, "尚未完成获取。打开记录查看进度。")
+        "needs_login": tr(
+            "需要登录。打开记录查看补充原文的方法。",
+            "Login required. Open the item to see how to add its text.",
+        ),
+        "needs_file": tr(
+            "需要补充文件。打开记录继续导入。",
+            "File import needed. Open the item to continue.",
+        ),
+        "needs_client": tr(
+            "还没有取得正文。打开记录查看补充方式。",
+            "Content not retrieved yet. Open the item to see import options.",
+        ),
+        "awaiting_deep_read": tr(
+            "已登记媒体。转写和画面分析需另行授权。",
+            "Media saved. Transcription and visual analysis require separate approval.",
+        ),
+        "partial": tr(
+            "只取得部分内容。打开记录查看详情。",
+            "Only partial content was retrieved. Open the item for details.",
+        ),
+        "retryable_failure": tr(
+            "获取失败。打开记录后可以重试。",
+            "Capture failed. Open the item to retry.",
+        ),
+        "unavailable": tr(
+            "来源暂不可用。打开记录查看详情。",
+            "Source is currently unavailable. Open the item for details.",
+        ),
+        "cancelled": tr("上次获取已取消。", "Previous capture was cancelled."),
+    }.get(
+        state,
+        tr(
+            "尚未完成获取。打开记录查看进度。",
+            "Capture has not finished yet. Open the item to check progress.",
+        ),
+    )
 
 
 def check_links(workspace: Workspace, urls: list[str]) -> list[dict]:
@@ -120,7 +148,12 @@ def check_links(workspace: Workspace, urls: list[str]) -> list[dict]:
 def plan_links(workspace: Workspace, text: Annotated[str, Field(max_length=90_000)]) -> dict:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not 1 <= len(lines) <= 20:
-        raise CollectionError("请每行放一条链接，每批最多 20 条。")
+        raise CollectionError(
+            tr(
+                "请每行放一条链接，每批最多 20 条。",
+                "Put one link per line, up to 20 links per batch.",
+            )
+        )
     urls = []
     for line in lines:
         try:

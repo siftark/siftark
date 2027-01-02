@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import uuid
+from contextlib import nullcontext, suppress
 from typing import Any
 
 from siftark.application.experience import ai_wait_reason
@@ -25,13 +27,21 @@ _CAPTURE_IDLE_POLL_S = 1.5
 class DesktopStages:
     def __init__(self, service: Any, runner: Any) -> None:
         self.service, self.runner = service, runner
-        self.worker = StageWorker(service, kinds=_AI_KINDS, on_event=self._event)
-        self.index_worker = StageWorker(service, kinds=_INDEX_KINDS, on_event=self._event)
+        self.worker = StageWorker(
+            service, kinds=_AI_KINDS, on_event=self._event, recover_acquisitions=False
+        )
+        self.index_worker = StageWorker(
+            service, kinds=_INDEX_KINDS, on_event=self._event, recover_acquisitions=False
+        )
         self._wake = threading.Event()
         self._index_wake = threading.Event()
         self._capture_wake = threading.Event()
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._ro_lock = threading.Lock()
+        self._ro_conn: sqlite3.Connection | None = None
+        self._ro_file_id: tuple[int, int] | None = None
+        self._last_idle_dv: dict[str, int | None] = {"ai": None, "index": None, "capture": None}
         self._pending = False
         self._rescan = False
         self._poll_interval = _AI_IDLE_POLL_S
@@ -44,6 +54,132 @@ class DesktopStages:
         self._thread: threading.Thread | None = None
         self._index_thread: threading.Thread | None = None
         self._capture_thread: threading.Thread | None = None
+
+    def close_ro(self) -> None:
+        """Close the persistent read-only probe connection (used on stop and before backups)."""
+        with self._ro_lock:
+            conn = self._ro_conn
+            self._ro_conn = None
+            self._ro_file_id = None
+            for lane in self._last_idle_dv:
+                self._last_idle_dv[lane] = None
+        if conn is not None:
+            with suppress(sqlite3.Error):
+                conn.close()
+
+    def _invalidate_idle_dv(self, *lanes: str) -> None:
+        with self._ro_lock:
+            for lane in lanes:
+                self._last_idle_dv[lane] = None
+
+    def _ro_probe_lane(self, lane: str) -> tuple[bool, bool]:
+        """Fast PRAGMA data_version + RO EXISTS precheck (zero BEGIN IMMEDIATE locks).
+
+        Returns ``(has_work, has_acquisitions)`` where ``has_acquisitions`` is only
+        meaningful for ``lane == "ai"``. Falls back to ``(True, True)`` if the RO
+        probe cannot inspect ``catalog_path`` (e.g. unit-test mocks).
+        """
+        cfg = getattr(self.service, "cfg", None)
+        catalog_path = getattr(cfg, "catalog_path", None)
+        if catalog_path is None:
+            return True, True
+        coord = getattr(self.service, "_write_coord", None)
+        guard_ctx = coord.session_guard() if coord is not None else nullcontext()
+        with guard_ctx, self._ro_lock:
+            try:
+                st = catalog_path.stat()
+            except OSError:
+                return False, False
+            identity = (st.st_dev, st.st_ino)
+            if self._ro_conn is None or self._ro_file_id != identity:
+                old = self._ro_conn
+                self._ro_conn = None
+                self._ro_file_id = None
+                for key in self._last_idle_dv:
+                    self._last_idle_dv[key] = None
+                if old is not None:
+                    with suppress(sqlite3.Error):
+                        old.close()
+                try:
+                    db = sqlite3.connect(
+                        catalog_path.resolve().as_uri() + "?mode=ro",
+                        uri=True,
+                        check_same_thread=False,
+                        timeout=1.0,
+                    )
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("PRAGMA temp_store=MEMORY")
+                    self._ro_conn = db
+                    self._ro_file_id = identity
+                except sqlite3.Error:
+                    return True, True
+            db = self._ro_conn
+            assert db is not None
+            try:
+                dv = int(db.execute("PRAGMA data_version").fetchone()[0])
+                if self._last_idle_dv.get(lane) == dv:
+                    return False, False
+                if lane == "capture":
+                    has_cap = (
+                        db.execute(
+                            "SELECT 1 FROM jobs j "
+                            "JOIN catalog_meta m ON m.key = 'bg_capture_job:' || j.job_id "
+                            "WHERE j.kind = 'capture' AND j.state IN "
+                            "('queued','probing','metadata_saved','content_saved','processing') "
+                            "LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
+                    if not has_cap:
+                        self._last_idle_dv[lane] = dv
+                    else:
+                        self._last_idle_dv[lane] = None
+                    return has_cap, False
+                if lane == "index":
+                    has_idx = (
+                        db.execute(
+                            "SELECT 1 FROM jobs WHERE kind='index' AND "
+                            "(state='queued' OR (owner IS NOT NULL AND state IN "
+                            "('probing', 'metadata_saved', 'processing'))) LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
+                    if not has_idx:
+                        self._last_idle_dv[lane] = dv
+                    else:
+                        self._last_idle_dv[lane] = None
+                    return has_idx, False
+                # lane == "ai"
+                row = db.execute(
+                    "SELECT "
+                    "EXISTS("
+                    "  SELECT 1 FROM jobs WHERE kind IN ('summarize', 'translate') AND "
+                    "  (state='queued' OR (owner IS NOT NULL AND state IN "
+                    "  ('probing', 'metadata_saved', 'processing')))"
+                    ") AS has_ai, "
+                    "EXISTS("
+                    "  SELECT 1 FROM jobs WHERE kind='capture' "
+                    "  AND idempotency_key LIKE 'acquisition-pending:%' AND state='completed'"
+                    ") AS has_acq"
+                ).fetchone()
+                has_ai = bool(row["has_ai"]) if row is not None else False
+                has_acq = bool(row["has_acq"]) if row is not None else False
+                if not has_ai and not has_acq:
+                    self._last_idle_dv[lane] = dv
+                else:
+                    self._last_idle_dv[lane] = None
+                return has_ai, has_acq
+            except sqlite3.Error:
+                old = self._ro_conn
+                self._ro_conn = None
+                self._ro_file_id = None
+                for key in self._last_idle_dv:
+                    self._last_idle_dv[key] = None
+                if old is not None:
+                    with suppress(sqlite3.Error):
+                        old.close()
+                return True, True
 
     def running(self) -> bool:
         alive = bool(
@@ -58,8 +194,12 @@ class DesktopStages:
             if self.running():
                 return
             self._stop.clear()
-            self.worker = StageWorker(self.service, kinds=_AI_KINDS, on_event=self._event)
-            self.index_worker = StageWorker(self.service, kinds=_INDEX_KINDS, on_event=self._event)
+            self.worker = StageWorker(
+                self.service, kinds=_AI_KINDS, on_event=self._event, recover_acquisitions=False
+            )
+            self.index_worker = StageWorker(
+                self.service, kinds=_INDEX_KINDS, on_event=self._event, recover_acquisitions=False
+            )
             self._thread = threading.Thread(
                 target=self._loop, name="clip-desktop-stages", daemon=True
             )
@@ -75,6 +215,7 @@ class DesktopStages:
         self.kick()
 
     def kick(self) -> None:
+        self._invalidate_idle_dv("ai", "index", "capture")
         with self._lock:
             if self._pending:
                 self._rescan = True
@@ -91,6 +232,7 @@ class DesktopStages:
 
     def kick_index(self) -> None:
         """Wake only the fast local index lane."""
+        self._invalidate_idle_dv("index")
         with self._lock:
             if self._index_pending:
                 self._index_rescan = True
@@ -99,6 +241,7 @@ class DesktopStages:
 
     def kick_capture(self) -> None:
         """Wake only the concurrency-1 background video capture lane."""
+        self._invalidate_idle_dv("capture")
         with self._lock:
             if self._capture_pending:
                 self._capture_rescan = True
@@ -118,6 +261,7 @@ class DesktopStages:
             self._index_thread.join(2)
         if self._capture_thread:
             self._capture_thread.join(2)
+        self.close_ro()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -176,9 +320,13 @@ class DesktopStages:
     def _scan_capture(self) -> None:
         ran = None
         try:
+            has_cap, _ = self._ro_probe_lane("capture")
+            if not has_cap:
+                return
             from siftark.service.video_intake import list_bg_capture_job_ids, run_bg_capture_job
 
-            with self.service.catalog_connection() as conn:
+            conn_fn = getattr(self.service, "search_connection", self.service.catalog_connection)
+            with conn_fn() as conn:
                 ids = list_bg_capture_job_ids(conn, limit=1)
             if not ids:
                 return
@@ -212,14 +360,18 @@ class DesktopStages:
     def _scan(self) -> None:
         events = []
         try:
-            try:
-                self._recover_pending_acquisitions()
-            except Exception as exc:  # no values/content in diagnostics
-                log.warning("acquisition recovery check failed (%s)", type(exc).__name__)
-            if ai_wait_reason(self.service):
+            has_ai, has_acq = self._ro_probe_lane("ai")
+            if not has_ai and not has_acq:
+                return
+            if has_acq:
+                try:
+                    self._recover_pending_acquisitions()
+                except Exception as exc:  # no values/content in diagnostics
+                    log.warning("acquisition recovery check failed (%s)", type(exc).__name__)
+            if not has_ai or ai_wait_reason(self.service):
                 return
             self.worker.kinds = _AI_KINDS
-            events = self.worker.run_once(limit=8)
+            events = self.worker.run_once(limit=8, recover_acquisitions=False)
         except Exception as exc:  # no values/content in diagnostics
             log.warning("desktop AI stage scan failed (%s)", type(exc).__name__)
         finally:
@@ -239,19 +391,14 @@ class DesktopStages:
     def _scan_index(self) -> None:
         events = []
         try:
+            has_idx, _ = self._ro_probe_lane("index")
+            if not has_idx:
+                return
             from siftark.search.embedder_factory import lazy_embedder
 
-            with self.service.catalog_connection() as conn:
-                has_work = conn.execute(
-                    "SELECT 1 FROM jobs WHERE kind='index' AND "
-                    "(state='queued' OR (owner IS NOT NULL AND state IN "
-                    "('probing', 'metadata_saved', 'processing'))) LIMIT 1"
-                ).fetchone()
-            if not has_work:
-                return
             self.index_worker.kinds = _INDEX_KINDS
             self.index_worker.embedder = self.service.embedder or lazy_embedder()
-            events = self.index_worker.run_once(limit=8)
+            events = self.index_worker.run_once(limit=8, recover_acquisitions=False)
         except Exception as exc:  # no values/content in diagnostics
             log.warning("desktop index stage scan failed (%s)", type(exc).__name__)
         finally:

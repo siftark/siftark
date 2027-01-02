@@ -6,6 +6,7 @@ import re
 from typing import Literal
 from urllib.parse import urlsplit
 
+from siftark.i18n import current_locale, normalize_locale
 from siftark.identity.parsers import x_status_url
 from siftark.plugins import get_platform_plugin, iter_platform_plugins
 
@@ -36,6 +37,14 @@ SOURCE_TITLES: dict[str, str] = {
     "web": "网页",
 }
 
+SOURCE_TITLES_EN: dict[str, str] = {
+    "x": "X",
+    "youtube": "YouTube",
+    "github": "GitHub",
+    "image": "Local Images",
+    "web": "Web",
+}
+
 _GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 _YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
@@ -51,12 +60,13 @@ def all_sources() -> tuple[str, ...]:
     return (*SOURCES[:-1], *plugin_kinds, SOURCES[-1])
 
 
-def source_titles() -> dict[str, str]:
+def source_titles(locale: str | None = None) -> dict[str, str]:
     """Return display titles for OSS + installed plugin source kinds."""
-    titles = dict(SOURCE_TITLES)
+    effective = current_locale() if locale is None else normalize_locale(locale)
+    titles = dict(SOURCE_TITLES_EN if effective == "en-US" else SOURCE_TITLES)
     for plugin in iter_platform_plugins():
         if plugin.source_kind:
-            titles.setdefault(plugin.source_kind, plugin.label)
+            titles.setdefault(plugin.source_kind, plugin.localized_label(effective))
     return titles
 
 
@@ -159,9 +169,9 @@ def classify_archetype(
     return "rich_article"
 
 
-def source_badge(source_kind: SourceKind, host: str) -> str:
+def source_badge(source_kind: SourceKind, host: str, locale: str | None = None) -> str:
     """Short platform chip label. Never prefixes an X glyph so SVG icons stay singular."""
-    titles = source_titles()
+    titles = source_titles(locale)
     if source_kind == "web":
         return host or titles["web"]
     return titles.get(source_kind, host or source_kind)

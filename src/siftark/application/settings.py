@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from siftark.i18n import tr
 from siftark.policy import load_policy
 from siftark.policy.llm_options import LlmOptions
 from siftark.service import ClipService
@@ -30,12 +31,27 @@ def edit_policy(service: ClipService) -> Iterator[dict]:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise StaleSettings("另一处正在保存设置，请稍后重试。") from exc
+            raise StaleSettings(
+                tr(
+                    "另一处正在保存设置，请稍后重试。",
+                    "Settings are being saved elsewhere. Try again shortly.",
+                )
+            ) from exc
         if path.is_symlink():
-            raise StaleSettings("无法通过符号链接修改资料库设置。")
+            raise StaleSettings(
+                tr(
+                    "无法通过符号链接修改资料库设置。",
+                    "Refusing to modify library settings through a symlink.",
+                )
+            )
         raw = path.read_bytes()
         if load_policy(path) != service.policy:
-            raise StaleSettings("资料库设置已更改，请重新打开客户端，核对后再保存。")
+            raise StaleSettings(
+                tr(
+                    "资料库设置已更改，请重新打开客户端，核对后再保存。",
+                    "Library settings changed externally. Reopen and review before saving.",
+                )
+            )
         doc = json.loads(raw)
         yield doc
         fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".policy.", suffix=".tmp")
@@ -47,7 +63,12 @@ def edit_policy(service: ClipService) -> Iterator[dict]:
                 os.fsync(fh.fileno())
             updated = load_policy(temp)
             if path.read_bytes() != raw:
-                raise StaleSettings("资料库设置已更改，请重新打开客户端，核对后再保存。")
+                raise StaleSettings(
+                    tr(
+                        "资料库设置已更改，请重新打开客户端，核对后再保存。",
+                        "Library settings changed externally. Reopen and review before saving.",
+                    )
+                )
             updated_bytes = Path(temp).read_bytes()
             os.replace(temp, path)
             service.policy = updated
@@ -100,7 +121,12 @@ def set_working_limits(
     if not llm:
         chat = service.policy.chat
         if not chat or not chat.default:
-            raise StaleSettings("请先在供应商与模型中配置连接。")
+            raise StaleSettings(
+                tr(
+                    "请先在供应商与模型中配置连接。",
+                    "Configure a provider and default model first.",
+                )
+            )
         limits = LlmOptions(
             max_model_calls=max_model_calls,
             max_tool_calls=max_tool_calls,

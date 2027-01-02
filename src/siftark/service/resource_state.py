@@ -22,6 +22,7 @@ from siftark.export.public_text import (
     sanitize_url_for_display,
     sanitize_urls_in_text,
 )
+from siftark.i18n import current_locale, tr
 from siftark.policy.engine import Policy
 from siftark.service.video_experience import content_sources
 
@@ -143,6 +144,50 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+def _localized_probe_message(probe: dict[str, Any]) -> str:
+    raw = str(probe.get("message") or "")
+    if current_locale() != "en-US":
+        return raw
+    reason = str(probe.get("reason") or "")
+    mapped = {
+        "endpoint_not_local": (
+            "The current transcription endpoint is not a local loopback service and cannot be "
+            "used for automatic local transcription."
+        ),
+        "endpoint_invalid": (
+            "The current transcription endpoint is invalid. Please check local service settings."
+        ),
+        "endpoint_forbidden": (
+            "The local transcription endpoint is not in the local service allowlist. "
+            "Save the endpoint again or update the policy allowlist."
+        ),
+        "timeout": (
+            "The local transcription service timed out. Make sure the service is running."
+        ),
+        "unreachable": (
+            "Could not connect to the local transcription service. "
+            "Make sure the service is running."
+        ),
+        "redirect_blocked": (
+            "The local transcription service returned a redirect, which was refused."
+        ),
+        "auth_required": (
+            "Service is reachable, but requires API key authentication; "
+            "transcription has not been tested yet."
+        ),
+        "model_missing": (
+            "The local transcription service is reachable, but no loaded model was detected."
+        ),
+        "ok": "Service is reachable (audio transcription has not been tested yet).",
+    }
+    if reason in mapped:
+        return mapped[reason]
+    if reason.startswith("http_"):
+        code = reason.removeprefix("http_")
+        return f"The local transcription service returned HTTP status {code}."
+    return "Local transcription service status updated."
+
+
 def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[str, Any]:
     if policy is None or not getattr(policy, "asr", None) or not policy.asr.endpoint:
         return {
@@ -153,7 +198,10 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "local_asr_ready": False,
             "model_configured": False,
             "tested_transcription": False,
-            "message": "尚未配置本地转写服务。",
+            "message": tr(
+                "尚未配置本地转写服务。",
+                "Local transcription service is not configured yet.",
+            ),
         }
     endpoint = policy.asr.endpoint
     has_model_attr = hasattr(policy.asr, "model")
@@ -163,7 +211,7 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
     mode = classify_asr_endpoint(endpoint)
     fp = endpoint_fingerprint(endpoint) if mode != "invalid" else ""
     if probe_provider:
-        probe = probe_local_asr(endpoint)
+        probe = probe_local_asr(endpoint, policy=policy)
         probe_model_ok = bool(probe.get("model_configured", probe.get("local_asr_ready")))
         ready_local = bool(probe.get("local_asr_ready")) and (
             model_configured is not False and probe_model_ok
@@ -172,7 +220,8 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "ready_local"
             if mode == "local" and ready_local
             else "model_missing"
-            if mode == "local" and (model_configured is False or probe.get("reason") == "model_missing")  # noqa: E501
+            if mode == "local"
+            and (model_configured is False or probe.get("reason") == "model_missing")
             else "configured_local_unreachable"
             if mode == "local"
             else "not_local"
@@ -180,9 +229,12 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             else "unconfigured"
         )
         msg = (
-            "尚未检测到可用的本地转写模型，请先在服务中加载模型。"
+            tr(
+                "尚未检测到可用的本地转写模型，请先在服务中加载模型。",
+                "No usable local transcription model detected. Load a model in the service first.",
+            )
             if status == "model_missing"
-            else probe["message"]
+            else _localized_probe_message(probe)
         )
         return {
             **probe,
@@ -203,9 +255,15 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "model_configured": model_configured,
             "tested_transcription": False,
             "message": (
-                "尚未配置本地转写模型名称，请先在设置中填写。"
+                tr(
+                    "尚未配置本地转写模型名称，请先在设置中填写。",
+                    "Local transcription model name is not configured. Set it in Settings.",
+                )
                 if model_configured is False
-                else "已配置本机转写地址（未检测连通性）。"
+                else tr(
+                    "已配置本机转写地址（未检测连通性）。",
+                    "Local transcription endpoint is configured (reachability not checked).",
+                )
             ),
         }
     if mode == "remote":
@@ -217,7 +275,10 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
             "local_asr_ready": False,
             "model_configured": model_configured,
             "tested_transcription": False,
-            "message": "当前转写地址不是本机回环服务。",
+            "message": tr(
+                "当前转写地址不是本机回环服务。",
+                "The current transcription endpoint is not a local loopback service.",
+            ),
         }
     return {
         "status": "unconfigured",
@@ -227,7 +288,10 @@ def _provider_readiness(policy: Policy | None, *, probe_provider: bool) -> dict[
         "local_asr_ready": False,
         "model_configured": model_configured,
         "tested_transcription": False,
-        "message": "本地转写地址无效，请检查配置。",
+        "message": tr(
+            "本地转写地址无效，请检查配置。",
+            "Local transcription endpoint is invalid. Please check settings.",
+        ),
     }
 
 
@@ -366,7 +430,7 @@ def inspect_resource_state(
         conn, resource_id=resource_id, capture_id=capture_id, native_id=native_id
     )
     if resource is None:
-        raise LookupError("资源不存在。")
+        raise LookupError(tr("资源不存在。", "Resource not found."))
     rid = resource["resource_id"]
     platform = resource["platform"]
     content_type = resource["content_type"]
@@ -409,7 +473,10 @@ def inspect_resource_state(
                 "active_job": None,
                 "source_job_id": None,
                 "can_request_local": False,
-                "reason": "尚未保存该视频的采集记录。",
+                "reason": tr(
+                    "尚未保存该视频的采集记录。",
+                    "No saved capture exists for this video yet.",
+                ),
             },
             "available_actions": [],
         }
@@ -460,16 +527,22 @@ def inspect_resource_state(
     t_reason = ""
     if not is_video:
         t_state = "not_applicable"
-        t_reason = "这条收藏不是视频，不需要音频转写。"
+        t_reason = tr(
+            "这条收藏不是视频，不需要音频转写。",
+            "This item is not a video and does not need audio transcription.",
+        )
     elif content["platform_subtitle"]:
         t_state = "has_platform_subtitle"
-        t_reason = "已取得平台字幕。"
+        t_reason = tr("已取得平台字幕。", "Platform subtitles are available.")
     elif active_action and active_action["state"] == "running":
         t_state = "running"
-        t_reason = "正在本机转写这条视频。"
+        t_reason = tr("正在本机转写这条视频。", "Transcribing this video locally.")
     elif active_action and active_action["state"] in ("confirmed", "queued"):
         t_state = "queued"
-        t_reason = "已授权，正在等待本机转写执行。"
+        t_reason = tr(
+            "已授权，正在等待本机转写执行。",
+            "Authorized and queued for local transcription.",
+        )
     elif asr_job is not None and asr_job["state"] in (
         "probing",
         "metadata_saved",
@@ -477,21 +550,30 @@ def inspect_resource_state(
         "processing",
     ):
         t_state = "running"
-        t_reason = "正在本机转写这条视频。"
+        t_reason = tr("正在本机转写这条视频。", "Transcribing this video locally.")
     elif asr_job is not None and asr_job["state"] == "queued":
         t_state = "queued"
-        t_reason = "已授权，正在等待本机转写执行。"
+        t_reason = tr(
+            "已授权，正在等待本机转写执行。",
+            "Authorized and queued for local transcription.",
+        )
     elif content["asr"]:
         if not coverage_complete or has_missing_span:
             t_state = "transcribed_partial"
-            t_reason = "已完成部分本地转写，仍有缺失区间。"
+            t_reason = tr(
+                "已完成部分本地转写，仍有缺失区间。",
+                "Local transcription completed partially; some segments are still missing.",
+            )
             can_request_local = can_asr_platform
         else:
             t_state = "transcribed_local"
-            t_reason = "已完成本地转写。"
+            t_reason = tr("已完成本地转写。", "Local transcription is complete.")
     elif content["has_transcript_artifact"]:
         t_state = "inconsistent"
-        t_reason = "检测到转写文件记录，但正文块未同步完成。"
+        t_reason = tr(
+            "检测到转写文件记录，但正文块未同步完成。",
+            "Transcript artifact found, but readable text blocks are incomplete.",
+        )
     elif (
         asr_job is not None
         and asr_job["state"]
@@ -504,31 +586,54 @@ def inspect_resource_state(
         and active_action["state"] == "failed"
     ):
         t_state = "failed"
-        t_reason = "上次本地转写未完成，可以重试或检查服务。"
+        t_reason = tr(
+            "上次本地转写未完成，可以重试或检查服务。",
+            "The previous local transcription did not finish. Retry or check the local service.",
+        )
         can_request_local = can_asr_platform
     elif other_has_transcript:
         t_state = "other_capture_transcribed"
-        t_reason = "当前版本尚未转写，但同一视频的历史版本已有文字稿。"
+        t_reason = tr(
+            "当前版本尚未转写，但同一视频的历史版本已有文字稿。",
+            "This snapshot has no transcript yet, though an earlier version of this video does.",
+        )
         can_request_local = can_asr_platform
     elif capture_state == "awaiting_deep_read" or (
         can_asr_platform and coverage_mode == "metadata_only"
     ):
         t_state = "awaiting_authorization"
         if coverage_mode == "metadata_only":
-            t_reason = "目前只保存了基本信息，未取得可用平台字幕，正在等待转写授权。"
+            t_reason = tr(
+                "目前只保存了基本信息，未取得可用平台字幕，正在等待转写授权。",
+                "Only metadata was saved and no platform subtitles were found. "
+                "Awaiting transcription authorization.",
+            )
         else:
-            t_reason = "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。"
+            t_reason = tr(
+                "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。",
+                "Only visible page text was saved. No subtitles or transcript yet.",
+            )
         can_request_local = can_asr_platform
     elif not can_asr_platform and coverage_mode == "metadata_only":
         t_state = "awaiting_authorization"
-        t_reason = "目前还没有字幕或转写稿，该平台暂不支持自动下载音频，可导入字幕或媒体文件。"
+        t_reason = tr(
+            "目前还没有字幕或转写稿，该平台暂不支持自动下载音频，可导入字幕或媒体文件。",
+            "No subtitles or transcript yet. Automatic audio download is not supported for this "
+            "platform; import subtitles or a media file instead.",
+        )
         can_request_local = False
     else:
         t_state = "awaiting_authorization"
         if content["readable_blocks"] > 0:
-            t_reason = "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。"
+            t_reason = tr(
+                "当前仅保存了网页可见内容，尚未取得视频字幕或转写稿。",
+                "Only visible page text was saved. No subtitles or transcript yet.",
+            )
         else:
-            t_reason = "当前版本尚未取得字幕或转写稿。"
+            t_reason = tr(
+                "当前版本尚未取得字幕或转写稿。",
+                "No subtitles or transcript are available for this snapshot yet.",
+            )
         can_request_local = can_asr_platform
 
     available_actions: list[str] = []

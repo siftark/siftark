@@ -19,6 +19,7 @@ from siftark.agent.routing import (
     revision,
 )
 from siftark.application.settings import edit_policy
+from siftark.i18n import tr
 from siftark.jobs import new_ulid
 from siftark.policy import (
     NetworkForbidden,
@@ -71,10 +72,12 @@ def summary(policy: Policy) -> dict:
 def _key(value: SecretStr) -> str:
     raw = value.get_secret_value().strip()
     if not raw.isascii() or not raw.isprintable() or not 1 <= len(raw) <= 4096:
-        raise ChoiceError("密钥无效，请重新填写。")
+        raise ChoiceError(
+            tr("密钥无效，请重新填写。", "Invalid API key. Please enter a valid key.")
+        )
     root = default_secrets_dir()
     if root.is_symlink():
-        raise ChoiceError("请检查本机凭证目录。")
+        raise ChoiceError(tr("请检查本机凭证目录。", "Please check the local secrets directory."))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Unique immutable references keep pending requests bound to the previous credential.
     with tempfile.NamedTemporaryFile(
@@ -89,14 +92,24 @@ def _key(value: SecretStr) -> str:
 
 def _check(policy, version):
     if version != revision(policy):
-        raise ChoiceError("连接设置已更改，请刷新后重试。")
+        raise ChoiceError(
+            tr(
+                "连接设置已更改，请刷新后重试。",
+                "Connection settings changed. Refresh and try again.",
+            )
+        )
 
 
 def _store(doc, data):
     try:
         chat = ChatCatalog.model_validate(data)
     except ValidationError:
-        raise ChoiceError("模型 ID 已存在或配置不完整，请检查后保存。") from None
+        raise ChoiceError(
+            tr(
+                "模型 ID 已存在或配置不完整，请检查后保存。",
+                "Model ID already exists or configuration is incomplete. Check and save again.",
+            )
+        ) from None
     doc["chat"] = chat.model_dump()
     return chat
 
@@ -120,19 +133,30 @@ def save_provider(
     except ValueError:
         if allow_local_http:
             raise ChoiceError(
-                "仅允许本机回环 HTTP/HTTPS（127.0.0.1 / localhost / ::1）或公网 HTTPS 地址，"
-                "禁止局域网与元地址。"
+                tr(
+                    "仅允许本机回环 HTTP/HTTPS（127.0.0.1 / localhost / ::1）或公网 HTTPS 地址，"
+                    "禁止局域网与元地址。",
+                    "Only loopback HTTP/HTTPS (127.0.0.1 / localhost / ::1) or public HTTPS URLs "
+                    "are allowed; LAN and metadata addresses are blocked.",
+                )
             ) from None
-        raise ChoiceError("请使用公网 HTTPS 地址，省略账号、查询参数和片段。") from None
+        raise ChoiceError(
+            tr(
+                "请使用公网 HTTPS 地址，省略账号、查询参数和片段。",
+                "Use a public HTTPS URL without credentials, query parameters, or fragments.",
+            )
+        ) from None
     with edit_policy(service) as doc:
         policy = service.policy
         _check(policy, version)
         chat = catalog(policy)
         current = next((p for p in chat.providers if p.id == pid), None)
         if pid and not current:
-            raise ChoiceError("供应商已变更，请刷新。")
+            raise ChoiceError(tr("供应商已变更，请刷新。", "Provider changed. Please refresh."))
         if any(p.name == name and p.id != pid for p in chat.providers):
-            raise ChoiceError("已有同名供应商，请换一个名称。")
+            raise ChoiceError(
+                tr("已有同名供应商，请换一个名称。", "A provider with this name already exists.")
+            )
         ref = current.key_ref if current and current.url == url and not unbind else ""
         p = Provider(
             id=pid or new_ulid(),
@@ -145,16 +169,30 @@ def save_provider(
         )
         if key.get_secret_value().strip():
             if unbind:
-                raise ChoiceError("请取消解除绑定后再保存新密钥。")
+                raise ChoiceError(
+                    tr(
+                        "请取消解除绑定后再保存新密钥。",
+                        "Clear the unbind option before saving a new API key.",
+                    )
+                )
             if not current and len(chat.providers) >= 50:
-                raise ChoiceError("已达到 50 个供应商上限。")
+                raise ChoiceError(
+                    tr("已达到 50 个供应商上限。", "Maximum limit of 50 providers reached.")
+                )
             p = p.model_copy(update={"key_ref": _key(key)})
         data = chat.model_dump()
         data["providers"] = [p if row.id == pid else row for row in chat.providers]
         if not current:
             data["providers"].append(p)
         _store(doc, data)
-    message = "连接已保存。" if connected(p) else "未绑定密钥。请在此连接中填写密钥。"
+    message = (
+        tr("连接已保存。", "Connection saved.")
+        if connected(p)
+        else tr(
+            "未绑定密钥。请在此连接中填写密钥。",
+            "No API key bound. Enter an API key for this connection.",
+        )
+    )
     return {"provider": p.id, "message": message}
 
 
@@ -164,9 +202,13 @@ def save_model(service, version: str, pid: str, mid: str, spec: ModelSpec) -> di
         chat = catalog(service.policy)
         p = next((p for p in chat.providers if p.id == pid), None)
         if not p or (mid and not any(m.id == mid for m in p.models)):
-            raise ChoiceError("连接或模型已变更，请刷新。")
+            raise ChoiceError(
+                tr("连接或模型已变更，请刷新。", "Provider or model changed. Please refresh.")
+            )
         if any(m.id != mid and m.model == spec.model for m in p.models):
-            raise ChoiceError("该供应商已配置这个模型 ID。")
+            raise ChoiceError(
+                tr("该供应商已配置这个模型 ID。", "This model ID already exists for this provider.")
+            )
         model = Model(id=mid or new_ulid(), **spec.model_dump())
         data = chat.model_dump()
         entry = next(item for item in data["providers"] if item["id"] == pid)
@@ -176,10 +218,13 @@ def save_model(service, version: str, pid: str, mid: str, spec: ModelSpec) -> di
         if not chat.default and model.enabled and model.tools:
             data["default"] = model.id
         _store(doc, data)
-    message = "模型已保存。"
+    message = tr("模型已保存。", "Model saved.")
     is_local = p.allow_local_http and is_loopback_llm_url(p.url)
     if not is_local and not service.policy.permissions_default.cloud_processing:
-        message += "开启「Agent 权限」中的云端处理后即可提问。"
+        message += tr(
+            "开启「Agent 权限」中的云端处理后即可提问。",
+            " Enable cloud processing in Agent Permissions to start asking questions.",
+        )
     return {"message": message, "provider": pid}
 
 
@@ -191,7 +236,12 @@ def delete_provider(service, version: str, pid: str) -> dict:
         chat = catalog(policy)
         target = next((p for p in chat.providers if p.id == pid), None)
         if target is None:
-            raise ChoiceError("供应商不存在或已移除，请刷新。")
+            raise ChoiceError(
+                tr(
+                    "供应商不存在或已移除，请刷新。",
+                    "Provider not found or already removed. Refresh.",
+                )
+            )
         removed_mids = {m.id for m in target.models}
         data = chat.model_dump()
         data["providers"] = [p.model_dump() for p in chat.providers if p.id != pid]
@@ -210,7 +260,7 @@ def delete_provider(service, version: str, pid: str) -> dict:
     return {
         "deleted": pid,
         "default": data["default"],
-        "message": "供应商已删除。",
+        "message": tr("供应商已删除。", "Provider deleted."),
     }
 
 
@@ -222,10 +272,20 @@ def delete_model(service, version: str, pid: str, mid: str) -> dict:
         chat = catalog(policy)
         target_p = next((p for p in chat.providers if p.id == pid), None)
         if target_p is None:
-            raise ChoiceError("供应商不存在或已移除，请刷新。")
+            raise ChoiceError(
+                tr(
+                    "供应商不存在或已移除，请刷新。",
+                    "Provider not found or already removed. Refresh.",
+                )
+            )
         target_m = next((m for m in target_p.models if m.id == mid), None)
         if target_m is None:
-            raise ChoiceError("模型不存在或已移除，请刷新。")
+            raise ChoiceError(
+                tr(
+                    "模型不存在或已移除，请刷新。",
+                    "Model not found or already removed. Refresh.",
+                )
+            )
         data = chat.model_dump()
         entry = next(item for item in data["providers"] if item["id"] == pid)
         entry["models"] = [m.model_dump() for m in target_p.models if m.id != mid]
@@ -244,7 +304,7 @@ def delete_model(service, version: str, pid: str, mid: str) -> dict:
         "deleted": mid,
         "provider": pid,
         "default": data["default"],
-        "message": "模型已删除。",
+        "message": tr("模型已删除。", "Model deleted."),
     }
 
 
@@ -276,7 +336,7 @@ def save_model_price(
         "provider": provider,
         "model": model,
         "currency": currency,
-        "message": "模型单价已保存。",
+        "message": tr("模型单价已保存。", "Model pricing saved."),
     }
 
 
@@ -339,17 +399,27 @@ def save_search_settings(
     """Save optional search provider configuration; secrets are stored as refs only."""
     cleaned_provider = provider.strip().lower()
     if cleaned_provider not in _SEARCH_PROVIDERS:
-        raise ChoiceError("不支持的搜索服务类型。")
+        raise ChoiceError(tr("不支持的搜索服务类型。", "Unsupported search provider."))
     cleaned_url = searxng_url.strip()
     cleaned_env = env_var.strip()
     raw_key = api_key.get_secret_value().strip() if api_key is not None else ""
     if raw_key and cleaned_env:
-        raise ChoiceError("请二选一：填写密钥或指定环境变量名。")
+        raise ChoiceError(
+            tr(
+                "请二选一：填写密钥或指定环境变量名。",
+                "Choose one: enter an API key or specify an environment variable.",
+            )
+        )
     if raw_key and clear_key:
-        raise ChoiceError("请取消清除密钥后再填写新密钥。")
+        raise ChoiceError(
+            tr(
+                "请取消清除密钥后再填写新密钥。",
+                "Uncheck Clear Key before entering a new API key.",
+            )
+        )
     if cleaned_provider == "searxng":
         if not cleaned_url:
-            raise ChoiceError("请填写 SearXNG 服务地址。")
+            raise ChoiceError(tr("请填写 SearXNG 服务地址。", "Enter the SearXNG service URL."))
         try:
             normalized = endpoint(cleaned_url, allow_local_http=True)
             is_local = is_loopback_llm_url(normalized)
@@ -358,14 +428,23 @@ def save_search_settings(
             cleaned_url = normalized
         except ValueError:
             raise ChoiceError(
-                "SearXNG 仅允许本机回环地址或公网 HTTPS 地址，禁止局域网与元地址。"
+                tr(
+                    "SearXNG 仅允许本机回环地址或公网 HTTPS 地址，禁止局域网与元地址。",
+                    "SearXNG allows only loopback or public HTTPS URLs; LAN and metadata "
+                    "addresses are blocked.",
+                )
             ) from None
     else:
         cleaned_url = ""
 
     path = _search_config_path(service)
     if path.is_symlink() or path.parent.is_symlink():
-        raise ChoiceError("无法通过符号链接保存搜索配置。")
+        raise ChoiceError(
+            tr(
+                "无法通过符号链接保存搜索配置。",
+                "Refusing to save search settings through a symlink.",
+            )
+        )
     existing: dict = {}
     if path.is_file():
         try:
@@ -384,10 +463,17 @@ def save_search_settings(
                 )
                 key_ref = str(saved_path)
             except SecretRefError:
-                raise ChoiceError("密钥格式无效或无法写入本机凭证目录。") from None
+                raise ChoiceError(
+                    tr(
+                        "密钥格式无效或无法写入本机凭证目录。",
+                        "Invalid API key format or unable to write to the local secrets directory.",
+                    )
+                ) from None
         elif cleaned_env:
             if cleaned_env not in ALLOWED_ENV_SECRETS:
-                raise ChoiceError("该环境变量名不在允许清单内。")
+                raise ChoiceError(
+                    tr("该环境变量名不在允许清单内。", "This environment variable is not allowed.")
+                )
             key_ref = f"env:{cleaned_env}"
         elif clear_key:
             key_ref = ""
@@ -413,7 +499,10 @@ def save_search_settings(
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
-    return {**load_search_settings(service), "message": "搜索设置已保存。"}
+    return {
+        **load_search_settings(service),
+        "message": tr("搜索设置已保存。", "Search settings saved."),
+    }
 
 
 def select_default(service, version: str, mid: str, background: bool) -> dict:
@@ -423,7 +512,13 @@ def select_default(service, version: str, mid: str, background: bool) -> dict:
         chat = catalog(policy)
         p, m = chat.select(mid)
         if not (p.enabled and connected(p) and m.enabled and m.tools):
-            raise ChoiceError("请先启用连接、绑定密钥并确认模型支持工具调用。")
+            raise ChoiceError(
+                tr(
+                    "请先启用连接、绑定密钥并确认模型支持工具调用。",
+                    "Enable the provider, bind a key, and verify that the model "
+                    "supports tool calls.",
+                )
+            )
         data = chat.model_dump()
         if background:
             cfg = configured(policy, p, m)
@@ -432,7 +527,13 @@ def select_default(service, version: str, mid: str, background: bool) -> dict:
         else:
             data["default"] = mid
         _store(doc, data)
-    return {"message": "已设为后台整理模型。" if background else "新对话将使用此模型。"}
+    return {
+        "message": (
+            tr("已设为后台整理模型。", "Set as background processing model.")
+            if background
+            else tr("新对话将使用此模型。", "New conversations will use this model.")
+        )
+    }
 
 
 def save_rules(service, version: str, cloud: bool, web: bool, notes: bool, calc: bool) -> dict:
@@ -442,17 +543,29 @@ def save_rules(service, version: str, cloud: bool, web: bool, notes: bool, calc:
         _store(
             doc, {**catalog(service.policy).model_dump(), "web": web, "notes": notes, "calc": calc}
         )
-    return {"message": "权限已更新。本次授权不会延续到下一问。"}
+    return {
+        "message": tr(
+            "权限已更新。本次授权不会延续到下一问。",
+            "Permissions updated. One-time approvals do not carry over to the next question.",
+        )
+    }
 
 
 def test_connection(service, version: str, mid: str, confirmed: bool) -> dict:
     if not confirmed:
-        raise ChoiceError("请先确认发送一次测试请求。")
+        raise ChoiceError(
+            tr("请先确认发送一次测试请求。", "Confirm sending a test request first.")
+        )
     policy = service.policy
     _check(policy, version)
     p, m = catalog(policy).select(mid)
     if not p.enabled or not m.enabled or not connected(p):
-        raise ChoiceError("请先启用供应商和模型，检查密钥。")
+        raise ChoiceError(
+            tr(
+                "请先启用供应商和模型，检查密钥。",
+                "Enable the provider and model and check the API key first.",
+            )
+        )
     target = replace(policy, llm=configured(policy, p, m))
     # The only approved input is a constant, never a library question or history.
     probe = (
@@ -488,19 +601,49 @@ def test_connection(service, version: str, mid: str, confirmed: bool) -> dict:
         message = result["choices"][0]["message"]
         if probe:
             if not any(t["function"]["name"] == "ping" for t in message.get("tool_calls") or []):
-                raise ChoiceError("接口已响应，但没有返回测试工具调用。请检查模型能力。")
+                raise ChoiceError(
+                    tr(
+                        "接口已响应，但没有返回测试工具调用。请检查模型能力。",
+                        "Endpoint responded but did not return the test tool call. "
+                        "Check model capabilities.",
+                    )
+                )
         elif not message.get("content"):
-            raise ChoiceError("接口已响应，但没有返回文本。")
+            raise ChoiceError(
+                tr("接口已响应，但没有返回文本。", "Endpoint responded without returning text.")
+            )
     except LlmError as exc:
         raise ChoiceError(
             {
-                "key_invalid": "密钥无效或无权使用该模型。",
-                "model_unavailable": "未找到模型或接口。",
-                "endpoint_forbidden": "请检查公网 HTTPS 地址。",
-                "timeout": "请求超时，请检查网络。",
-                "key_missing": "请重新绑定密钥。",
-            }.get(exc.category, "测试未通过，请检查模型 ID 和接口格式。")
+                "key_invalid": tr(
+                    "密钥无效或无权使用该模型。", "Invalid API key or unauthorized for this model."
+                ),
+                "model_unavailable": tr("未找到模型或接口。", "Model or endpoint not found."),
+                "endpoint_forbidden": tr("请检查公网 HTTPS 地址。", "Check the public HTTPS URL."),
+                "timeout": tr("请求超时，请检查网络。", "Request timed out. Check your network."),
+                "key_missing": tr("请重新绑定密钥。", "Please re-bind the API key."),
+            }.get(
+                exc.category,
+                tr(
+                    "测试未通过，请检查模型 ID 和接口格式。",
+                    "Connection test failed. Check the model ID and API format.",
+                ),
+            )
         ) from None
     except (OSError, NetworkForbidden, IndexError, KeyError, TypeError, AttributeError):
-        raise ChoiceError("测试失败，请核对接口地址、网络或响应格式。") from None
-    return {"message": "连接成功，已收到测试工具调用。" if probe else "连接成功，已收到文本。"}
+        raise ChoiceError(
+            tr(
+                "测试失败，请核对接口地址、网络或响应格式。",
+                "Connection test failed. Check the URL, network, or response format.",
+            )
+        ) from None
+    return {
+        "message": (
+            tr(
+                "连接成功，已收到测试工具调用。",
+                "Connected successfully; received the test tool call.",
+            )
+            if probe
+            else tr("连接成功，已收到文本。", "Connected successfully; received text response.")
+        )
+    }

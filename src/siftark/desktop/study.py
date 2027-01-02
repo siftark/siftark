@@ -16,7 +16,30 @@ from siftark.application.brief import excerpt
 from siftark.application.workspace import Workspace
 from siftark.contracts.enums import NON_SOURCE_ORIGINS
 from siftark.desktop.views import PageNumber, reading_language, source_label
+from siftark.i18n import current_locale, tr
 from siftark.service import topics
+
+_EN_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
+_EN_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _format_today_date(day: date) -> str:
+    if current_locale() == "en-US":
+        return f"{_EN_WEEKDAYS[day.weekday()]}, {_EN_MONTHS[day.month - 1]} {day.day}"
+    return f"{day.month} 月 {day.day} 日   周{'一二三四五六日'[day.weekday()]}"
 
 _EXCLUDED = json.dumps(sorted(NON_SOURCE_ORIGINS))
 # A reading position belongs to the exact version the reader chose. A fresh
@@ -159,7 +182,7 @@ def today(
             for row in candidates[: 1 if passage_only else 4]
         ]
         return {
-            "date": f"{day.month} 月 {day.day} 日   周{'一二三四五六日'[day.weekday()]}",
+            "date": _format_today_date(day),
             "resume": resume,
             "passage": {**picks[0], "passage": True} if passage_only else None,
             "picks": [] if passage_only else picks,
@@ -267,13 +290,13 @@ def notebook(
     kind: Literal["all", "extract", "comment", "linked"] = "all",
     page: PageNumber = 1,
 ) -> dict:
-    with workspace.service.catalog_connection() as db:
+    with workspace.service.search_connection() as db:
         return _notebook(db, text, kind, page, 24)
 
 
 def review(workspace: Workspace, note: str) -> dict:
     """Resolve again after navigation. Never advance to another note if this one disappeared."""
-    with workspace.service.catalog_connection() as db:
+    with workspace.service.search_connection() as db:
         db.execute("BEGIN")
         result = _notebook(db, "", "linked", 1, 1, note)
         if not result["items"]:
@@ -296,7 +319,7 @@ def review(workspace: Workspace, note: str) -> dict:
 
 def compare_passages(workspace: Workspace, left: str, right: str) -> dict:
     """Read two explicitly chosen notebook entries in a single catalog snapshot."""
-    with workspace.service.catalog_connection() as db:
+    with workspace.service.search_connection() as db:
         db.execute("BEGIN")
         pair = {}
         for side, note in (("left", left), ("right", right)):
@@ -325,9 +348,22 @@ def collect_passage(workspace: Workspace, rid: str, capture: str, doc: str) -> d
             raise LookupError(doc)
         text = row["text"].strip()
         if len(text) > 8000:
-            return {"message": "这段原文超过 8,000 字。可以改用批注，保留段落位置。"}
+            return {
+                "message": tr(
+                    "这段原文超过 8,000 字。可以改用批注，保留段落位置。",
+                    "This passage exceeds 8,000 characters. "
+                    "Add a note instead to keep the paragraph anchor.",
+                )
+            }
         note, created = _record(db, rid, capture, doc, text)
-        return {"id": note, "message": "原文已存入摘录本" if created else "此段已在摘录本中"}
+        return {
+            "id": note,
+            "message": (
+                tr("原文已存入摘录本", "Passage saved to notebook")
+                if created
+                else tr("此段已在摘录本中", "Passage is already in notebook")
+            ),
+        }
 
 
 def _record(db: sqlite3.Connection, rid: str, cid: str, doc: str, text: str) -> tuple[str, bool]:
@@ -353,4 +389,11 @@ def save_reflection(workspace: Workspace, note: str, text: Annotated[str, Field(
             raise LookupError(note)
         target = result["items"][0]["target"]
         saved, created = _record(db, target["id"], target["capture"], target["doc"], text)
-        return {"id": saved, "message": "已存为原段批注" if created else "这段内容已在摘录本中"}
+        return {
+            "id": saved,
+            "message": (
+                tr("已存为原段批注", "Saved as a note on the original passage")
+                if created
+                else tr("这段内容已在摘录本中", "This reflection is already in notebook")
+            ),
+        }

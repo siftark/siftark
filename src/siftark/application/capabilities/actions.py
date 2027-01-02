@@ -23,6 +23,7 @@ from siftark.agent.action_proposals import (
 )
 from siftark.application.capabilities.context import InteractionContext
 from siftark.asr.destination import classify_asr_endpoint, endpoint_fingerprint
+from siftark.i18n import current_locale, tr
 from siftark.jobs import JobQueue, JobState, new_ulid
 from siftark.jobs.queue import utc_now_iso
 from siftark.media.retention import KEEP_MEDIA_KEY
@@ -52,7 +53,7 @@ _CANCEL_CALLERS = frozenset({"desktop", "desktop_human", "cli"})
 def get_action(conn: sqlite3.Connection, action_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM action_requests WHERE action_id=?", (action_id,)).fetchone()
     if row is None:
-        raise LookupError("操作请求不存在。")
+        raise LookupError(tr("操作请求不存在。", "Action request not found."))
     return _row_to_action(conn, row)
 
 
@@ -125,10 +126,20 @@ def confirm_action(
     stale, expired, mismatched-capture, or non-local endpoints.
     """
     if not ctx.is_trusted_human:
-        raise PermissionError("只有可信桌面确认才能批准此操作。")
+        raise PermissionError(
+            tr(
+                "只有可信桌面确认才能批准此操作。",
+                "Only a trusted desktop confirmation can approve this action.",
+            )
+        )
     endpoint = service.policy.asr.endpoint
     if classify_asr_endpoint(endpoint) != "local":
-        raise ValueError("当前转写服务不是本机回环地址，无法开始本地转写。")
+        raise ValueError(
+            tr(
+                "当前转写服务不是本机回环地址，无法开始本地转写。",
+                "The configured transcription endpoint is not a local loopback service.",
+            )
+        )
     fp = endpoint_fingerprint(endpoint)
 
     with service.catalog_connection() as conn:
@@ -139,17 +150,35 @@ def confirm_action(
                 "SELECT * FROM action_requests WHERE action_id=?", (action_id,)
             ).fetchone()
             if row is None:
-                raise LookupError("操作请求不存在。")
+                raise LookupError(tr("操作请求不存在。", "Action request not found."))
             row = _expire_stale_if_needed(conn, row)
             if row["state"] != "pending_confirmation":
                 conn.commit()
-                raise ValueError(f"当前操作状态为 {row['state']}，不能再次确认。")
+                raise ValueError(
+                    tr(
+                        f"当前操作状态为 {row['state']}，不能再次确认。",
+                        f"Action is currently {row['state']} and cannot be confirmed again.",
+                    )
+                )
             if expected_resource_id and row["resource_id"] != expected_resource_id:
-                raise ValueError("确认目标与当前视频不一致，请刷新后重试。")
+                raise ValueError(
+                    tr(
+                        "确认目标与当前视频不一致，请刷新后重试。",
+                        "Confirmed target does not match the current video. Refresh and try again.",
+                    )
+                )
             if expected_capture_id and row["capture_id"] != expected_capture_id:
-                raise ValueError("确认版本与当前版本不一致，请刷新后重试。")
+                raise ValueError(
+                    tr(
+                        "确认版本与当前版本不一致，请刷新后重试。",
+                        "Confirmed snapshot does not match the current snapshot. "
+                        "Refresh and try again.",
+                    )
+                )
             if row["action_kind"] != ACTION_TRANSCRIBE:
-                raise ValueError("暂不支持确认此类操作。")
+                raise ValueError(
+                    tr("暂不支持确认此类操作。", "Confirming this action kind is not supported.")
+                )
 
             params = json.loads(row["params_json"] or "{}")
             effective_keep = (
@@ -167,7 +196,12 @@ def confirm_action(
                 )
                 _append_event(conn, action_id, "stale", "system", {"reason": "capture_missing"})
                 conn.commit()
-                raise ValueError("对应的视频版本已不存在，无法继续。")
+                raise ValueError(
+                    tr(
+                        "对应的视频版本已不存在，无法继续。",
+                        "The target video snapshot no longer exists.",
+                    )
+                )
 
             # Snapshot with explicit asr=True only for this single capture job.
             snapshot_json = json.dumps(
@@ -250,7 +284,10 @@ def confirm_action(
                 "execution_job_id": exec_job_id,
                 "state": "queued",
                 "action": _row_to_action(conn, fresh),
-                "message": "已授权并加入本地转写队列。",
+                "message": tr(
+                    "已授权并加入本地转写队列。",
+                    "Authorized and queued for local transcription.",
+                ),
             }
         except BaseException:
             if conn.in_transaction:
@@ -265,7 +302,12 @@ def reject_action(
     action_id: str,
 ) -> dict[str, Any]:
     if not ctx.is_trusted_human:
-        raise PermissionError("只有可信桌面确认才能拒绝此操作。")
+        raise PermissionError(
+            tr(
+                "只有可信桌面确认才能拒绝此操作。",
+                "Only a trusted desktop confirmation can reject this action.",
+            )
+        )
     with service.catalog_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -273,11 +315,16 @@ def reject_action(
                 "SELECT * FROM action_requests WHERE action_id=?", (action_id,)
             ).fetchone()
             if row is None:
-                raise LookupError("操作请求不存在。")
+                raise LookupError(tr("操作请求不存在。", "Action request not found."))
             row = _expire_stale_if_needed(conn, row)
             if row["state"] != "pending_confirmation":
                 conn.commit()
-                raise ValueError(f"当前状态为 {row['state']}，无法拒绝。")
+                raise ValueError(
+                    tr(
+                        f"当前状态为 {row['state']}，无法拒绝。",
+                        f"Action is currently {row['state']} and cannot be rejected.",
+                    )
+                )
             conn.execute(
                 "UPDATE action_requests SET state='denied', updated_at=? WHERE action_id=?",
                 (utc_now_iso(), action_id),
@@ -306,7 +353,12 @@ def cancel_action(
     action_id: str,
 ) -> dict[str, Any]:
     if ctx.caller not in _CANCEL_CALLERS:
-        raise PermissionError("只有桌面或命令行才能取消此操作。")
+        raise PermissionError(
+            tr(
+                "只有桌面或命令行才能取消此操作。",
+                "Only the desktop app or CLI can cancel this action.",
+            )
+        )
     with service.catalog_connection() as conn:
         queue = JobQueue(conn, PolicyEngine(service.policy))
         conn.execute("BEGIN IMMEDIATE")
@@ -315,11 +367,16 @@ def cancel_action(
                 "SELECT * FROM action_requests WHERE action_id=?", (action_id,)
             ).fetchone()
             if row is None:
-                raise LookupError("操作请求不存在。")
+                raise LookupError(tr("操作请求不存在。", "Action request not found."))
             row = _expire_stale_if_needed(conn, row)
             if row["state"] not in _ACTIVE_STATES:
                 conn.commit()
-                raise ValueError(f"当前状态为 {row['state']}，无法取消。")
+                raise ValueError(
+                    tr(
+                        f"当前状态为 {row['state']}，无法取消。",
+                        f"Action is currently {row['state']} and cannot be cancelled.",
+                    )
+                )
             stamp = utc_now_iso()
             conn.execute(
                 "UPDATE action_requests SET state='cancelled', error_category='cancelled', "
@@ -337,14 +394,24 @@ def cancel_action(
                     "SELECT state FROM jobs WHERE job_id=?", (exec_job_id,)
                 ).fetchone()
                 if jrow is not None and jrow["state"] == "completed":
-                    raise ValueError("转写结果已保存完成，无法取消。")
+                    raise ValueError(
+                        tr(
+                            "转写结果已保存完成，无法取消。",
+                            "Transcription has already finished and cannot be cancelled.",
+                        )
+                    )
                 consumed = conn.execute(
                     "SELECT 1 FROM action_grants WHERE action_id=? AND action_kind=? "
                     "AND state='consumed' LIMIT 1",
                     (action_id, row["action_kind"]),
                 ).fetchone()
                 if consumed is not None:
-                    raise ValueError("转写结果已保存完成，无法取消。")
+                    raise ValueError(
+                        tr(
+                            "转写结果已保存完成，无法取消。",
+                            "Transcription has already finished and cannot be cancelled.",
+                        )
+                    )
                 if jrow is not None and jrow["state"] not in (
                     "completed",
                     "unavailable",
@@ -515,7 +582,10 @@ def _maybe_enqueue_auto_transcription_locked(
                     source_job_id,
                     exec_job_id,
                     json.dumps(params, ensure_ascii=False, separators=(",", ":")),
-                    f"已按自动本地转写设置加入队列：《{safe_title}》",
+                    tr(
+                        f"已按自动本地转写设置加入队列：《{safe_title}》",
+                        f"Queued by auto local transcription policy: {safe_title}",
+                    ),
                 ),
             )
             conn.execute(
@@ -576,15 +646,26 @@ def start_local_transcription(
     without granting permissions so callers keep the 2-step confirmation flow.
     """
     from siftark.asr.destination import is_local_asr_ready
-    from siftark.service.resource_state import is_video_resource, supports_local_asr
+    from siftark.service.resource_state import (
+        _localized_probe_message,
+        is_video_resource,
+        supports_local_asr,
+    )
 
     if ctx is None or not ctx.is_trusted_human:
-        raise PermissionError("只有可信桌面点击才能发起一键本地转写。")
+        raise PermissionError(
+            tr(
+                "只有可信桌面点击才能发起一键本地转写。",
+                "Only a trusted desktop click can start one-click local transcription.",
+            )
+        )
 
     readiness = is_local_asr_ready(
         service.policy, probe_provider=True, transport=probe_transport
     )
     if not readiness["ready"]:
+        if current_locale() == "en-US":
+            readiness = {**readiness, "message": _localized_probe_message(readiness)}
         return {
             "ok": False,
             "status": (
@@ -594,7 +675,13 @@ def start_local_transcription(
             ),
             "requires_confirmation": True,
             "reason": readiness.get("reason", "not_ready"),
-            "message": readiness.get("message", "本地转写服务尚未就绪。"),
+            "message": readiness.get(
+                "message",
+                tr(
+                    "本地转写服务尚未就绪。",
+                    "Local transcription service is not ready yet.",
+                ),
+            ),
             "provider_readiness": readiness,
         }
 
@@ -615,21 +702,31 @@ def start_local_transcription(
                 "ok": False,
                 "status": "missing_capture",
                 "requires_confirmation": False,
-                "message": "尚未保存该视频的采集记录。",
+                "message": tr(
+                    "尚未保存该视频的采集记录。",
+                    "No saved capture exists for this video yet.",
+                ),
             }
         if not is_video_resource(state.get("content_type"), state.get("platform")):
             return {
                 "ok": False,
                 "status": "not_video",
                 "requires_confirmation": False,
-                "message": "这条收藏不是视频，不需要音频转写。",
+                "message": tr(
+                    "这条收藏不是视频，不需要音频转写。",
+                    "This item is not a video and does not need audio transcription.",
+                ),
             }
         if not supports_local_asr(state.get("platform")):
             return {
                 "ok": False,
                 "status": "unsupported_platform",
                 "requires_confirmation": False,
-                "message": "该平台暂不支持自动下载音频，可导入字幕或本地媒体文件。",
+                "message": tr(
+                    "该平台暂不支持自动下载音频，可导入字幕或本地媒体文件。",
+                    "Automatic audio download is not supported for this platform; "
+                    "import subtitles or a local media file instead.",
+                ),
             }
 
         queue = JobQueue(conn, PolicyEngine(service.policy))
@@ -690,17 +787,24 @@ def start_local_transcription(
                 safe_nid = sanitize_external_native_id(state["native_id"])
                 safe_title = sanitize_text_urls(state["title"]) or safe_nid or ""
                 if auto_summary_scope == "cloud":
-                    summary_copy = (
-                        f"本机转写：《{safe_title}》（完成后将自动生成摘要，默认不长期保留音频）"
+                    summary_copy = tr(
+                        f"本机转写：《{safe_title}》（完成后将自动生成摘要，默认不长期保留音频）",
+                        f"Local transcription: {safe_title} "
+                        "(auto-summary after completion; audio is not kept by default)",
                     )
                 elif auto_summary_scope == "local":
-                    summary_copy = (
-                        f"本机转写：《{safe_title}》（完成后仅在本机生成摘要，默认不长期保留音频）"
+                    summary_copy = tr(
+                        f"本机转写：《{safe_title}》（完成后仅在本机生成摘要，默认不长期保留音频）",
+                        f"Local transcription: {safe_title} "
+                        "(local summary only; audio is not kept by default)",
                     )
                 else:
-                    summary_copy = (
+                    summary_copy = tr(
                         f"本机转写：《{safe_title}》"
-                        "（仅本地转写与建索引，不自动发给云端摘要模型，默认不长期保留音频）"
+                        "（仅本地转写与建索引，不自动发给云端摘要模型，默认不长期保留音频）",
+                        f"Local transcription: {safe_title} "
+                        "(local transcription and indexing only; not sent to cloud summary; "
+                        "audio not kept)",
                     )
                 if existing_row is not None and existing_row["state"] == "pending_confirmation":
                     action_id = existing_row["action_id"]
