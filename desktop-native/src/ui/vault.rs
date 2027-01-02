@@ -10,21 +10,22 @@ impl Ui<'_, '_> {
         inline: bool,
     ) -> Div {
         let p = self.p;
-        let tabs: &[(&str, &str)] = if target.is_some() {
-            &[
-                ("thread", "作者回复"),
-                ("images", "配图"),
-                ("transcript", "逐字稿"),
-                ("storyboard", "分镜"),
-                ("repos", "仓库"),
-                ("dossiers", "外链"),
+        let tabs: Vec<(&str, &str)> = if target.is_some() {
+            vec![
+                ("thread", self.t("作者回复", "Replies")),
+                ("images", self.t("配图", "Images")),
+                ("transcript", self.t("逐字稿", "Transcript")),
+                ("storyboard", self.t("分镜", "Storyboard")),
+                ("repos", self.t("仓库", "Repos")),
+                ("dossiers", self.t("外链", "Links")),
             ]
         } else {
-            &[
-                ("status", "全部状态"),
-                ("new", "待归档"),
-                ("repair", "待修复"),
-                ("plan", "预览回填"),
+            vec![
+                ("status", self.t("全部状态", "Status")),
+                ("new", self.t("待归档", "To Archive")),
+                ("repair", self.t("待修复", "Needs Repair")),
+                ("review", self.t("待核对", "Needs Review")),
+                ("plan", self.t("预览回填", "Backfill Plan")),
             ]
         };
         let body = if kind == "storyboard" {
@@ -93,9 +94,9 @@ impl Ui<'_, '_> {
                             self.button(
                                 "copy-vault",
                                 if kind == "plan" {
-                                    "复制计划"
+                                    self.t("复制计划", "Copy Plan")
                                 } else {
-                                    "复制 JSON 清单"
+                                    self.t("复制 JSON 清单", "Copy JSON")
                                 },
                                 Act::Copy(s.clone()),
                                 false,
@@ -105,8 +106,13 @@ impl Ui<'_, '_> {
                     })
                     .when(page.workbench.is_some(), |r| {
                         r.child(
-                            self.button("open-vault", "前往 X 工作台", Act::OpenVault, false)
-                                .audit_landmark("open-vault"),
+                            self.button(
+                                "open-vault",
+                                self.t("前往 X 工作台", "Open Workbench"),
+                                Act::OpenVault,
+                                false,
+                            )
+                            .audit_landmark("open-vault"),
                         )
                     })
                     .audit_landmark("vault-header"),
@@ -144,7 +150,7 @@ impl Ui<'_, '_> {
                 };
                 e.child(row().mt(px(12.)).child(self.button(
                     "vault-next",
-                    "下一页",
+                    self.t("下一页", "Next Page"),
                     next_act,
                     false,
                 )))
@@ -229,7 +235,7 @@ impl Ui<'_, '_> {
             })
             .when_some(item.figure.as_ref(), |e, f| {
                 if kind == "storyboard" {
-                    let fig = if let Some(path) = &f.path {
+                    let fig = if let Some(path) = f.path_arc() {
                         press(("vault-image", i), Act::Preview(Some(f.clone())), self.cx)
                             .flex()
                             .justify_center()
@@ -240,7 +246,7 @@ impl Ui<'_, '_> {
                             .bg(rgb(p.media_bg))
                             .hover(|s| s.opacity(0.92))
                             .child(
-                                img(std::path::PathBuf::from(path))
+                                img(path)
                                     .max_w_full()
                                     .h(px(156.))
                                     .rounded(px(8.))
@@ -267,7 +273,7 @@ impl Ui<'_, '_> {
             .when_some(item.link.as_ref(), |e, url| {
                 e.child(row().child(self.button(
                     ("vault-copy", i),
-                    "复制链接",
+                    self.t("复制链接", "Copy Link"),
                     Act::Copy(url.clone()),
                     false,
                 )))
