@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::UiLocale;
 use std::sync::{Arc, OnceLock};
 
 fn cover(renderer: SvgRenderer) -> Arc<RenderImage> {
@@ -32,17 +33,24 @@ impl ReadingPick {
             Act::StartReading(self.start())
         }
     }
-    fn detail(&self) -> String {
+    fn detail(&self, locale: UiLocale) -> String {
         if self.passage {
-            format!(
-                "{}   ·   全文约 {} 分钟",
-                self.host,
-                self.minutes.unwrap_or(1)
-            )
+            let mins = self.minutes.unwrap_or(1);
+            match locale {
+                UiLocale::ZhCn => format!("{}   ·   全文约 {mins} 分钟", self.host),
+                UiLocale::EnUs => format!("{} · ~{mins} min full", self.host),
+            }
         } else if let Some(n) = self.position {
-            format!("{}   ·   第 {n} 段", self.host)
+            match locale {
+                UiLocale::ZhCn => format!("{}   ·   第 {n} 段", self.host),
+                UiLocale::EnUs => format!("{} · Para {n}", self.host),
+            }
         } else {
-            format!("{}   ·   约 {} 分钟", self.host, self.minutes.unwrap_or(1))
+            let mins = self.minutes.unwrap_or(1);
+            match locale {
+                UiLocale::ZhCn => format!("{}   ·   约 {mins} 分钟", self.host),
+                UiLocale::EnUs => format!("{} · ~{mins} min", self.host),
+            }
         }
     }
 }
@@ -77,6 +85,7 @@ impl Ui<'_, '_> {
 
     fn feature(&self, article: &ReadingPick, swap: Option<Route>) -> Stateful<Div> {
         let p = self.p;
+        let locale = self.d.locale;
         let compact = self.compact;
         let (bg, fg, muted) = if p.dark {
             (0x233332, 0xc2ded3, 0xa2b9ae)
@@ -84,15 +93,15 @@ impl Ui<'_, '_> {
             (0xf0f4ee, 0x306457, 0x516e65)
         };
         let lead = if article.passage {
-            "长文试读"
+            self.t("长文试读", "Long Read Excerpt")
         } else if article.position.is_some() {
-            "接着读"
+            self.t("接着读", "Continue Reading")
         } else if article.read {
-            "值得重读"
+            self.t("值得重读", "Worth Revisiting")
         } else if article.pinned {
-            "从置顶开始"
+            self.t("从置顶开始", "Pinned Pick")
         } else {
-            "从这篇开始"
+            self.t("从这篇开始", "Start Here")
         };
         press("feature", article.open(), self.cx)
             .flex()
@@ -122,7 +131,11 @@ impl Ui<'_, '_> {
                                 fg,
                             ))
                             .child(title(12.5, fg).flex_shrink_0().child(lead))
-                            .child(type_size(12., muted).truncate().child(article.detail())),
+                            .child(
+                                type_size(12., muted)
+                                    .truncate()
+                                    .child(article.detail(locale)),
+                            ),
                     )
                     .child(
                         title(if compact { 19. } else { 23. }, p.text)
@@ -137,16 +150,17 @@ impl Ui<'_, '_> {
                     )
                     .child(
                         row()
+                            .flex_wrap()
                             .mt(px(9.))
                             .gap(px(7.))
                             .child(self.button(
                                 "start-reading",
                                 if article.passage {
-                                    "先读一段"
+                                    self.t("先读一段", "Read Excerpt")
                                 } else if article.position.is_some() {
-                                    "继续阅读"
+                                    self.t("继续阅读", "Continue")
                                 } else {
-                                    "开始阅读"
+                                    self.t("开始阅读", "Start Reading")
                                 },
                                 article.open(),
                                 true,
@@ -164,7 +178,9 @@ impl Ui<'_, '_> {
                                             s.bg(rgb(if p.dark { 0x354846 } else { 0xe0e9de }))
                                         })
                                         .child(glyph("shuffle", 14., fg))
-                                        .child(type_size(12.5, fg).child("换一篇")),
+                                        .child(
+                                            type_size(12.5, fg).child(self.t("换一篇", "Shuffle")),
+                                        ),
                                 )
                             }),
                     ),
@@ -183,6 +199,7 @@ impl Ui<'_, '_> {
             unreachable!()
         };
         let p = self.p;
+        let locale = self.d.locale;
         let feature = day
             .resume
             .as_ref()
@@ -194,9 +211,9 @@ impl Ui<'_, '_> {
             .skip(usize::from(day.resume.is_none()))
             .take(3);
         let more = if day.resume.is_some() {
-            "也可以读"
+            self.t("也可以读", "Up Next")
         } else {
-            "再读几篇"
+            self.t("再读几篇", "More Picks")
         };
         let count = if day.passage.is_some() {
             day.readable
@@ -204,6 +221,10 @@ impl Ui<'_, '_> {
             day.eligible
         };
         let swap = (count > 1).then(|| Route::Today(minutes, (offset + 1) % count));
+        let budget_tip = self.t(
+            "每篇按约 400 字/分钟估算。保留上次阅读位置。",
+            "Estimated at ~400 chars/min. Remembers your last reading position.",
+        );
         let queue = col()
             .flex_1()
             .gap(px(2.))
@@ -215,12 +236,17 @@ impl Ui<'_, '_> {
                     .child(title(16., p.text).child(if others.len() > 0 {
                         more
                     } else {
-                        "阅读清单"
+                        self.t("阅读清单", "Reading Queue")
                     }))
                     .child(fill())
                     .when(day.resume.is_some(), |d| {
                         d.when_some(swap.clone(), |e, r| {
-                            e.child(self.icon("more-picks", "shuffle", "换一组", Act::Go(r)))
+                            e.child(self.icon(
+                                "more-picks",
+                                "shuffle",
+                                self.t("换一组", "Shuffle picks"),
+                                Act::Go(r),
+                            ))
                         })
                     })
                     .child(
@@ -228,15 +254,21 @@ impl Ui<'_, '_> {
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .child(type_size(12.5, p.muted).child("全部收藏"))
+                            .child(type_size(12.5, p.muted).child(self.t("全部收藏", "All Clips")))
                             .child(glyph("chevron-right", 13., p.hint)),
                     ),
             )
             .when(others.len() == 0, |d| {
                 d.child(type_size(13.5, p.muted).py(px(12.)).child(if minutes > 0 {
-                    "没有更短的文章。可先读一段，或放宽时长。"
+                    self.t(
+                        "没有更短的文章。可先读一段，或放宽时长。",
+                        "No shorter clips match this budget. Try an excerpt or choose Any.",
+                    )
                 } else {
-                    "收藏下一篇文章后，会在这里看到更多选择。"
+                    self.t(
+                        "收藏下一篇文章后，会在这里看到更多选择。",
+                        "Save another article to see more picks here.",
+                    )
                 }))
             })
             .children(others.enumerate().map(|(i, a)| {
@@ -266,14 +298,28 @@ impl Ui<'_, '_> {
                                     .when(a.pinned, |d| d.child(glyph("pin", 12., p.amber)))
                                     .when(a.read, |d| {
                                         d.child(
-                                            type_size(12., p.good).flex_shrink_0().child("已读"),
+                                            type_size(12., p.good)
+                                                .flex_shrink_0()
+                                                .child(self.t("已读", "Read")),
                                         )
                                     })
-                                    .child(type_size(12.5, p.muted).truncate().child(a.detail())),
+                                    .child(
+                                        type_size(12.5, p.muted).truncate().child(a.detail(locale)),
+                                    ),
                             ),
                     )
                     .child(glyph("arrow-up-right", 14., p.hint))
             }));
+        let review_badge = match locale {
+            UiLocale::ZhCn => format!("{} 段", day.review_count),
+            UiLocale::EnUs => {
+                if day.review_count == 1 {
+                    "1 clip".into()
+                } else {
+                    format!("{} clips", day.review_count)
+                }
+            }
+        };
         let reminder = col()
             .gap(px(10.))
             .p(px(17.))
@@ -285,10 +331,10 @@ impl Ui<'_, '_> {
                 row()
                     .gap(px(8.))
                     .child(glyph("notebook-pen", 17., p.amber))
-                    .child(title(14., p.ink).child("回看摘录"))
+                    .child(title(14., p.ink).child(self.t("回看摘录", "Recall")))
                     .child(fill())
                     .when(day.review_count > 0, |e| {
-                        e.child(type_size(12., p.muted).child(format!("{} 段", day.review_count)))
+                        e.child(type_size(12., p.muted).child(review_badge))
                     }),
             )
             .when_some(day.recall.as_ref(), |e, n| {
@@ -305,29 +351,31 @@ impl Ui<'_, '_> {
                 .child(type_size(12.5, p.muted).truncate().child(n.title.clone()))
                 .child(
                     row()
+                        .flex_wrap()
                         .mt(px(4.))
                         .gap(px(10.))
                         .child(self.button(
                             "recall",
-                            "回想原文",
+                            self.t("回想原文", "Recall"),
                             Act::Go(Route::Review(n.id.clone())),
                             false,
                         ))
                         .child(
-                            press("recall-origin", Act::Locate(n.target.clone()), self.cx)
-                                .child(type_size(13., p.amber).child("看出处")),
+                            press("recall-origin", Act::Locate(n.target.clone()), self.cx).child(
+                                type_size(13., p.amber).child(self.t("看出处", "View Source")),
+                            ),
                         ),
                 )
             })
             .when(day.recall.is_none(), |e| {
-                e.child(
-                    type_size(14., p.ink)
-                        .line_height(px(23.))
-                        .child("读到想记住的话，把鼠标移到段落上，点荧光笔就能摘录原文。"),
-                )
+                e.child(type_size(14., p.ink).line_height(px(23.)).child(self.t(
+                    "读到想记住的话，把鼠标移到段落上，点荧光笔就能摘录原文。",
+                    "Hover any paragraph while reading and click the highlighter to save a passage.",
+                )))
                 .child(
-                    press("recall-open", Act::Go(Route::notebook()), self.cx)
-                        .child(type_size(13., p.amber).child("打开摘录本")),
+                    press("recall-open", Act::Go(Route::notebook()), self.cx).child(
+                        type_size(13., p.amber).child(self.t("打开摘录本", "Open Notebook")),
+                    ),
                 )
             });
         self.column()
@@ -336,6 +384,7 @@ impl Ui<'_, '_> {
             .child(
                 row()
                     .w_full()
+                    .flex_wrap()
                     .gap(px(9.))
                     .child(
                         title(if self.compact { 18. } else { 22. }, p.text)
@@ -350,27 +399,19 @@ impl Ui<'_, '_> {
                             .p(px(3.))
                             .child(self.segment(
                                 "any-length",
-                                "不限",
+                                self.t("不限", "Any"),
                                 minutes == 0,
                                 Route::Today(0, 0),
                             ))
-                            .child(self.segment(
-                                "five",
-                                "5 分钟内",
-                                minutes == 5,
-                                Route::Today(5, 0),
-                            ))
+                            .child(self.segment("five", "≤ 5m", minutes == 5, Route::Today(5, 0)))
                             .child(self.segment(
                                 "fifteen",
-                                "15 分钟内",
+                                "≤ 15m",
                                 minutes == 15,
                                 Route::Today(15, 0),
                             ))
                             .id("budget-hint")
-                            .tooltip(|w, cx| {
-                                Tooltip::new("每篇按约 400 字/分钟估算。保留上次阅读位置。")
-                                    .build(w, cx)
-                            }),
+                            .tooltip(move |w, cx| Tooltip::new(budget_tip).build(w, cx)),
                     ),
             )
             .when_some(feature, |d, a| {
@@ -389,26 +430,37 @@ impl Ui<'_, '_> {
                                 .object_fit(ObjectFit::Contain),
                         )
                         .child(title(19., p.text).child(if day.readable > 0 {
-                            "没有符合时长的文章"
+                            self.t("没有符合时长的文章", "No clips fit this time budget")
                         } else {
-                            "从一篇想读的文章开始"
+                            self.t("从一篇想读的文章开始", "Start with something worth reading")
                         }))
                         .child(type_size(14., p.muted).child(if day.readable > 0 {
-                            "放宽时间，就能看到其余的选读。"
+                            self.t(
+                                "放宽时间，就能看到其余的选读。",
+                                "Switch to Any to browse all readable clips.",
+                            )
                         } else {
-                            "有了可读正文，就能在这里选读和续读。"
+                            self.t(
+                                "有了可读正文，就能在这里选读和续读。",
+                                "Once you save readable articles, daily picks and reading progress appear here.",
+                            )
                         }))
                         .child(if day.readable > 0 {
                             self.button(
                                 "remove-budget",
-                                "查看全部时长",
+                                self.t("查看全部时长", "Show All Lengths"),
                                 Act::Go(Route::Today(0, 0)),
                                 true,
                             )
                             .into_any_element()
                         } else if self.d.sample {
-                            self.button("collect-first", "新建收藏", Act::Go(Route::Capture), true)
-                                .into_any_element()
+                            self.button(
+                                "collect-first",
+                                self.t("新建收藏", "New Clip"),
+                                Act::Go(Route::Capture),
+                                true,
+                            )
+                            .into_any_element()
                         } else {
                             row()
                                 .flex_wrap()
@@ -416,34 +468,22 @@ impl Ui<'_, '_> {
                                 .gap(px(8.))
                                 .child(self.button(
                                     "today-open-sample",
-                                    "体验内置示例库",
+                                    self.t("体验示例库", "Try Sample Vault"),
                                     Act::OpenSampleVault,
                                     true,
                                 ))
                                 .when(self.d.sample_partial_error, |r| {
                                     r.child(self.button(
                                         "today-reset-sample",
-                                        "重置体验库目录",
+                                        self.t("重置体验库目录", "Reset Sample Folder"),
                                         Act::ResetSampleVault,
                                         false,
                                     ))
                                 })
                                 .child(self.button(
                                     "today-pick-vault",
-                                    "选择已有资料库",
+                                    self.t("选择已有资料库", "Open Existing Vault"),
                                     Act::ChooseLibraryRoot,
-                                    false,
-                                ))
-                                .child(self.button(
-                                    "today-open-mcp",
-                                    "连接 AI 助手 (MCP)",
-                                    Act::OpenMcpSetup,
-                                    false,
-                                ))
-                                .child(self.button(
-                                    "collect-first",
-                                    "新建收藏",
-                                    Act::Go(Route::Capture),
                                     false,
                                 ))
                                 .into_any_element()

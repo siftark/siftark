@@ -1,23 +1,26 @@
 //! Two deliberately separate steps: look at a list and capture a selected article.
 use super::*;
+use crate::i18n::UiLocale;
 
 impl Ui<'_, '_> {
     pub(super) fn intake_head(&self, batch: bool) -> Div {
         let p = self.p;
         row()
+            .w_full()
+            .flex_wrap()
             .gap(px(7.))
             .child(title(25., p.text).child(if batch {
-                "批量收藏"
+                self.t("批量收藏", "Batch Collect")
             } else {
-                "新建收藏"
+                self.t("新建收藏", "New Clip")
             }))
             .child(fill())
             .child(self.button(
                 "intake-mode",
                 if batch {
-                    "单条收藏"
+                    self.t("单条收藏", "Single Clip")
                 } else {
-                    "批量收藏"
+                    self.t("批量收藏", "Batch Collect")
                 },
                 Act::Go(if batch { Route::Capture } else { Route::Batch }),
                 false,
@@ -25,7 +28,7 @@ impl Ui<'_, '_> {
             .child(self.icon(
                 "view-inbox",
                 "rss",
-                "订阅收件   ⌘4",
+                self.t("订阅收件   ⌘4", "Subscriptions   ⌘4"),
                 Act::Go(Route::Inbox(None)),
             ))
     }
@@ -33,7 +36,7 @@ impl Ui<'_, '_> {
     pub(super) fn open_collected(&self, n: usize, id: &str) -> Stateful<Div> {
         self.button(
             ("view-clip", n),
-            "打开",
+            self.t("打开", "Open"),
             Act::Go(Route::Read(Target::latest(id), None)),
             false,
         )
@@ -44,12 +47,15 @@ impl Ui<'_, '_> {
         let p = self.p;
         let running = d.running_job() == Some(&Job::Batch(n));
         let name = if r.url.is_empty() {
-            format!("第 {} 条", n + 1)
+            match d.locale {
+                UiLocale::ZhCn => format!("第 {} 条", n + 1),
+                UiLocale::EnUs => format!("Item {}", n + 1),
+            }
         } else {
             r.url.clone()
         };
         let (tag, color) = if running {
-            ("正在收藏…", p.accent)
+            (self.t("正在收藏…", "Clipping…"), p.accent)
         } else if let Some(message) = r.result.as_deref() {
             (
                 message,
@@ -61,16 +67,46 @@ impl Ui<'_, '_> {
             )
         } else {
             match r.status {
-                Check::Saved => ("已在收藏中", p.good),
-                Check::Attention => ("请打开记录查看处理结果", p.amber),
-                Check::Duplicate => ("与本批前面的链接重复", p.muted),
-                Check::Invalid => ("未识别到单条公开链接，请检查地址和登录参数", p.error),
-                Check::Removed => ("曾移出收藏，本次跳过", p.muted),
-                Check::Short if d.sample => ("体验库不展开短链接", p.muted),
-                Check::Short => ("收藏时展开短链接", p.amber),
-                _ if d.sample => ("只登记网站入口", p.muted),
-                Check::New => ("待收藏", p.muted),
-                Check::File => ("文件直链 · 只登记链接", p.amber),
+                Check::Saved => (self.t("已在收藏中", "Already in library"), p.good),
+                Check::Attention => (
+                    self.t("请打开记录查看处理结果", "Open clip to inspect status"),
+                    p.amber,
+                ),
+                Check::Duplicate => (
+                    self.t(
+                        "与本批前面的链接重复",
+                        "Duplicate of an earlier URL in this batch",
+                    ),
+                    p.muted,
+                ),
+                Check::Invalid => (
+                    self.t(
+                        "未识别到单条公开链接，请检查地址和登录参数",
+                        "Not a valid public URL — check the address",
+                    ),
+                    p.error,
+                ),
+                Check::Removed => (
+                    self.t("曾移出收藏，本次跳过", "Previously removed; skipped"),
+                    p.muted,
+                ),
+                Check::Short if d.sample => (
+                    self.t(
+                        "体验库不展开短链接",
+                        "Short links are not expanded in sample mode",
+                    ),
+                    p.muted,
+                ),
+                Check::Short => (
+                    self.t("收藏时展开短链接", "Short link will expand on capture"),
+                    p.amber,
+                ),
+                _ if d.sample => (self.t("只登记网站入口", "Register bookmark only"), p.muted),
+                Check::New => (self.t("待收藏", "Ready to clip"), p.muted),
+                Check::File => (
+                    self.t("文件直链 · 只登记链接", "Direct file URL · link only"),
+                    p.amber,
+                ),
             }
         };
         row()
@@ -88,7 +124,7 @@ impl Ui<'_, '_> {
                         } else {
                             "square"
                         },
-                        "选择或跳过",
+                        self.t("选择或跳过", "Select or skip"),
                         Act::Collect(Collect::Toggle(n)),
                     ))
                 } else {
@@ -127,6 +163,7 @@ impl Ui<'_, '_> {
         let p = self.p;
         let d = self.d;
         let c = &d.collect;
+        let locale = d.locale;
         let head = self
             .column()
             .max_w(px(752.))
@@ -135,12 +172,13 @@ impl Ui<'_, '_> {
             .child(self.intake_head(true));
         if c.rows.is_empty() {
             return head
-                .child(
-                    type_size(14., p.muted).child("每行一条链接。先在本机查重，确认后再逐条收藏。"),
-                )
+                .child(type_size(14., p.muted).child(self.t(
+                    "每行一条链接。先在本机查重，确认后再逐条收藏。",
+                    "One URL per line. Deduplicates locally first, then clips each selected item.",
+                )))
                 .child(
                     Textarea::new(&c.lines)
-                        .aria_label("多条链接")
+                        .aria_label(self.t("多条链接", "Multiple URLs"))
                         .h(px(225.))
                         .disabled(d.collecting()),
                 )
@@ -150,18 +188,16 @@ impl Ui<'_, '_> {
                         .flex_wrap()
                         .gap(px(9.))
                         .child(glyph("lock-keyhole", 14., p.hint))
-                        .child(
-                            type_size(12.5, p.muted)
-                                .flex_1()
-                                .min_w_0()
-                                .child("检查链接时不访问网站。"),
-                        )
+                        .child(type_size(12.5, p.muted).flex_1().min_w_0().child(self.t(
+                            "检查链接时不访问网站。",
+                            "Checking links stays offline and makes no web requests.",
+                        )))
                         .child(self.button(
                             "plan",
                             if d.collecting() {
-                                "处理中…"
+                                self.t("处理中…", "Checking…")
                             } else {
-                                "检查链接"
+                                self.t("检查链接", "Check Links")
                             },
                             Act::Collect(Collect::Plan),
                             true,
@@ -176,10 +212,29 @@ impl Ui<'_, '_> {
             .iter()
             .filter(|r| r.status == Check::Attention)
             .count();
-        let issues = if pending > 0 {
-            format!("     待处理 {pending}")
-        } else {
-            String::new()
+        let summary_text = match locale {
+            UiLocale::ZhCn => {
+                let issues = if pending > 0 {
+                    format!("     待处理 {pending}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "共 {} 条     已收藏 {saved}{issues}     已选 {selected}",
+                    c.rows.len()
+                )
+            }
+            UiLocale::EnUs => {
+                let issues = if pending > 0 {
+                    format!(" · {pending} attention")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} total · {saved} saved{issues} · {selected} selected",
+                    c.rows.len()
+                )
+            }
         };
         let running = matches!(d.running_job(), Some(Job::Batch(_)));
         let mut controls = row().w_full().flex_wrap().gap(px(8.)).child(
@@ -187,24 +242,40 @@ impl Ui<'_, '_> {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(format!(
-                    "共 {} 条     已收藏 {saved}{issues}     已选 {selected}",
-                    c.rows.len()
-                )),
+                .child(summary_text),
         );
         if running {
+            let rem = c.remaining();
+            let rem_label = match locale {
+                UiLocale::ZhCn => format!("剩余 {rem} 条"),
+                UiLocale::EnUs => format!("{rem} remaining"),
+            };
             controls = controls
-                .child(type_size(13., p.muted).child(format!("剩余 {} 条", c.remaining())))
-                .when(c.remaining() > 0, |e| {
-                    e.child(self.button("pause", "这条后暂停", Act::Collect(Collect::Stop), false))
+                .child(type_size(13., p.muted).child(rem_label))
+                .when(rem > 0, |e| {
+                    e.child(self.button(
+                        "pause",
+                        self.t("这条后暂停", "Pause After Current"),
+                        Act::Collect(Collect::Stop),
+                        false,
+                    ))
                 });
         } else {
+            let save_label = match locale {
+                UiLocale::ZhCn => format!("收藏 {selected} 条"),
+                UiLocale::EnUs => format!("Clip {selected}"),
+            };
             controls = controls
-                .child(self.button("edit-lines", "编辑链接", Act::Collect(Collect::Edit), false))
+                .child(self.button(
+                    "edit-lines",
+                    self.t("编辑链接", "Edit URLs"),
+                    Act::Collect(Collect::Edit),
+                    false,
+                ))
                 .when(eligible == 0, |e| {
                     e.child(self.button(
                         "clear-batch",
-                        "新一批",
+                        self.t("新一批", "New Batch"),
                         Act::Collect(Collect::Fresh),
                         true,
                     ))
@@ -213,30 +284,34 @@ impl Ui<'_, '_> {
                     e.child(self.button(
                         "select-all",
                         if selected == eligible {
-                            "取消全选"
+                            self.t("取消全选", "Deselect All")
                         } else {
-                            "全选"
+                            self.t("全选", "Select All")
                         },
                         Act::Collect(Collect::Select(selected != eligible)),
                         false,
                     ))
                 })
                 .when(selected > 0, |e| {
-                    e.child(self.button(
-                        "batch-save",
-                        format!("收藏 {selected} 条"),
-                        Act::Collect(Collect::Run),
-                        true,
-                    ))
+                    e.child(self.button("batch-save", save_label, Act::Collect(Collect::Run), true))
                 });
         }
         head.child(controls)
             .child(type_size(12.5, p.muted).child(if d.sample {
-                "体验库只登记网站入口。不会获取网页或调用模型。"
+                self.t(
+                    "体验库只登记网站入口。不会获取网页或调用模型。",
+                    "Sample mode registers bookmarks only. No web pages are fetched and no models are called.",
+                )
             } else if d.nav.ai_ready {
-                "按当前设置逐条获取并整理，可能产生模型用量。文件只登记，转写与视觉分析需单独授权。"
+                self.t(
+                    "按当前设置逐条获取并整理，可能产生模型用量。文件只登记，转写与视觉分析需单独授权。",
+                    "Fetches and processes selected items using your current AI settings (may incur model usage). Files register links only; transcription and visual analysis require separate approval.",
+                )
             } else {
-                "只收勾选的链接。文件直链只登记，视频转写和视觉分析需单独授权。"
+                self.t(
+                    "只收勾选的链接。文件直链只登记，视频转写和视觉分析需单独授权。",
+                    "Clips checked URLs only. Direct file links register only; transcription and visual analysis require separate approval.",
+                )
             }))
             .child(
                 col()

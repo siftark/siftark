@@ -16,19 +16,35 @@ impl Ui<'_, '_> {
         };
         let hint = if let Some(file) = &d.file {
             if d.is_image(file) {
-                "图片可单独保存，来源链接可以留空。视觉分析需单独授权。"
+                self.t(
+                    "图片可单独保存，来源链接可以留空。视觉分析需单独授权。",
+                    "Images can be saved on their own without a source URL. Visual analysis requires separate approval.",
+                )
             } else {
-                "本地文稿与音视频也可直接保存，来源链接可留空；补充链接便于去重与溯源。不会改动原文件，转写需单独授权。"
+                self.t(
+                    "本地文稿与音视频也可直接保存，来源链接可留空；补充链接便于去重与溯源。不会改动原文件，转写需单独授权。",
+                    "Local documents and media save directly with an optional source URL for deduplication. Original files are never modified; transcription requires separate approval.",
+                )
             }
         } else if d.sample {
-            "体验库只登记网站入口，不会读取外部网页。也可以导入本地文件，体验搜索与批注。"
+            self.t(
+                "体验库只登记网站入口，不会读取外部网页。也可以导入本地文件，体验搜索与批注。",
+                "Sample mode registers links without fetching external pages. You can also import local files to try search and notes.",
+            )
         } else {
             match d.intent {
-                "site_entry" => "只保存入口和收藏理由。日后遇到值得细读的文章，可以单独收藏。",
-                "report" => "保留报告正文和来源。文件直链仅登记，文件内容请通过本地导入保存。",
-                _ => {
-                    "保存这篇内容的正文和来源。文件直链只登记，视频优先使用字幕，转写与视觉分析需单独授权。"
-                }
+                "site_entry" => self.t(
+                    "只保存入口和收藏理由。日后遇到值得细读的文章，可以单独收藏。",
+                    "Saves only the site bookmark and your note. You can clip individual articles later.",
+                ),
+                "report" => self.t(
+                    "保留报告正文和来源。文件直链仅登记，文件内容请通过本地导入保存。",
+                    "Saves the report text and source. Direct file links are registered only; import local files to store their content.",
+                ),
+                _ => self.t(
+                    "保存这篇内容的正文和来源。文件直链只登记，视频优先使用字幕，转写与视觉分析需单独授权。",
+                    "Saves the full text and source. Direct file links are registered only; videos prefer captions, while transcription and visual analysis require separate approval.",
+                ),
             }
         };
         self.column()
@@ -40,7 +56,7 @@ impl Ui<'_, '_> {
                 field().child(glyph("link", 17., p.muted)).child(
                     fill().child(
                         Input::new(&d.address)
-                            .aria_label("来源链接")
+                            .aria_label(self.t("来源链接", "Source URL"))
                             .appearance(false)
                             .cleanable(true)
                             .disabled(d.busy()),
@@ -49,11 +65,11 @@ impl Ui<'_, '_> {
             )
             .when(d.file.is_none() && !d.sample, |e| {
                 e.child(
-                    row().gap(px(9.)).children(
+                    row().flex_wrap().gap(px(9.)).children(
                         [
-                            ("page", "这篇内容"),
-                            ("site_entry", "网站入口"),
-                            ("report", "报告"),
+                            ("page", self.t("这篇内容", "Article / Page")),
+                            ("site_entry", self.t("网站入口", "Site Bookmark")),
+                            ("report", self.t("报告", "Report")),
                         ]
                         .into_iter()
                         .map(|(k, name)| {
@@ -71,7 +87,7 @@ impl Ui<'_, '_> {
                 field().child(glyph("notebook-pen", 17., p.muted)).child(
                     fill().child(
                         Input::new(&d.purpose)
-                            .aria_label("收藏理由")
+                            .aria_label(self.t("收藏理由", "Why save this?"))
                             .appearance(false)
                             .cleanable(true)
                             .disabled(d.busy()),
@@ -96,20 +112,27 @@ impl Ui<'_, '_> {
                             ),
                         )
                         .when(!d.busy(), |e| {
-                            e.child(self.icon("clear", "x", "移除附件", Act::ClearFile))
+                            e.child(self.icon(
+                                "clear",
+                                "x",
+                                self.t("移除附件", "Remove file"),
+                                Act::ClearFile,
+                            ))
                         }),
                 )
             })
             .child(
                 row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(px(10.))
                     .when(!d.busy(), |e| {
                         e.child(self.button(
                             "browse",
                             if d.file.is_some() {
-                                "更换文件"
+                                self.t("更换文件", "Change File")
                             } else {
-                                "导入文件…"
+                                self.t("导入文件…", "Import File…")
                             },
                             Act::Pick,
                             false,
@@ -119,9 +142,9 @@ impl Ui<'_, '_> {
                     .child(self.button(
                         "save",
                         if d.busy() {
-                            "保存中…"
+                            self.t("保存中…", "Saving…")
                         } else {
-                            "保存到收藏"
+                            self.t("保存到收藏", "Save Clip")
                         },
                         Act::Capture,
                         true,
@@ -134,12 +157,10 @@ impl Ui<'_, '_> {
                         .w_full()
                         .gap(px(7.))
                         .child(glyph("file-up", 14., p.hint))
-                        .child(
-                            type_size(12.5, p.muted)
-                                .flex_1()
-                                .min_w_0()
-                                .child("也可将 Markdown、HTML、图片或音视频文件拖到窗口中。"),
-                        ),
+                        .child(type_size(12.5, p.muted).flex_1().min_w_0().child(self.t(
+                            "也可将 Markdown、HTML、图片或音视频文件拖到窗口中。",
+                            "You can also drag Markdown, HTML, image, audio, or video files into this window.",
+                        ))),
                 )
             })
     }
