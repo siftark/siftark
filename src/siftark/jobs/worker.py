@@ -218,6 +218,7 @@ class StageWorker:
         on_event: Callable[[WorkerEvent], None] | None = None,
         now: Callable[[], str] | None = None,
         pre_execute: PreExecuteHook | None = None,
+        recover_acquisitions: bool = True,
     ) -> None:
         self.service = service
         self.embedder = embedder
@@ -228,6 +229,7 @@ class StageWorker:
         self.on_event = on_event
         self._now = now or utc_now_iso
         self._pre_execute = pre_execute
+        self._recover_acquisitions = bool(recover_acquisitions)
         self._stop = threading.Event()
         #: 诊断/测试计数（脱敏：只有数量）
         self.stats = SimpleNamespace(claimed=0, renews=0, renew_lost=0, released=0, recoveries=0)
@@ -250,16 +252,24 @@ class StageWorker:
 
     # ------------------------------------------------------------------ 入口
 
-    def run_once(self, *, limit: int = 8) -> list[WorkerEvent]:
+    def run_once(
+        self, *, limit: int = 8, recover_acquisitions: bool | None = None
+    ) -> list[WorkerEvent]:
         """单轮：崩溃恢复扫描 + 每个 kind 依 FIFO 认领执行直到无任务/达上限。
 
         返回本轮全部事件（同时喂 on_event）。空轮返回 []（serve 据此休眠，
         不产生空转日志）。
         """
-        from siftark.agent.acquisition import recover_acquisition_checks
+        do_recover = (
+            self._recover_acquisitions
+            if recover_acquisitions is None
+            else bool(recover_acquisitions)
+        )
+        if do_recover:
+            from siftark.agent.acquisition import recover_acquisition_checks
 
-        with self.service.catalog_connection() as conn:
-            recover_acquisition_checks(self.service, conn)
+            with self.service.catalog_connection() as conn:
+                recover_acquisition_checks(self.service, conn)
         events: list[WorkerEvent] = list(self._recover_dead_claimed())
         budget = max(1, int(limit))
         seen: set[str] = set()

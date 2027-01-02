@@ -499,27 +499,125 @@ def all_tags(conn: sqlite3.Connection) -> tuple[TagCount, ...]:
 # 逐字重复：不做任何插值/拼接，Mimosa 闸门纪律）
 # ---------------------------------------------------------------------------
 
-# Rank once. A correlated existence check against documents for every candidate
-# previously scanned the same unindexed paragraph table thousands of times.
-_LIST_SQL = (
-    """
-WITH ranked AS (
-  SELECT capture_id, resource_id, captured_at, coverage_mode, missing,
-         COUNT(*) OVER (PARTITION BY resource_id) AS capture_count,
-         ROW_NUMBER() OVER (
-             PARTITION BY resource_id
-             ORDER BY capture_id IN (
-                 SELECT capture_id FROM documents WHERE TRIM(text) <> ''
-             ) DESC, captured_at DESC, capture_id DESC
-         ) AS position
-  FROM captures
-), annotations AS (
-  SELECT resource_id,
-         COUNT(*) FILTER (WHERE kind='note') AS note_count,
-         COUNT(*) FILTER (WHERE kind='tag') AS tag_count,
-         GROUP_CONCAT(body, CHAR(31)) FILTER (WHERE kind='tag') AS tags_joined
-  FROM user_notes WHERE kind IN ('note','tag')
-  GROUP BY resource_id
+# Two-phase pagination: first select ONLY the page's resource_ids from
+# resources LEFT JOIN resource_user_state (using indexed MAX(captured_at) for
+# captured sort), then enrich ONLY those <= page_size rows with captures,
+# documents, user_notes, and summary artifacts.
+# All SQL fragments are static literals (no user-input interpolation);
+# per-sort queries avoid per-row CASE dispatch and temp materialization.
+_FILTERED_FROM_WHERE = """
+FROM resources r
+LEFT JOIN resource_user_state us ON us.resource_id = r.resource_id
+WHERE (r.content_type = :content_type OR :content_type IS NULL)
+  AND (r.platform = :platform OR :platform IS NULL)
+  AND (:tag IS NULL OR r.resource_id IN (
+       SELECT nf.resource_id FROM user_notes nf WHERE nf.kind = 'tag' AND nf.body = :tag))
+  AND (COALESCE(us.read_status, 'unread') = :read_status OR :read_status IS NULL)
+  AND (:pinned_only = 0 OR us.pinned = 1)
+  AND (:topic_id IS NULL OR EXISTS (
+       SELECT 1 FROM topic_members tm
+       WHERE tm.resource_id = r.resource_id AND tm.topic_id = :topic_id))
+  AND (:resource_ids IS NULL OR r.resource_id IN (
+       SELECT value FROM json_each(:resource_ids)))
+  AND ((us.removed_at IS NULL AND :removed_only = 0)
+       OR (us.removed_at IS NOT NULL AND :include_removed <> 0))
+  AND __VISIBLE_WHERE__
+"""
+
+_UNFILTERED_FROM_WHERE = """
+FROM resources r
+LEFT JOIN resource_user_state us ON us.resource_id = r.resource_id
+WHERE us.removed_at IS NULL
+  AND __VISIBLE_WHERE__
+"""
+
+_ORDER_BY_SORT: dict[str, str] = {
+    "created_desc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, r.created_at DESC, r.resource_id"
+    ),
+    "created_asc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, r.created_at ASC, r.resource_id"
+    ),
+    "title_desc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, "
+        "COALESCE(us.title_override, r.title) DESC, r.resource_id"
+    ),
+    "title_asc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, "
+        "COALESCE(us.title_override, r.title) ASC NULLS LAST, r.resource_id"
+    ),
+    "captured_desc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, "
+        "(SELECT MAX(c.captured_at) FROM captures c WHERE c.resource_id = r.resource_id) DESC, "
+        "r.resource_id"
+    ),
+    "captured_asc": (
+        "ORDER BY COALESCE(us.pinned, 0) DESC, "
+        "(SELECT MAX(c.captured_at) FROM captures c WHERE c.resource_id = r.resource_id) "
+        "ASC NULLS LAST, r.resource_id"
+    ),
+}
+
+_PAGE_SQL_BY_SORT: dict[str, str] = {
+    key: (
+        f"SELECT r.resource_id\n{_FILTERED_FROM_WHERE}\n"
+        f"{order_clause}\nLIMIT :limit OFFSET :offset"
+    )
+    for key, order_clause in _ORDER_BY_SORT.items()
+}
+
+_PAGE_UNFILTERED_SQL_BY_SORT: dict[str, str] = {
+    key: (
+        f"SELECT r.resource_id\n{_UNFILTERED_FROM_WHERE}\n"
+        f"{order_clause}\nLIMIT :limit OFFSET :offset"
+    )
+    for key, order_clause in _ORDER_BY_SORT.items()
+}
+
+_DEFAULT_FILTERS = ResourceFilters()
+
+_ENRICH_SQL = """
+WITH page(ord, resource_id) AS MATERIALIZED (
+  SELECT CAST(key AS INTEGER), value FROM json_each(:page_ids)
+),
+cap_base AS MATERIALIZED (
+  SELECT
+    c.capture_id,
+    c.resource_id,
+    c.captured_at,
+    c.coverage_mode,
+    c.missing,
+    EXISTS (
+      SELECT 1 FROM documents d
+      WHERE d.capture_id = c.capture_id AND TRIM(d.text) <> ''
+    ) AS has_body
+  FROM captures c
+  WHERE c.resource_id IN (SELECT resource_id FROM page)
+),
+ranked AS (
+  SELECT
+    capture_id,
+    resource_id,
+    captured_at,
+    coverage_mode,
+    missing,
+    COUNT(*) OVER (PARTITION BY resource_id) AS capture_count,
+    ROW_NUMBER() OVER (
+      PARTITION BY resource_id
+      ORDER BY has_body DESC, captured_at DESC, capture_id DESC
+    ) AS position
+  FROM cap_base
+),
+annotations AS (
+  SELECT
+    un.resource_id,
+    COUNT(*) FILTER (WHERE un.kind = 'note') AS note_count,
+    COUNT(*) FILTER (WHERE un.kind = 'tag') AS tag_count,
+    GROUP_CONCAT(un.body, CHAR(31)) FILTER (WHERE un.kind = 'tag') AS tags_joined
+  FROM user_notes un
+  WHERE un.resource_id IN (SELECT resource_id FROM page)
+    AND un.kind IN ('note', 'tag')
+  GROUP BY un.resource_id
 )
 SELECT
   r.resource_id AS resource_id,
@@ -542,62 +640,30 @@ SELECT
   COALESCE(a.note_count, 0) AS note_count,
   COALESCE(a.tag_count, 0) AS tag_count,
   a.tags_joined,
-  lc.capture_id IN (SELECT capture_id FROM artifacts WHERE kind = 'summary') AS has_summary
-FROM resources r
+  CASE
+    WHEN lc.capture_id IS NULL THEN 0
+    ELSE EXISTS (
+      SELECT 1 FROM artifacts art
+      WHERE art.capture_id = lc.capture_id AND art.kind = 'summary'
+    )
+  END AS has_summary
+FROM page p
+JOIN resources r ON r.resource_id = p.resource_id
 LEFT JOIN resource_user_state us ON us.resource_id = r.resource_id
 LEFT JOIN annotations a ON a.resource_id = r.resource_id
 LEFT JOIN ranked lc ON lc.resource_id = r.resource_id AND lc.position = 1
-WHERE (r.content_type = :content_type OR :content_type IS NULL)
-  AND (r.platform = :platform OR :platform IS NULL)
-  AND (:tag IS NULL OR r.resource_id IN (
-       SELECT nf.resource_id FROM user_notes nf WHERE nf.kind = 'tag' AND nf.body = :tag))
-  AND (COALESCE(us.read_status, 'unread') = :read_status OR :read_status IS NULL)
-  AND (:pinned_only = 0 OR us.pinned = 1)
-  AND (:topic_id IS NULL OR EXISTS (
-       SELECT 1 FROM topic_members tm
-       WHERE tm.resource_id = r.resource_id AND tm.topic_id = :topic_id))
-  AND (:resource_ids IS NULL OR r.resource_id IN (
-       SELECT value FROM json_each(:resource_ids)))
-  AND ((us.removed_at IS NULL AND :removed_only = 0)
-       OR (us.removed_at IS NOT NULL AND :include_removed <> 0))
-  AND __VISIBLE_WHERE__
-ORDER BY
-  COALESCE(us.pinned, 0) DESC,
-  CASE WHEN :sort = 'captured_asc' AND lc.captured_at IS NULL THEN 1 ELSE 0 END,
-  CASE WHEN :sort = 'title_asc' AND COALESCE(us.title_override, r.title) IS NULL
-       THEN 1 ELSE 0 END,
-  CASE WHEN :sort = 'created_asc' THEN r.created_at END,
-  CASE WHEN :sort = 'created_desc' THEN r.created_at END DESC,
-  CASE WHEN :sort = 'captured_asc' THEN lc.captured_at END,
-  CASE WHEN :sort = 'captured_desc' THEN lc.captured_at END DESC,
-  CASE WHEN :sort = 'title_asc' THEN COALESCE(us.title_override, r.title) END,
-  CASE WHEN :sort = 'title_desc' THEN COALESCE(us.title_override, r.title) END DESC,
-  r.resource_id
-LIMIT :limit OFFSET :offset
+ORDER BY p.ord
 """
-)
 
-_COUNT_SQL = (
-    """
-SELECT COUNT(*) AS total
-FROM resources r
-LEFT JOIN resource_user_state us ON us.resource_id = r.resource_id
-WHERE (r.content_type = :content_type OR :content_type IS NULL)
-  AND (r.platform = :platform OR :platform IS NULL)
-  AND (:tag IS NULL OR r.resource_id IN (
-       SELECT nf.resource_id FROM user_notes nf WHERE nf.kind = 'tag' AND nf.body = :tag))
-  AND (COALESCE(us.read_status, 'unread') = :read_status OR :read_status IS NULL)
-  AND (:pinned_only = 0 OR us.pinned = 1)
-  AND (:topic_id IS NULL OR EXISTS (
-       SELECT 1 FROM topic_members tm
-       WHERE tm.resource_id = r.resource_id AND tm.topic_id = :topic_id))
-  AND (:resource_ids IS NULL OR r.resource_id IN (
-       SELECT value FROM json_each(:resource_ids)))
-  AND ((us.removed_at IS NULL AND :removed_only = 0)
-       OR (us.removed_at IS NOT NULL AND :include_removed <> 0))
-  AND __VISIBLE_WHERE__
+_COUNT_SQL = f"SELECT COUNT(*) AS total\n{_FILTERED_FROM_WHERE}"
+_COUNT_UNFILTERED_SQL = """
+SELECT
+  (SELECT COUNT(*) FROM resources r WHERE __VISIBLE_WHERE__) -
+  (SELECT COUNT(*)
+   FROM resource_user_state us
+   JOIN resources r ON r.resource_id = us.resource_id
+   WHERE us.removed_at IS NOT NULL AND __VISIBLE_WHERE__) AS total
 """
-)
 
 #: 软移除项 → 检索层过滤用（主控接线：service.search/search_hybrid 调用侧
 #: 按 resource_id 后滤命中，或把本清单拼进调用方的查询条件）
@@ -677,34 +743,62 @@ def list_resources(
     if not 1 <= page_size <= MAX_PAGE_SIZE:
         msg = f"page_size 必须在 1..{MAX_PAGE_SIZE}，收到 {page_size}"
         raise ValueError(msg)
-    params = {
-        "content_type": clean.content_type,
-        "platform": clean.platform,
-        "tag": clean.tag,
-        "read_status": clean.read_status,
-        "pinned_only": int(clean.pinned_only),
-        "topic_id": clean.topic_id,
-        "resource_ids": (
-            json.dumps(list(clean.resource_ids)) if clean.resource_ids is not None else None
-        ),
-        "removed_only": 1 if clean.removed_only else 0,
-        "include_removed": 1 if (clean.include_removed or clean.removed_only) else 0,
-    }
+    sort_key = f"{sort}_{order}"
     vis = visible_where("r")
-    total = int(
-        conn.execute(_COUNT_SQL.replace("__VISIBLE_WHERE__", vis), params).fetchone()["total"]
-    )
+    unfiltered = clean == _DEFAULT_FILTERS
+    if unfiltered:
+        total = int(
+            conn.execute(_COUNT_UNFILTERED_SQL.replace("__VISIBLE_WHERE__", vis)).fetchone()[
+                "total"
+            ]
+        )
+    else:
+        params = {
+            "content_type": clean.content_type,
+            "platform": clean.platform,
+            "tag": clean.tag,
+            "read_status": clean.read_status,
+            "pinned_only": int(clean.pinned_only),
+            "topic_id": clean.topic_id,
+            "resource_ids": (
+                json.dumps(list(clean.resource_ids)) if clean.resource_ids is not None else None
+            ),
+            "removed_only": 1 if clean.removed_only else 0,
+            "include_removed": 1 if (clean.include_removed or clean.removed_only) else 0,
+        }
+        total = int(
+            conn.execute(_COUNT_SQL.replace("__VISIBLE_WHERE__", vis), params).fetchone()["total"]
+        )
+    pages = max(1, -(-total // page_size))
+    offset = (page - 1) * page_size
+    if total == 0 or offset >= total:
+        return ResourceList(
+            items=(), total=total, page=page, page_size=page_size, pages=pages
+        )
+    if unfiltered:
+        page_rows = conn.execute(
+            _PAGE_UNFILTERED_SQL_BY_SORT[sort_key].replace("__VISIBLE_WHERE__", vis),
+            {"limit": page_size, "offset": offset},
+        ).fetchall()
+    else:
+        page_rows = conn.execute(
+            _PAGE_SQL_BY_SORT[sort_key].replace("__VISIBLE_WHERE__", vis),
+            {
+                **params,
+                "limit": page_size,
+                "offset": offset,
+            },
+        ).fetchall()
+    if not page_rows:
+        return ResourceList(
+            items=(), total=total, page=page, page_size=page_size, pages=pages
+        )
+    page_ids = [str(row[0]) for row in page_rows]
     rows = conn.execute(
-        _LIST_SQL.replace("__VISIBLE_WHERE__", vis),
-        {
-            **params,
-            "sort": f"{sort}_{order}",
-            "limit": page_size,
-            "offset": (page - 1) * page_size,
-        },
+        _ENRICH_SQL,
+        {"page_ids": json.dumps(page_ids, separators=(",", ":"))},
     ).fetchall()
     items = tuple(_card(row) for row in rows)
-    pages = max(1, -(-total // page_size))
     return ResourceList(
         items=items, total=total, page=page, page_size=page_size, pages=pages
     )

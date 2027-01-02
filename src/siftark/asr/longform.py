@@ -158,6 +158,8 @@ def transcribe_long(
     progress_cb: Callable[[int, int, tuple[float, float]], None] | None = None,
     preflight_check: Callable[[], None] | None = None,
     work_dir: Path | None = None,
+    audio_sha256: str | None = None,
+    duration_s: float | None = None,
 ) -> LongformOutcome:
     """长音频转写（分段 → 逐段 → 合并 → 缓存）。
 
@@ -165,13 +167,15 @@ def transcribe_long(
     :param model_hint: provider 不暴露模型 ID 时的缓存键成分；
         provider 与 hint 都没有 → 'unknown-model'（自成一类，不冒充）。
     :param progress_cb: 每段处理前回调 ``(段号, 总段数, (start, end))``。
+    :param audio_sha256: 可选预计算音频 SHA-256（避免对大 WAV 重复哈希）。
+    :param duration_s: 可选预探测音频时长（秒，避免重复调用 ffprobe）。
     :raises SegmentationError: probe_duration 失败（连真实时长都拿不到，
         分段无从谈起——这是工具链故障，不是段失败，交调用方映射任务状态）。
 
     权限：调用方须在 ``permission_scope(asr 已批准)`` 内调用（本函数不
     重复挂装饰器，闸门在 provider.transcribe 上）。
     """
-    audio_sha = sha256_file(audio_path)
+    audio_sha = audio_sha256 if audio_sha256 is not None else sha256_file(audio_path)
     model_id = _resolve_model_id(provider, model_hint)
     params: dict[str, object] = {
         "language": language,
@@ -211,13 +215,17 @@ def transcribe_long(
         )
 
     # ------------------------------------------------------------- 分段
-    duration_s = probe_duration(audio_path)
+    resolved_duration_s = (
+        float(duration_s)
+        if duration_s is not None and float(duration_s) > 0
+        else probe_duration(audio_path)
+    )
     try:
         pauses = detect_pauses(
             audio_path,
             noise_db=noise_db,
             min_pause_s=min_pause_s,
-            duration_s=duration_s,
+            duration_s=resolved_duration_s,
             max_seg_s=max_seg_s,
         )
         pause_detection = "ok"
@@ -226,7 +234,7 @@ def transcribe_long(
         # 退化事实进 merge_meta（缓存命中时调用方仍可看到）。
         pauses = ()
         pause_detection = "fallback_hard_cut"
-    spans = plan_segments(duration_s, pauses, max_seg_s=max_seg_s, overlap_s=overlap_s)
+    spans = plan_segments(resolved_duration_s, pauses, max_seg_s=max_seg_s, overlap_s=overlap_s)
 
     # ------------------------------------------------------------- 逐段转写
     collected: list[tuple[tuple[float, float], TranscriptResult]] = []
@@ -256,7 +264,7 @@ def transcribe_long(
                     if (
                         len(spans) == 1
                         and start == 0.0
-                        and abs(end - duration_s) < 1e-6
+                        and abs(end - resolved_duration_s) < 1e-6
                         and audio_path.suffix.lower() == ".wav"
                     ):
                         target_audio = audio_path
@@ -319,7 +327,7 @@ def transcribe_long(
                 "audio_sha256": audio_sha,
                 "params": dict(params),
                 "pause_detection": pause_detection,
-                "duration_s": duration_s,
+                "duration_s": resolved_duration_s,
             },
         )
     return LongformOutcome(

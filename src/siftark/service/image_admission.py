@@ -24,9 +24,11 @@
 
 from __future__ import annotations
 
+import json
 import os.path
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +38,10 @@ from siftark.service.capture_select import resolve_artifact_path
 
 __all__ = [
     "DISPLAY_IMAGE_SUFFIXES",
+    "AdmittedImage",
     "ImageAdmissionError",
     "admit_displayable_image",
+    "batch_capture_display_images",
     "capture_display_images",
 ]
 
@@ -222,7 +226,14 @@ def safe_registered_artifact_path(
     return lexical
 
 
-def _allowed_subtree_bases(root: Path, resource_id: str, capture_id: str) -> list[Path]:
+def _allowed_subtree_bases(
+    root: Path,
+    resource_id: str,
+    capture_id: str,
+    *,
+    root_assets_base: Path | None = None,
+    root_assets_checked: bool = False,
+) -> list[Path]:
     """许可子树（**字面路径**，不跟随软链）；任一期望子树含软链组件 → 不可用。
 
     REV01：许可根 resolve 后必须仍在库根内（整目录软链指向库外时原串引用
@@ -233,43 +244,52 @@ def _allowed_subtree_bases(root: Path, resource_id: str, capture_id: str) -> lis
     期望子树自身及其全部组件为真实目录，许可根取字面路径。拒绝发生在任何
     目标内容读取之前（本函数与 candidate 判定都不读图片字节）。
     """
-    expected = (
-        root / "objects" / resource_id / "captures" / capture_id / "assets",
-        root / "assets",
-    )
     allowed: list[Path] = []
-    for base in expected:
+    cap_assets = root / "objects" / resource_id / "captures" / capture_id / "assets"
+    try:
+        reject_symlinked_ancestors(root, cap_assets)
+    except UnsafePathError:
+        pass
+    else:
+        if cap_assets.is_dir():
+            allowed.append(cap_assets)
+
+    if root_assets_checked:
+        if root_assets_base is not None:
+            allowed.append(root_assets_base)
+    else:
+        root_assets = root / "assets"
         try:
-            reject_symlinked_ancestors(root, base)
+            reject_symlinked_ancestors(root, root_assets)
         except UnsafePathError:
-            continue
-        if base.is_dir():
-            allowed.append(base)
+            pass
+        else:
+            if root_assets.is_dir():
+                allowed.append(root_assets)
     return allowed
 
 
-def _source_ref_entries(
-    conn: sqlite3.Connection,
+def _validated_root_assets_base(root: Path) -> Path | None:
+    root_assets = root / "assets"
+    try:
+        reject_symlinked_ancestors(root, root_assets)
+    except UnsafePathError:
+        return None
+    return root_assets if root_assets.is_dir() else None
+
+
+def _source_ref_entries_from_paths(
     root: Path,
     resource_id: str,
-    capture_id: str,
+    source_paths: Sequence[str],
+    allowed_bases: Sequence[Path],
 ) -> list[tuple[str, Path]]:
-    """该 capture 已登记 source_text 引用的全部本地图片 (ref 原串, 绝对路径)。
-
-    只收解析后落在许可子树（库根 assets/ 或本 capture 的现代 assets 子树）
-    的引用；外链/内联/绝对路径/许可子树外引用一律跳过。R1-01：候选路径按
-    **词法规范化**解析（normpath 不跟随软链）且 root→文件全部组件不得为
-    软链（:func:`reject_symlinked_ancestors`，含最终文件自身）——库内软链
-    把 legacy 引用重定向到另一 resource/capture 的图片在**读取其字节前**
-    拒绝。原文按字节上限有限读取（超限截断处的半个多字节字符由
-    errors="replace" 如实替换，不视为失败）。
-    """
-    allowed_bases = _allowed_subtree_bases(root, resource_id, capture_id)
-    source_sql = "SELECT path FROM artifacts WHERE capture_id = ? AND kind = 'source_text' ORDER BY created_at, artifact_id"  # noqa: E501
+    if not allowed_bases or not source_paths:
+        return []
     out: list[tuple[str, Path]] = []
-    for row in conn.execute(source_sql, (capture_id,)).fetchall():
+    for rel_path in source_paths:
         try:
-            base = resolve_artifact_path(root, resource_id, row["path"])
+            base = resolve_artifact_path(root, resource_id, rel_path)
         except ValueError:
             continue
         try:
@@ -294,12 +314,196 @@ def _source_ref_entries(
     return out
 
 
+def _source_ref_entries(
+    conn: sqlite3.Connection,
+    root: Path,
+    resource_id: str,
+    capture_id: str,
+) -> list[tuple[str, Path]]:
+    """该 capture 已登记 source_text 引用的全部本地图片 (ref 原串, 绝对路径)。
+
+    只收解析后落在许可子树（库根 assets/ 或本 capture 的现代 assets 子树）
+    的引用；外链/内联/绝对路径/许可子树外引用一律跳过。R1-01：候选路径按
+    **词法规范化**解析（normpath 不跟随软链）且 root→文件全部组件不得为
+    软链（:func:`reject_symlinked_ancestors`，含最终文件自身）——库内软链
+    把 legacy 引用重定向到另一 resource/capture 的图片在**读取其字节前**
+    拒绝。原文按字节上限有限读取（超限截断处的半个多字节字符由
+    errors="replace" 如实替换，不视为失败）。
+    """
+    allowed_bases = _allowed_subtree_bases(root, resource_id, capture_id)
+    if not allowed_bases:
+        return []
+    source_sql = "SELECT path FROM artifacts WHERE capture_id = ? AND kind = 'source_text' ORDER BY created_at, artifact_id"  # noqa: E501
+    source_paths = [row["path"] for row in conn.execute(source_sql, (capture_id,)).fetchall()]
+    return _source_ref_entries_from_paths(root, resource_id, source_paths, allowed_bases)
+
+
 def _within(path: Path, base: Path) -> bool:
     try:
         path.relative_to(base)
         return True
     except ValueError:
         return False
+
+
+def _admit_registered_candidate(
+    root: Path,
+    resource_id: str,
+    capture_id: str,
+    rel_path: str,
+    kind: str,
+) -> AdmittedImage | None:
+    if kind not in _REGISTERED_KINDS:
+        return None
+    suffix = Path(rel_path).suffix.lower()
+    if suffix not in _SERVABLE_SUFFIXES:
+        return None
+    lexical = _registered_lexical_path(root, resource_id, capture_id, rel_path)
+    if lexical is None:
+        return None
+    try:
+        reject_symlinked_ancestors(root, lexical)
+    except UnsafePathError:
+        return None
+    return AdmittedImage(rel_path, lexical, "registered", kind, suffix == ".svg")
+
+
+def _admit_capture_from_rows(
+    root: Path,
+    resource_id: str,
+    capture_id: str,
+    image_rows: Sequence[tuple[str, str]],
+    source_paths: Sequence[str],
+    *,
+    include_screenshots: bool,
+    limit: int,
+    root_assets_base: Path | None,
+    root_assets_checked: bool,
+) -> list[AdmittedImage]:
+    out: list[AdmittedImage] = []
+    seen_abs: set[Path] = set()
+    first_kind_by_path: dict[str, str] = {}
+    for rel, kind in image_rows:
+        if rel not in first_kind_by_path:
+            first_kind_by_path[rel] = kind
+        if kind == "screenshot" and not include_screenshots:
+            continue
+        if len(out) >= limit:
+            return out
+        admitted = _admit_registered_candidate(
+            root, resource_id, capture_id, rel, first_kind_by_path[rel]
+        )
+        if admitted is None or admitted.abs_path in seen_abs:
+            continue
+        seen_abs.add(admitted.abs_path)
+        out.append(admitted)
+
+    if len(out) >= limit or not source_paths:
+        return out
+
+    allowed_bases = _allowed_subtree_bases(
+        root,
+        resource_id,
+        capture_id,
+        root_assets_base=root_assets_base,
+        root_assets_checked=root_assets_checked,
+    )
+    if not allowed_bases:
+        return out
+
+    for ref, cand_abs in _source_ref_entries_from_paths(
+        root, resource_id, source_paths, allowed_bases
+    ):
+        if len(out) >= limit:
+            break
+        try:
+            rel = cand_abs.relative_to(root).as_posix()
+        except ValueError:  # 防御：_source_ref_entries_from_paths 已限根内子树
+            rel = ref
+        suffix = Path(rel).suffix.lower()
+        if suffix not in _SERVABLE_SUFFIXES:
+            continue
+        reg_kind = first_kind_by_path.get(rel)
+        if reg_kind is not None:
+            admitted = _admit_registered_candidate(root, resource_id, capture_id, rel, reg_kind)
+            if admitted is None:
+                continue
+        else:
+            admitted = AdmittedImage(
+                rel, cand_abs, "source_text_ref", "source_ref", suffix == ".svg"
+            )
+        if admitted.abs_path in seen_abs:
+            continue
+        seen_abs.add(admitted.abs_path)
+        out.append(admitted)
+    return out
+
+
+_BATCH_DISPLAY_SQL = """
+SELECT c.capture_id, c.resource_id, a.path, a.kind
+FROM captures c
+LEFT JOIN artifacts a
+  ON a.capture_id = c.capture_id
+ AND a.kind IN ('image', 'screenshot', 'video_cover', 'source_text')
+WHERE c.capture_id IN (SELECT value FROM json_each(?))
+ORDER BY a.created_at, a.artifact_id
+"""
+
+
+def batch_capture_display_images(
+    conn: sqlite3.Connection,
+    library_root: str | Path,
+    capture_ids: Sequence[str],
+    *,
+    include_screenshots: bool = True,
+    limit: int = 24,
+) -> dict[str, list[AdmittedImage]]:
+    """Batch-list admitted display images for multiple captures in 1 SQL query.
+
+    Avoids per-capture N+1 queries and O(K^2) ``source-text.md`` re-reads while
+    enforcing the exact same lexical/symlink admission rules as
+    :func:`capture_display_images`.
+    """
+    unique_ids = list(dict.fromkeys(cid for cid in capture_ids if cid))
+    result: dict[str, list[AdmittedImage]] = {cid: [] for cid in unique_ids}
+    if not unique_ids or limit <= 0:
+        return result
+
+    root = Path(library_root).resolve()
+    root_assets_base = _validated_root_assets_base(root)
+    rows = conn.execute(
+        _BATCH_DISPLAY_SQL,
+        (json.dumps(unique_ids, separators=(",", ":")),),
+    ).fetchall()
+
+    cap_resource: dict[str, str] = {}
+    image_rows_by_cid: dict[str, list[tuple[str, str]]] = {}
+    source_paths_by_cid: dict[str, list[str]] = {}
+    for row in rows:
+        cid = str(row["capture_id"])
+        cap_resource[cid] = str(row["resource_id"])
+        path = row["path"]
+        kind = row["kind"]
+        if path is None or kind is None:
+            continue
+        if kind == "source_text":
+            source_paths_by_cid.setdefault(cid, []).append(str(path))
+        else:
+            image_rows_by_cid.setdefault(cid, []).append((str(path), str(kind)))
+
+    for cid, rid in cap_resource.items():
+        result[cid] = _admit_capture_from_rows(
+            root,
+            rid,
+            cid,
+            image_rows_by_cid.get(cid, ()),
+            source_paths_by_cid.get(cid, ()),
+            include_screenshots=include_screenshots,
+            limit=limit,
+            root_assets_base=root_assets_base,
+            root_assets_checked=True,
+        )
+    return result
 
 
 def capture_display_images(
@@ -318,33 +522,37 @@ def capture_display_images(
     以 ``include_screenshots=False`` 调用（视频过程截图不作为「已收藏图片」，
     但 legacy 引用图仍算——它们是被正文明确引用的收藏内容）。
     """
+    if limit <= 0:
+        return []
+    belongs = conn.execute(
+        "SELECT 1 FROM captures WHERE capture_id = ? AND resource_id = ?",
+        (capture_id, resource_id),
+    ).fetchone()
+    if belongs is None:
+        return []
     root = Path(library_root).resolve()
-    list_sql = "SELECT path, kind FROM artifacts WHERE capture_id = ? AND kind IN ('image', 'screenshot', 'video_cover') ORDER BY created_at, artifact_id"  # noqa: E501
-    rows = conn.execute(list_sql, (capture_id,)).fetchall()
-    candidates: list[tuple[str, str]] = []  # (rel_path, kind 粗标)
-    for row in rows:
-        if row["kind"] == "screenshot" and not include_screenshots:
-            continue
-        candidates.append((row["path"], row["kind"]))
-    # legacy 引用图与 screenshot 开关无关（正文明确引用即收藏内容）。
-    # 列表统一输出规范化库根相对路径（不带 ../），URL 干净且直接可从
-    # 库根坐标解析；阅读端点仍接受原文里的 ../ 原始形态（逐字引用匹配）。
-    for ref, cand_abs in _source_ref_entries(conn, root, resource_id, capture_id):
-        try:
-            candidates.append((cand_abs.relative_to(root).as_posix(), "source_ref"))
-        except ValueError:  # 防御：_source_ref_entries 已限根内子树
-            candidates.append((ref, "source_ref"))
-    out: list[AdmittedImage] = []
-    seen_abs: set[Path] = set()
-    for rel, _kind in candidates:
-        if len(out) >= limit:
-            break
-        try:
-            admitted = admit_displayable_image(conn, root, resource_id, capture_id, rel)
-        except ImageAdmissionError:
-            continue
-        if admitted.abs_path in seen_abs:
-            continue
-        seen_abs.add(admitted.abs_path)
-        out.append(admitted)
-    return out
+    list_sql = (
+        "SELECT path, kind FROM artifacts "
+        "WHERE capture_id = ? AND kind IN ('image', 'screenshot', 'video_cover', 'source_text') "
+        "ORDER BY created_at, artifact_id"
+    )
+    image_rows: list[tuple[str, str]] = []
+    source_paths: list[str] = []
+    for row in conn.execute(list_sql, (capture_id,)).fetchall():
+        kind = str(row["kind"])
+        path = str(row["path"])
+        if kind == "source_text":
+            source_paths.append(path)
+        else:
+            image_rows.append((path, kind))
+    return _admit_capture_from_rows(
+        root,
+        resource_id,
+        capture_id,
+        image_rows,
+        source_paths,
+        include_screenshots=include_screenshots,
+        limit=limit,
+        root_assets_base=None,
+        root_assets_checked=False,
+    )

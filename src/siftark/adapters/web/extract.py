@@ -49,6 +49,7 @@ _EMBED_TAGS = ("iframe", "video", "embed", "object", "audio")
 
 #: code/pre 类名里的语言标记（围栏代码块语言）
 _LANG_CLASS_RE = re.compile(r"(?:^|\s)(?:language|lang)-([\w+#.-]+)", re.IGNORECASE)
+_VALID_LANG_RE = re.compile(r"^[\w+#.-]+$")
 
 #: content_md 里已生成的嵌入媒体占位注释（回补扫描去重用）
 _EMBEDDED_MD_RE = re.compile(r"<!-- embedded media: (\S+) -->")
@@ -203,12 +204,18 @@ def _inline(el: HtmlElement, base_url: str, *, in_li: bool = False) -> str:
             pass
         elif tag in ("strong", "b"):
             inner = _inline(child, base_url)
-            if inner.strip():
-                parts.append(f"**{inner}**")
+            core = inner.strip()
+            if core:
+                lead = inner[: len(inner) - len(inner.lstrip())]
+                trail = inner[len(inner.rstrip()) :]
+                parts.append(f"{lead}**{core}**{trail}")
         elif tag in ("em", "i"):
             inner = _inline(child, base_url)
-            if inner.strip():
-                parts.append(f"*{inner}*")
+            core = inner.strip()
+            if core:
+                lead = inner[: len(inner) - len(inner.lstrip())]
+                trail = inner[len(inner.rstrip()) :]
+                parts.append(f"{lead}*{core}*{trail}")
         elif tag == "code":
             code_text = child.text_content()
             if code_text.strip():
@@ -270,35 +277,65 @@ def _backtick_fence(content: str, *, min_len: int) -> str:
 
 
 def _extract_pre_text(el: HtmlElement) -> str:
-    """Collect text inside ``<pre>``, turning ``<br>`` elements into newlines."""
+    """Collect text inside ``<pre>``, turning ``<br>`` and sibling ``<code>`` into newlines."""
     parts: list[str] = []
     if el.text:
         parts.append(el.text)
+    prev_was_code = False
+    prev_code_ended_nl = False
     for child in el:
         if not isinstance(child.tag, str):
+            if child.tail:
+                parts.append(child.tail)
+                if prev_was_code and "\n" in child.tail:
+                    prev_code_ended_nl = True
             continue
         tag = child.tag.lower()
         if tag in _INLINE_SKIP_TAGS:
-            pass
+            if child.tail:
+                parts.append(child.tail)
+                if prev_was_code and "\n" in child.tail:
+                    prev_code_ended_nl = True
+            continue
+        if tag == "code":
+            if prev_was_code and not prev_code_ended_nl:
+                parts.append("\n")
+            code_text = _extract_pre_text(child)
+            parts.append(code_text)
+            prev_was_code = True
+            prev_code_ended_nl = code_text.endswith("\n")
         elif tag == "br":
             parts.append("\n")
+            prev_was_code = False
+            prev_code_ended_nl = False
         else:
             parts.append(_extract_pre_text(child))
+            prev_was_code = False
+            prev_code_ended_nl = False
         if child.tail:
             parts.append(child.tail)
+            if prev_was_code and "\n" in child.tail:
+                prev_code_ended_nl = True
     return "".join(parts)
 
 
-def _fenced_code(el: HtmlElement) -> str:
-    lang = ""
+def _code_language(el: HtmlElement) -> str:
     for node in [el, *el.iter("code")]:
+        for attr in ("data-lang", "data-language"):
+            raw = (node.get(attr) or "").strip()
+            if raw:
+                token = raw.split()[0]
+                if _VALID_LANG_RE.fullmatch(token):
+                    return token
         for cls in (node.get("class") or "").split():
             match = _LANG_CLASS_RE.search(cls)
             if match:
-                lang = match.group(1)
-                break
-        if lang:
-            break
+                return match.group(1)
+    return ""
+
+
+def _fenced_code(el: HtmlElement) -> str:
+    lang = _code_language(el)
     code = _extract_pre_text(el).rstrip("\n")
     fence = _backtick_fence(code, min_len=3)
     return f"{fence}{lang}\n{code}\n{fence}"
@@ -407,9 +444,11 @@ def _list(el: HtmlElement, base_url: str, *, ordered: bool, depth: int = 0) -> s
     for li in el:
         if not (isinstance(li.tag, str) and li.tag.lower() == "li"):
             continue
+        head, extras = _render_li_parts(li, base_url, depth=depth)
+        if not head and not extras:
+            continue
         index += 1
         marker = f"{index}. " if ordered else "- "
-        head, extras = _render_li_parts(li, base_url, depth=depth)
         lines.append(f"{indent}{marker}{head}".rstrip())
         for extra in extras:
             if extra.startswith(cont_indent) or extra.startswith(f"{cont_indent}- "):

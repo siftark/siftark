@@ -77,9 +77,9 @@ WHERE a.capture_id = ?
 ORDER BY CASE a.kind WHEN 'source_text' THEN 0 ELSE 1 END, a.created_at, a.artifact_id
 """
 
-#: 资源的 capture 候选（倒序=最新在前；adapter/coverage_mode 供视频分层）
+#: 资源的 capture 候选（倒序=最新在前；adapter/coverage_mode/access_state 供视频分层）
 _CAPTURES_SQL = """
-SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode,
+SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode, c.access_state,
        r.content_type, r.platform
 FROM captures c
 JOIN resources r ON r.resource_id = c.resource_id
@@ -89,14 +89,14 @@ ORDER BY c.captured_at DESC, c.capture_id DESC
 
 #: 显式归属校验
 _BELONGS_SQL = """
-SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode,
+SELECT c.capture_id, c.resource_id, c.adapter, c.coverage_mode, c.access_state,
        r.content_type, r.platform
 FROM captures c
 JOIN resources r ON r.resource_id = c.resource_id
 WHERE c.capture_id = ? AND c.resource_id = ?
 """
 
-_LEGACY_BROWSER_ADAPTERS = frozenset({"browser_page", "browser_clip"})
+_LEGACY_BROWSER_ADAPTERS = frozenset({"browser_page", "browser_clip", "social_bookmark"})
 _TRANSCRIPT_ARTIFACT_SQL = """
 SELECT a.kind, a.path FROM artifacts a
 WHERE a.capture_id = ?
@@ -217,16 +217,23 @@ def _choose(
 
     for row in rows:  # Newest first within each rank.
         rid, cid = row["resource_id"], row["capture_id"]
-        adapter = str(row["adapter"] or "") if "adapter" in row.keys() else ""  # noqa: SIM118
+        keys = row.keys()
+        adapter = str(row["adapter"] or "") if "adapter" in keys else ""
+        coverage_mode = str(row["coverage_mode"] or "") if "coverage_mode" in keys else ""
+        access_state = str(row["access_state"] or "") if "access_state" in keys else ""
         if _is_video_row(row, video_platforms):
-            is_legacy = adapter in _LEGACY_BROWSER_ADAPTERS
+            is_legacy = (
+                adapter in _LEGACY_BROWSER_ADAPTERS
+                or adapter.endswith("_bookmark")
+                or (coverage_mode == "metadata_only" and access_state == "client_required")
+            )
             # S3: Real subtitle/ASR transcript evidence always outranks metadata_only
             # regardless of adapter. Rank:
             # 1=standard video + spans OR verified subtitle/ASR transcript spans,
             # 2=verified transcript artifact,
             # 3=standard video metadata_only (incl. cover-only),
             # 4=legacy browser text/selection (non-transcript),
-            # 5=legacy browser link stub.
+            # 5=legacy browser / social bookmark link stub.
             best_rank = selected_rank.get(rid, 99)
             if best_rank == 1:
                 continue

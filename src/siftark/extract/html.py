@@ -54,6 +54,7 @@ __all__ = ["extract_blocks", "extract_document", "extract_content_html"]
 
 #: code/pre 类名里的语言标记（与 adapters/web/extract.py 同规则）
 _LANG_CLASS_RE = re.compile(r"(?:^|\s)(?:language|lang)-([\w+#.-]+)", re.IGNORECASE)
+_VALID_LANG_RE = re.compile(r"^[\w+#.-]+$")
 
 _HEADINGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 
@@ -218,8 +219,51 @@ def _walk_paragraph(
         _emit(ctx, text, "quote" if quote else "paragraph")
 
 
+def _extract_pre_text(el: HtmlElement) -> str:
+    """Collect text inside ``<pre>``, turning ``<br>`` and sibling ``<code>`` into newlines."""
+    parts: list[str] = []
+    if el.text:
+        parts.append(el.text)
+    prev_was_code = False
+    prev_code_ended_nl = False
+    for child in el:
+        if not isinstance(child.tag, str):
+            if child.tail:
+                parts.append(child.tail)
+                if prev_was_code and "\n" in child.tail:
+                    prev_code_ended_nl = True
+            continue
+        tag = child.tag.lower()
+        if tag in _NOISE_TAGS:
+            if child.tail:
+                parts.append(child.tail)
+                if prev_was_code and "\n" in child.tail:
+                    prev_code_ended_nl = True
+            continue
+        if tag == "code":
+            if prev_was_code and not prev_code_ended_nl:
+                parts.append("\n")
+            code_text = _extract_pre_text(child)
+            parts.append(code_text)
+            prev_was_code = True
+            prev_code_ended_nl = code_text.endswith("\n")
+        elif tag == "br":
+            parts.append("\n")
+            prev_was_code = False
+            prev_code_ended_nl = False
+        else:
+            parts.append(_extract_pre_text(child))
+            prev_was_code = False
+            prev_code_ended_nl = False
+        if child.tail:
+            parts.append(child.tail)
+            if prev_was_code and "\n" in child.tail:
+                prev_code_ended_nl = True
+    return "".join(parts)
+
+
 def _walk_code(el: HtmlElement, ctx: _WalkContext, *, recovered: bool) -> bool:
-    text = (el.text_content() or "").strip("\n")
+    text = _extract_pre_text(el).strip("\n")
     if not text.strip():
         return False
     sig = _signature("code", el)
@@ -227,6 +271,15 @@ def _walk_code(el: HtmlElement, ctx: _WalkContext, *, recovered: bool) -> bool:
         return False
     language = None
     for node in [el, *el.iter("code")]:
+        for attr in ("data-lang", "data-language"):
+            raw = (node.get(attr) or "").strip()
+            if raw:
+                token = raw.split()[0]
+                if _VALID_LANG_RE.fullmatch(token):
+                    language = token
+                    break
+        if language:
+            break
         for cls in (node.get("class") or "").split():
             match = _LANG_CLASS_RE.search(cls)
             if match:

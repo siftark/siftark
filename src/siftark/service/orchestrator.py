@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -12,26 +13,16 @@ import threading
 import urllib.parse
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from siftark.adapters.capture import CaptureOutcome
-from siftark.adapters.web import capture_web_page
-from siftark.adapters.youtube import (
-    PLAYLIST_NEEDS_VIDEO_ACTION,
-    UNAVAILABLE_NOTES,
-    capture_youtube_video,
-)
-from siftark.adapters.youtube.runner import YtDlpRunner as YoutubeRunner
-from siftark.asr import DeepReadOutcome, OmlxAsrProvider, run_deep_read
-from siftark.asr.provider import AsrProvider
 from siftark.catalog import connect as catalog_connect
 from siftark.catalog import init_db
+from siftark.catalog.indexes import ensure_perf_indexes
 from siftark.contracts import SaveIntent
 from siftark.identity import is_file_link_url
 from siftark.identity import parse as parse_identity
@@ -57,7 +48,6 @@ from siftark.policy import (
     permission_scope,
 )
 from siftark.qa import AskOutcome, ask_library
-from siftark.search.embeddings import EmbeddingProvider
 from siftark.search.keyword import (
     MAX_HITS_PER_RESOURCE,
     MAX_TOTAL_HITS,
@@ -65,15 +55,12 @@ from siftark.search.keyword import (
 )
 from siftark.search.scope import SearchScope
 from siftark.service.actions import ActionResult, ActionStatus
-from siftark.service.actions import refetch as actions_refetch
 from siftark.service.actions import (
     regenerate_summary as actions_regenerate,
 )
-from siftark.service.actions import retry as actions_retry
 from siftark.service.backup import DEFAULT_DRAIN_TIMEOUT_SECONDS, WriteCoordinator
 from siftark.service.config import LibraryConfig
 from siftark.service.library import init_library
-from siftark.service.local_files import LocalFiles
 from siftark.service.notes import persist_capture_note
 from siftark.service.reader_nav import SpanDetail
 from siftark.service.reader_nav import span_detail as _reader_span_detail
@@ -91,8 +78,8 @@ from siftark.service.results import (
     UnknownJob,
     UnknownResource,
 )
-from siftark.service.shortlink import HttpShortLinkExpander, ShortLinkExpandError
 from siftark.service.stages import finalize_content_ready
+from siftark.service.video_metadata import canonical_source_url
 from siftark.snapshot import SnapshotError, take_snapshot
 from siftark.summarize import (
     DeepSeekLlmProvider,
@@ -102,13 +89,17 @@ from siftark.summarize import (
     default_llm_provider,
     summarize_resource,
 )
-from siftark.vision.provider import DeepSeekVisionProvider
-from siftark.vision.sample import (
-    UniformStrategy,
-    VisionSampleResult,
-    ensure_vision_job,
-    run_vision_sampling,
-)
+
+if TYPE_CHECKING:
+    import httpx
+
+    from siftark.adapters.youtube.runner import YtDlpRunner as YoutubeRunner
+    from siftark.asr import DeepReadOutcome
+    from siftark.asr.provider import AsrProvider
+    from siftark.search.embeddings import EmbeddingProvider
+    from siftark.service.local_files import LocalFiles
+    from siftark.vision.provider import DeepSeekVisionProvider
+    from siftark.vision.sample import UniformStrategy, VisionSampleResult
 
 log = logging.getLogger(__name__)
 
@@ -193,6 +184,33 @@ SEARCH_FILTER_KEYS: frozenset[str] = frozenset({"platform", "content_type"})
 # ---------------------------------------------------------------------------
 
 
+def _resolve_lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    if name == "DeepSeekVisionProvider":
+        from siftark.vision.provider import DeepSeekVisionProvider as val
+    elif name == "OmlxAsrProvider":
+        from siftark.asr import OmlxAsrProvider as val
+    elif name == "run_deep_read":
+        from siftark.asr import run_deep_read as val
+    elif name == "capture_web_page":
+        from siftark.adapters.web import capture_web_page as val
+    elif name == "capture_youtube_video":
+        from siftark.adapters.youtube import capture_youtube_video as val
+    elif name == "ensure_vision_job":
+        from siftark.vision.sample import ensure_vision_job as val
+    elif name == "run_vision_sampling":
+        from siftark.vision.sample import run_vision_sampling as val
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy(name)
+
+
 def _close_search_ro_pool(
     lock: threading.Lock, pool: list[tuple[sqlite3.Connection, tuple[int, int]]]
 ) -> None:
@@ -203,6 +221,250 @@ def _close_search_ro_pool(
     for conn in conns:
         with suppress(sqlite3.Error):
             conn.close()
+
+
+_UNSET = object()
+
+
+class _BufferedCursor:
+    """In-memory cursor snapshot returned after releasing a short read session."""
+
+    __slots__ = ("_rows", "_index", "rowcount", "lastrowid", "description")
+
+    def __init__(
+        self,
+        rows: list[Any],
+        rowcount: int,
+        lastrowid: int | None,
+        description: Any,
+    ) -> None:
+        self._rows = rows
+        self._index = 0
+        self.rowcount = rowcount
+        self.lastrowid = lastrowid
+        self.description = description
+
+    def fetchone(self) -> Any:
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchmany(self, size: int = 1) -> list[Any]:
+        if size <= 0:
+            return []
+        end = self._index + size
+        chunk = self._rows[self._index : end]
+        self._index = min(end, len(self._rows))
+        return chunk
+
+    def fetchall(self) -> list[Any]:
+        rest = self._rows[self._index :]
+        self._index = len(self._rows)
+        return rest
+
+    def __iter__(self) -> Iterator[Any]:
+        while self._index < len(self._rows):
+            row = self._rows[self._index]
+            self._index += 1
+            yield row
+
+    def close(self) -> None:
+        self._index = len(self._rows)
+
+
+class _ShortSessionConnection:
+    """Transaction-scoped sqlite3 proxy that releases WriteCoordinator between DB ops.
+
+    Standalone reads acquire ``WriteCoordinator.session_guard()`` only for the
+    duration of that query, materialize rows, and immediately exit the guard so
+    long external I/O (ffmpeg, ASR, VLM, LLM HTTP, yt-dlp) never blocks backup
+    drain windows. Transactions hold the guard only from ``BEGIN``/DML until
+    ``commit()`` / ``rollback()`` / ``close()``.
+    """
+
+    __slots__ = (
+        "_open_catalog",
+        "_write_coord",
+        "_tx_guard",
+        "_tx_conn",
+        "_row_factory",
+    )
+
+    def __init__(
+        self,
+        open_catalog: Callable[[], sqlite3.Connection],
+        write_coord: WriteCoordinator,
+    ) -> None:
+        self._open_catalog = open_catalog
+        self._write_coord = write_coord
+        self._tx_guard: Any = None
+        self._tx_conn: sqlite3.Connection | None = None
+        self._row_factory: Any = sqlite3.Row
+
+    @property
+    def row_factory(self) -> Any:
+        return self._row_factory
+
+    @row_factory.setter
+    def row_factory(self, factory: Any) -> None:
+        self._row_factory = factory
+        if self._tx_conn is not None:
+            self._tx_conn.row_factory = factory
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self._tx_conn is not None and self._tx_conn.in_transaction)
+
+    @property
+    def total_changes(self) -> int:
+        return self._tx_conn.total_changes if self._tx_conn is not None else 0
+
+    def _release_tx(self) -> None:
+        conn = self._tx_conn
+        guard = self._tx_guard
+        self._tx_conn = None
+        self._tx_guard = None
+        try:
+            if conn is not None:
+                with suppress(sqlite3.Error):
+                    conn.close()
+        finally:
+            if guard is not None:
+                guard.__exit__(None, None, None)
+
+    def execute(self, sql: str, parameters: Any = _UNSET) -> Any:
+        if self._tx_conn is not None:
+            cur = (
+                self._tx_conn.execute(sql)
+                if parameters is _UNSET
+                else self._tx_conn.execute(sql, parameters)
+            )
+            if not self._tx_conn.in_transaction:
+                rows = cur.fetchall()
+                buffered = _BufferedCursor(rows, cur.rowcount, cur.lastrowid, cur.description)
+                self._release_tx()
+                return buffered
+            return cur
+
+        guard = self._write_coord.session_guard()
+        guard.__enter__()
+        conn: sqlite3.Connection | None = None
+        keep_open = False
+        try:
+            conn = self._open_catalog()
+            if self._row_factory is not sqlite3.Row:
+                conn.row_factory = self._row_factory
+            cur = conn.execute(sql) if parameters is _UNSET else conn.execute(sql, parameters)
+            if conn.in_transaction:
+                self._tx_guard = guard
+                self._tx_conn = conn
+                keep_open = True
+                return cur
+            rows = cur.fetchall()
+            return _BufferedCursor(rows, cur.rowcount, cur.lastrowid, cur.description)
+        finally:
+            if not keep_open:
+                try:
+                    if conn is not None:
+                        with suppress(sqlite3.Error):
+                            conn.close()
+                finally:
+                    guard.__exit__(None, None, None)
+
+    def executemany(self, sql: str, seq_of_parameters: Any) -> Any:
+        if self._tx_conn is not None:
+            cur = self._tx_conn.executemany(sql, seq_of_parameters)
+            if not self._tx_conn.in_transaction:
+                rows = cur.fetchall()
+                buffered = _BufferedCursor(rows, cur.rowcount, cur.lastrowid, cur.description)
+                self._release_tx()
+                return buffered
+            return cur
+
+        guard = self._write_coord.session_guard()
+        guard.__enter__()
+        conn: sqlite3.Connection | None = None
+        keep_open = False
+        try:
+            conn = self._open_catalog()
+            if self._row_factory is not sqlite3.Row:
+                conn.row_factory = self._row_factory
+            cur = conn.executemany(sql, seq_of_parameters)
+            if conn.in_transaction:
+                self._tx_guard = guard
+                self._tx_conn = conn
+                keep_open = True
+                return cur
+            rows = cur.fetchall()
+            return _BufferedCursor(rows, cur.rowcount, cur.lastrowid, cur.description)
+        finally:
+            if not keep_open:
+                try:
+                    if conn is not None:
+                        with suppress(sqlite3.Error):
+                            conn.close()
+                finally:
+                    guard.__exit__(None, None, None)
+
+    def commit(self) -> None:
+        if self._tx_conn is None:
+            return
+        try:
+            self._tx_conn.commit()
+        finally:
+            self._release_tx()
+
+    def rollback(self) -> None:
+        if self._tx_conn is None:
+            return
+        try:
+            with suppress(sqlite3.Error):
+                self._tx_conn.rollback()
+        finally:
+            self._release_tx()
+
+    def close(self) -> None:
+        if self._tx_conn is not None:
+            try:
+                if self._tx_conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        self._tx_conn.rollback()
+            finally:
+                self._release_tx()
+
+    def __enter__(self) -> _ShortSessionConnection:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
+
+def _invoke_plugin_capture(
+    capture_fn: Callable[..., Any],
+    service: ClipService,
+    job_id: str,
+    identity: UrlIdentity,
+    *,
+    expected_owner: str | None = None,
+) -> CaptureOutcome:
+    """Invoke a platform plugin's capture hook, forwarding ``expected_owner`` when accepted."""
+    if expected_owner is not None:
+        try:
+            params = inspect.signature(capture_fn).parameters
+            accepts_owner = "expected_owner" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_owner = False
+        if accepts_owner:
+            return capture_fn(service, job_id, identity, expected_owner=expected_owner)
+    return capture_fn(service, job_id, identity)
 
 
 class ClipService:
@@ -239,7 +501,7 @@ class ClipService:
         self._write_coord = WriteCoordinator()
         self._search_ro_lock = threading.Lock()
         self._search_ro_pool: list[tuple[sqlite3.Connection, tuple[int, int]]] = []
-        self._search_ro_pool_max = 2
+        self._search_ro_pool_max = 6
         self._search_ro_finalizer = weakref.finalize(
             self, _close_search_ro_pool, self._search_ro_lock, self._search_ro_pool
         )
@@ -247,11 +509,19 @@ class ClipService:
         self.policy: Policy = load_policy(cfg.policy_path)
         self._policy_disk_sig = self._read_policy_disk_sig(cfg.policy_path)
         self.engine = PolicyEngine(self.policy)
+        with suppress(sqlite3.Error), self.catalog_connection() as conn:
+            ensure_perf_indexes(conn)
         # R2-02：启动时补发布缺失/滞后的图片资源清单（发布失败后的本地
         # 恢复入口之一；best-effort，失败不阻断构造——catalog 才是权威）
         self._repair_image_manifests()
 
     # ------------------------------------------------------------- connections
+
+    @contextmanager
+    def _short_session(self) -> Iterator[tuple[Any, JobQueue]]:
+        """Yield a transaction-scoped connection proxy that releases WriteCoordinator during I/O."""
+        with closing(_ShortSessionConnection(self._open_catalog, self._write_coord)) as conn:
+            yield conn, JobQueue(conn, self.engine)
 
     @contextmanager
     def _session(self) -> Iterator[tuple[sqlite3.Connection, JobQueue]]:
@@ -772,6 +1042,8 @@ class ClipService:
                 "（只接受 page/report/deep；分级采集意图如实校验，不静默忽略）"
             )
             raise ValueError(msg)
+        from siftark.service.shortlink import HttpShortLinkExpander, ShortLinkExpandError
+
         expander = HttpShortLinkExpander(NetworkGuard(self.policy), transport=self.transport)
         expanded_from: list[str] = []
 
@@ -813,6 +1085,11 @@ class ClipService:
                     outcome = self._run_web_capture(result.job_id, identity)
                     state, category, hint = outcome.state, outcome.error_category, None
                 elif plat == "youtube":
+                    from siftark.adapters.youtube import (
+                        PLAYLIST_NEEDS_VIDEO_ACTION,
+                        UNAVAILABLE_NOTES,
+                    )
+
                     outcome = self._run_youtube_capture(result.job_id, identity)
                     state, category = outcome.state, outcome.error_category
                     if state is JobState.NEEDS_CLIENT:
@@ -1094,9 +1371,11 @@ class ClipService:
 
     def _run_web_capture(self, job_id: str, identity: UrlIdentity) -> CaptureOutcome:
         """在默认权限快照的 permission_scope 内执行 web 抓取（P1-T7 管道）。"""
+        capture_web_page_fn = _resolve_lazy("capture_web_page")
+
         snapshot = self.engine.effective_permissions(None)
         with self._session() as (conn, queue), permission_scope(snapshot):
-            return capture_web_page(
+            return capture_web_page_fn(
                 conn,
                 queue,
                 job_id,
@@ -1108,10 +1387,12 @@ class ClipService:
 
     # ------------------------------------------------------------------ P2-G2
 
-    #: 人工导入文件上限（ego-browser 保存的页面/文本；防误传超大文件）
+    #: 人工导入文件上限（浏览器保存的页面/文本；防误传超大文件）
     IMPORT_MAX_BYTES = 20 * 1024 * 1024
 
     def _local_files(self) -> LocalFiles:
+        from siftark.service.local_files import LocalFiles
+
         return LocalFiles(self.cfg.library_root, self.engine, self._session, self.IMPORT_MAX_BYTES)
 
     def import_manual_file(
@@ -1203,18 +1484,36 @@ class ClipService:
             return
 
     def _repair_image_manifests(self) -> None:
-        """启动遍历：图片资源缺清单/滞后清单/未收尾 → 本地收敛（best-effort）。
+        """启动遍历：仅检查存在未完成 capture 任务的图片资源（best-effort）。
 
         R3-03：按**资源隔离**——一个资源的 manifest 形态损坏、路径异常、
         原件变化等预期失败只影响该资源（状态如实保留：清单不伪造、job
         不假完成），不得阻断其他资源收敛、更不得把异常抛出构造器令整个
-        服务无法启动。本模块无日志惯例：失败静默跳过（未修复状态仍可由
-        读侧懒修复与显式 retry 再次触发）。范围收敛：platform='image'。
+        服务无法启动。已完成导入的健康图片资源跳过启动磁盘读取（后续读侧
+        懒修复与显式 retry 仍随时可触发）。范围收敛：platform='image'。
         """
         self.recover_pending_browser_x()
         try:
             with self.catalog_connection() as conn:
-                rid_sql = "SELECT DISTINCT resource_id FROM resources WHERE platform='image'"
+                rid_sql = (
+                    "SELECT DISTINCT r.resource_id "
+                    "FROM resources r "
+                    "WHERE r.platform = 'image' "
+                    "  AND ("
+                    "    EXISTS ("
+                    "      SELECT 1 FROM jobs j "
+                    "      WHERE j.resource_id = r.resource_id "
+                    "        AND j.kind = 'capture' "
+                    "        AND j.state != 'completed'"
+                    "    ) "
+                    "    OR NOT EXISTS ("
+                    "      SELECT 1 FROM jobs j "
+                    "      WHERE j.resource_id = r.resource_id "
+                    "        AND j.kind = 'capture' "
+                    "        AND j.state = 'completed'"
+                    "    )"
+                    "  )"
+                )
                 rids = [r["resource_id"] for r in conn.execute(rid_sql).fetchall()]
                 for rid in rids:
                     try:
@@ -1228,8 +1527,10 @@ class ClipService:
         self, job_id: str, identity: UrlIdentity, *, expected_owner: str | None = None
     ) -> CaptureOutcome:
         """Execute YouTube subtitle/metadata capture pipeline (zero credentials)."""
-        with self._session() as (conn, queue):
-            return capture_youtube_video(
+        capture_youtube_video_fn = _resolve_lazy("capture_youtube_video")
+
+        with self._short_session() as (conn, queue):
+            return capture_youtube_video_fn(
                 conn,
                 queue,
                 job_id,
@@ -1713,21 +2014,26 @@ class ClipService:
         :raises siftark.policy.PermissionDenied: 权限快照未批 asr
         :raises siftark.jobs.IllegalTransition: 活跃 job 状态竞争变化
         """
+        omlx_asr_cls = _resolve_lazy("OmlxAsrProvider")
+        run_deep_read_fn = _resolve_lazy("run_deep_read")
+
         restore_preflight = False
         if provider is None:
-            provider = OmlxAsrProvider(
+            provider = omlx_asr_cls(
                 self.policy,
                 transport=self.transport,
                 local_only=local_only,
                 preflight_check=preflight_check,
             )
         elif (
-            isinstance(provider, OmlxAsrProvider)
+            isinstance(provider, omlx_asr_cls)
             and getattr(provider, "_preflight_check", None) is None
             and preflight_check is not None
         ):
             provider._preflight_check = preflight_check
             restore_preflight = True
+        # Short preflight session: resolve job & capture, then release WriteCoordinator
+        # BEFORE long ffmpeg/ASR I/O.
         with self._session() as (conn, queue):
             if job_id is not None:
                 job = queue.get(job_id)
@@ -1750,28 +2056,6 @@ class ClipService:
                     )
                     raise ValueError(msg)
                 job = candidates[-1]  # 最新一条待深读 job
-
-            def _temp_fetcher(
-                inner_conn: sqlite3.Connection, rid: str, work_dir: Path
-            ) -> Path | None:
-                row = inner_conn.execute(
-                    "SELECT platform FROM resources WHERE resource_id = ?", (rid,)
-                ).fetchone()
-                if row is None:
-                    return None
-                plugin = get_platform_plugin(row["platform"])
-                if plugin is None or plugin.ensure_asr_media is None:
-                    return None
-                return plugin.ensure_asr_media(
-                    inner_conn,
-                    rid,
-                    library_root=self.cfg.library_root,
-                    policy=self.policy,
-                    work_dir=work_dir,
-                    temporary=True,
-                    runner=self.bili_runner,
-                )
-
             bound_cid = job.capture_id or capture_id
             if bound_cid is None:
                 latest_cap = conn.execute(
@@ -1780,11 +2064,35 @@ class ClipService:
                     (resource_id,),
                 ).fetchone()
                 bound_cid = str(latest_cap["capture_id"]) if latest_cap is not None else None
-            try:
-                return run_deep_read(
+            target_job_id = job.job_id
+
+        def _temp_fetcher(
+            inner_conn: sqlite3.Connection, rid: str, work_dir: Path
+        ) -> Path | None:
+            row = inner_conn.execute(
+                "SELECT platform FROM resources WHERE resource_id = ?", (rid,)
+            ).fetchone()
+            if row is None:
+                return None
+            plugin = get_platform_plugin(row["platform"])
+            if plugin is None or plugin.ensure_asr_media is None:
+                return None
+            return plugin.ensure_asr_media(
+                inner_conn,
+                rid,
+                library_root=self.cfg.library_root,
+                policy=self.policy,
+                work_dir=work_dir,
+                temporary=True,
+                runner=self.bili_runner,
+            )
+
+        try:
+            with self._short_session() as (conn, queue):
+                return run_deep_read_fn(
                     conn,
                     queue,
-                    job.job_id,
+                    target_job_id,
                     library_root=self.cfg.library_root,
                     policy=self.policy,
                     provider=provider,
@@ -1808,9 +2116,9 @@ class ClipService:
                     max_duration_s=max_duration_s,
                     duration_check=duration_check,
                 )
-            finally:
-                if restore_preflight and isinstance(provider, OmlxAsrProvider):
-                    provider._preflight_check = None
+        finally:
+            if restore_preflight and isinstance(provider, omlx_asr_cls):
+                provider._preflight_check = None
 
     # ------------------------------------------------------------- vision_sample
 
@@ -1840,6 +2148,12 @@ class ClipService:
             cloud_processing（先 ``approve --scopes vision``）
         :raises siftark.jobs.IllegalTransition: 活跃视觉 job 状态竞争
         """
+        vision_provider_cls = _resolve_lazy("DeepSeekVisionProvider")
+        ensure_vision_job_fn = _resolve_lazy("ensure_vision_job")
+        run_vision_sampling_fn = _resolve_lazy("run_vision_sampling")
+
+        # Short preflight session: validate resource, ensure job, release WriteCoordinator
+        # BEFORE long ffmpeg frame extraction and VLM HTTP calls.
         with self._session() as (conn, queue):
             jobs = queue.get_by_resource(resource_id)
             if not jobs:
@@ -1848,8 +2162,8 @@ class ClipService:
                 # 资源校验之后才构造（未知资源优先如实报 UnknownResource，
                 # 而不是被 provider 构造错误抢先；policy.llm 未配时 VisionError
                 # 如实上抛——P09 纪律：绝不本地↔云端互相兜底）
-                provider = DeepSeekVisionProvider(self.policy, transport=self.transport)
-            job_id = ensure_vision_job(
+                provider = vision_provider_cls(self.policy, transport=self.transport)
+            job_id = ensure_vision_job_fn(
                 conn,
                 queue,
                 resource_id,
@@ -1865,7 +2179,9 @@ class ClipService:
                     (resource_id,),
                 ).fetchone()
                 bound_cid = str(latest_cap["capture_id"]) if latest_cap is not None else None
-            return run_vision_sampling(
+
+        with self._short_session() as (conn, queue):
+            return run_vision_sampling_fn(
                 conn,
                 queue,
                 job_id,
@@ -1990,7 +2306,9 @@ class ClipService:
             )
         else:
             snapshot_cm = nullcontext(None)
-        with snapshot_cm, self._session() as (conn, _queue):
+        # Short preflight session: verify resource + completed job + usage job ID,
+        # then release WriteCoordinator BEFORE long LLM HTTP requests.
+        with self._session() as (conn, _queue):
             row = conn.execute(
                 "SELECT 1 FROM resources WHERE resource_id = ?", (resource_id,)
             ).fetchone()
@@ -2011,9 +2329,10 @@ class ClipService:
                 "ORDER BY created_at DESC, job_id DESC LIMIT 1",
                 (resource_id,),
             ).fetchone()
-            self.bind_llm_usage(
-                provider, purpose="summary", job_id=usage_job["job_id"] if usage_job else None
-            )
+            usage_job_id = usage_job["job_id"] if usage_job else None
+
+        with snapshot_cm, self._short_session() as (conn, queue):
+            self.bind_llm_usage(provider, purpose="summary", job_id=usage_job_id)
             outcome = summarize_resource(
                 conn,
                 library_root=self.cfg.library_root,
@@ -2032,7 +2351,7 @@ class ClipService:
                 ),
                 cost_recorder=self._summarize_cost_recorder(
                     conn,
-                    _queue,
+                    queue,
                     resource_id,
                     cloud=isinstance(provider, DeepSeekLlmProvider),
                     provider=provider,
@@ -2054,7 +2373,7 @@ class ClipService:
         后 _envelope_after_execution 取 outcome.capture_id 必崩——此前
         服务级测试全部注入自定义 executor，未暴露该缺口）。"""
 
-        def executor(conn, queue, job_id, resource_id):
+        def executor(conn, queue, job_id, resource_id, *, expected_owner: str | None = None):
             row = conn.execute(
                 "SELECT platform, native_id, part_id FROM resources WHERE resource_id = ?",
                 (resource_id,),
@@ -2067,26 +2386,43 @@ class ClipService:
                 " ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
                 (resource_id,),
             ).fetchone()
-            submitted = cap["submitted_url"] if cap is not None else row["native_id"]
+            key = CanonicalIdentity(
+                platform=row["platform"],
+                native_id=row["native_id"],
+                part_id=row["part_id"],
+                extra={},
+            )
+            if cap is not None and cap["submitted_url"]:
+                submitted = str(cap["submitted_url"])
+            else:
+                submitted = canonical_source_url(str(row["native_id"]), key)
             identity = UrlIdentity(
                 submitted_url=submitted,
                 resolved_page_url=None,
-                identity=CanonicalIdentity(
-                    platform=row["platform"],
-                    native_id=row["native_id"],
-                    part_id=row["part_id"],
-                    extra={},
-                ),
+                identity=key,
             )
             platform = row["platform"]
             if platform == "web":
                 return self._run_web_capture(job_id, identity)
             if platform == "youtube":
-                return self._run_youtube_capture(job_id, identity)
+                return self._run_youtube_capture(
+                    job_id, identity, expected_owner=expected_owner
+                )
             plugin = get_platform_plugin(platform)
             if plugin is not None and plugin.capture is not None:
-                return plugin.capture(self, job_id, identity)
-            queue.transition(job_id, JobState.NEEDS_CLIENT, error_category="needs_client")
+                return _invoke_plugin_capture(
+                    plugin.capture,
+                    self,
+                    job_id,
+                    identity,
+                    expected_owner=expected_owner,
+                )
+            queue.transition(
+                job_id,
+                JobState.NEEDS_CLIENT,
+                error_category="needs_client",
+                expected_owner=expected_owner,
+            )
             return CaptureOutcome(
                 job_id=job_id,
                 resource_id=resource_id,
@@ -2106,6 +2442,8 @@ class ClipService:
         失败的恢复），不走不支持的远程抓取分派（needs_client 死路），
         也不要求用户再导一次图。
         """
+        from siftark.service.actions import retry as actions_retry
+
         with self._session() as (conn, queue):
             img_sql = "SELECT platform FROM resources WHERE resource_id=?"
             row = conn.execute(img_sql, (resource_id,)).fetchone()
@@ -2121,6 +2459,8 @@ class ClipService:
 
     def refetch(self, resource_id: str) -> ActionResult:
         """R02-T08 refetch：同资源创建新 capture（旧 capture/原件不动）。"""
+        from siftark.service.actions import refetch as actions_refetch
+
         with self._session() as (conn, queue):
             return actions_refetch(
                 conn,
@@ -2198,16 +2538,17 @@ class ClipService:
             )
         else:
             snapshot_cm = nullcontext(None)
-        with snapshot_cm, self._session() as (conn, _queue):
-            if claim_job_id is not None:
-                usage_job_id: str | None = claim_job_id
-            else:
+        if claim_job_id is not None:
+            usage_job_id: str | None = claim_job_id
+        else:
+            with self._session() as (conn, _queue):
                 usage_job = conn.execute(
                     "SELECT job_id FROM jobs WHERE capture_id=? AND kind='summarize' "
                     "ORDER BY created_at DESC, job_id DESC LIMIT 1",
                     (capture_id,),
                 ).fetchone()
                 usage_job_id = usage_job["job_id"] if usage_job else None
+        with snapshot_cm, self._short_session() as (conn, _queue):
             self.bind_llm_usage(provider, purpose="summary", job_id=usage_job_id)
             return actions_regenerate(
                 conn,
@@ -2395,7 +2736,7 @@ class ClipService:
                 # 如实降级为证据包模式，mode 注明——绝不冒充已生成回答
                 llm = None
                 llm_note = f"degraded({exc.category})"
-        with ask_scope, self._session() as (conn, _queue):
+        with ask_scope, self.search_connection() as conn:
             self.bind_llm_usage(llm, purpose="qa")
             outcome = ask_library(conn, needle, embedder=effective_embedder, llm=llm, scope=scope)
         if llm_note is not None:
