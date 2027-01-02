@@ -28,6 +28,7 @@ RICH_MODES = ("bookmark_rich", "post_rich")
 
 _TWEET_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_CODE_LANGUAGE_RE = re.compile(r"^[A-Za-z0-9_+#.-]{1,24}$")
 _ALLOWED_X_MEDIA_PREFIXES = (
     "/media/",
     "/card_img/",
@@ -325,12 +326,21 @@ class PageTextBlock(BaseModel):
     type: Literal["heading", "paragraph", "quote", "code", "list_item", "table_row", "table"]
     text: str = Field(min_length=1, max_length=16_000)
     level: int | None = Field(default=None, ge=1, le=6)
+    language: str | None = Field(default=None, max_length=24)
 
     @model_validator(mode="after")
     def validate_text(self) -> Self:
         _check_safe_text(self.text)
         if self.type != "heading" and self.level is not None:
             raise ValueError("level only allowed on heading")
+        if self.language == "":
+            self.language = None
+        if self.language is not None:
+            if self.type != "code":
+                raise ValueError("language only allowed on code")
+            if not _CODE_LANGUAGE_RE.fullmatch(self.language):
+                raise ValueError("invalid code language")
+            self.language = self.language.lower()
         return self
 
 
@@ -455,7 +465,7 @@ class RichPageClip(BaseModel):
                 "table_row",
                 "table",
             )
-            block_keys = {"type", "text", "level"}
+            block_keys = {"type", "text", "level", "language"}
             clean_blocks: list[Any] = []
             for b in raw_blocks:
                 if isinstance(b, dict):
@@ -694,18 +704,18 @@ _V3_MODES = frozenset({"page_rich"})
 
 _V4_STATUS_MAP: dict[str, str] = {
     "saved": "saved",
-    "updated": "saved",
-    "excerpt": "saved",
-    "linked": "saved",
-    "file_registered": "saved",
+    "updated": "updated",
+    "excerpt": "excerpt",
+    "linked": "linked",
+    "file_registered": "file_registered",
     "exists": "exists",
-    "kept": "exists",
+    "kept": "kept",
     "annotated": "annotated",
     "not_ready": "not_ready",
     "retry": "retry",
     "needs_content": "needs_content",
     "blocked": "blocked",
-    "removed": "blocked",
+    "removed": "removed",
 }
 
 

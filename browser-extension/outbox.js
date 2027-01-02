@@ -1,9 +1,11 @@
 import {collectorLabelFor, extraShortLinkHosts} from "./collectors.js";
 import {HOST_NAME} from "./host_config.js";
+import {DEFAULT_LOCALE, normalizeLocale, t} from "./i18n.js";
 import {payload} from "./validation.js";
 
 const host = HOST_NAME;
 const clock = "deliver-clips";
+const badgeAlarm = "clear-badge";
 const storage = chrome.storage.local;
 const BADGE_CLEAR_MS = 6_000;
 const FEEDBACK_HISTORY_LIMIT = 30;
@@ -11,7 +13,13 @@ const RECENT_FEEDBACK_CACHE_LIMIT = 20;
 const MAX_DRAFTS = 20;
 const QUEUE_LIST_LIMIT = 50;
 const PING_TIMEOUT_MS = 2_500;
-const DEFAULT_TITLE = "收进纸燕";
+let lightReplyTimeoutMs = 12_000;
+let richReplyTimeoutMs = 45_000;
+
+export function setNativeTimeoutsForTest({lightMs, richMs} = {}) {
+  lightReplyTimeoutMs = Number.isFinite(lightMs) && lightMs > 0 ? Math.round(lightMs) : 12_000;
+  richReplyTimeoutMs = Number.isFinite(richMs) && richMs > 0 ? Math.round(richMs) : 45_000;
+}
 
 const terminal = new Set(["saved", "updated", "exists", "kept", "linked", "excerpt",
   "annotated", "file_registered", "needs_content", "removed", "blocked"]);
@@ -27,20 +35,11 @@ const opAllowedStatuses = {
   save: new Set([...terminal, "not_ready", "retry"]),
 };
 
-const titleStatusLabels = {
-  blocked: "内容或链接被拦截",
-  needs_content: "待补帖子文字",
-  removed: "已在纸燕中移除",
-  queue_full: "待收队列已满",
-  too_long: "内容过长",
-  empty: "没有可保存的正文",
-  unsupported: "此页暂不支持剪藏",
-  not_ready: "请先打开纸燕",
-  retry: "稍后自动重试",
-  offline: "未连接纸燕",
-  upgrade_required: "需要更新桌面端",
-  protocol_error: "桌面端返回异常",
-};
+function titleStatusLabel(status, locale) {
+  const key = `action.status.${status}`;
+  const translated = t(locale, key);
+  return translated !== key ? translated : t(locale, "action.attentionFallback");
+}
 
 // No content script may read other pages' clips or notes.
 const isolated = storage.setAccessLevel({accessLevel: "TRUSTED_CONTEXTS"});
@@ -147,7 +146,24 @@ function schedulePortIdle(state) {
   state.idleTimer = timer;
 }
 
-function teardownPort(state) {
+function replyTimeoutFor(packet) {
+  if (packet?.op === "save" && (
+    (packet.v >= 2 && packet.mode !== "video_ingest") ||
+    ["page_rich", "post_rich", "bookmark_rich", "page", "post", "bookmark"].includes(packet.mode)
+  )) {
+    return richReplyTimeoutMs;
+  }
+  return lightReplyTimeoutMs;
+}
+
+function clearEntryTimer(entry) {
+  if (entry && entry.timer !== null && entry.timer !== undefined) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+}
+
+function teardownPort(state, failStatus = "offline") {
   if (!state || state.closed) return;
   state.closed = true;
   clearPortIdle(state);
@@ -156,14 +172,27 @@ function teardownPort(state) {
   if (activePortState === state) activePortState = null;
   const waiting = state.pending.splice(0);
   try { state.port.disconnect?.(); } catch { /* Already disconnected. */ }
-  for (const entry of waiting) entry.resolve(emptyReply("offline", 0));
+  for (const entry of waiting) {
+    clearEntryTimer(entry);
+    if (!entry.settled) {
+      entry.settled = true;
+      entry.resolve(emptyReply(failStatus, 0));
+    }
+  }
 }
 
 function ensurePort() {
-  if (activePortState && !activePortState.closed) return activePortState;
-  const port = chrome.runtime.connectNative(host);
+  if (activePortState && !activePortState.closed && activePortState.connector === chrome.runtime.connectNative) {
+    return activePortState;
+  }
+  if (activePortState && !activePortState.closed) {
+    teardownPort(activePortState);
+  }
+  const connector = chrome.runtime.connectNative;
+  const port = connector(host);
   const state = {
     port,
+    connector,
     pending: [],
     caps: new Map(),
     v4ReceiptAttempted: false,
@@ -174,6 +203,7 @@ function ensurePort() {
     if (state.closed) return;
     const entry = state.pending.shift();
     if (!entry) return;
+    clearEntryTimer(entry);
     const reply = normalizeReply(entry.packet, msg);
     const capKey = capabilityCacheKey(entry.packet);
     if (capKey !== null) {
@@ -183,7 +213,10 @@ function ensurePort() {
       }
     }
     if (state.pending.length === 0) schedulePortIdle(state);
-    entry.resolve(reply);
+    if (!entry.settled) {
+      entry.settled = true;
+      entry.resolve(reply);
+    }
     if (reply.status === "retry") {
       verifyNextV1 = true;
       teardownPort(state);
@@ -195,13 +228,27 @@ function ensurePort() {
 }
 
 async function nativeReply(packet) {
+  const timeoutMs = replyTimeoutFor(packet);
   if (typeof chrome.runtime.connectNative !== "function") {
     if (activePortState) teardownPort(activePortState);
-    try {
-      const result = await chrome.runtime.sendNativeMessage(host, packet);
-      return normalizeReply(packet, result);
-    } catch { /* Browser offline or host not linked. The pending item is durable. */ }
-    return emptyReply("offline", 0);
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = reply => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve(reply);
+      };
+      let timer = setTimeout(() => finish(emptyReply("retry", 0)), timeoutMs);
+      timer?.unref?.();
+      Promise.resolve()
+        .then(() => chrome.runtime.sendNativeMessage(host, packet))
+        .then(result => finish(normalizeReply(packet, result)))
+        .catch(() => finish(emptyReply("offline", 0)));
+    });
   }
   let state;
   try {
@@ -215,7 +262,16 @@ async function nativeReply(packet) {
   }
   return new Promise(resolve => {
     clearPortIdle(state);
-    state.pending.push({packet, resolve});
+    const entry = {packet, resolve, settled: false, timer: null};
+    entry.timer = setTimeout(() => {
+      if (entry.settled) return;
+      entry.settled = true;
+      verifyNextV1 = true;
+      resolve(emptyReply("retry", 0));
+      teardownPort(state, "retry");
+    }, timeoutMs);
+    entry.timer?.unref?.();
+    state.pending.push(entry);
     try {
       state.port.postMessage(packet);
     } catch {
@@ -228,12 +284,52 @@ export async function native(packet) {
   return (await nativeReply(packet)).status;
 }
 
-// Independent short-lived health check that never waits behind deliver(),
-// installBookmarks(), or the persistent activePortState FIFO queue.
+// Reuse activePortState when idle (or warm it up for the immediately following clip)
+// to save 100-150ms Python cold-start; fall back to an independent short-lived port
+// whenever activePortState has an in-flight request to avoid head-of-line blocking.
 export function pingHost({timeoutMs = PING_TIMEOUT_MS} = {}) {
   const packet = {v: 1, op: "ping"};
   const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : PING_TIMEOUT_MS;
   if (typeof chrome.runtime.connectNative === "function") {
+    const busy = Boolean(
+      activePortState &&
+      !activePortState.closed &&
+      activePortState.connector === chrome.runtime.connectNative &&
+      activePortState.pending.length > 0
+    );
+    if (!busy) {
+      let state;
+      try {
+        state = ensurePort();
+      } catch {
+        return Promise.resolve("offline");
+      }
+      return new Promise(resolve => {
+        clearPortIdle(state);
+        const entry = {
+          packet,
+          settled: false,
+          timer: null,
+          resolve(reply) {
+            if (reply.status === "blocked") teardownPort(state);
+            resolve(reply.status);
+          },
+        };
+        entry.timer = setTimeout(() => {
+          if (entry.settled) return;
+          entry.settled = true;
+          teardownPort(state);
+          resolve("offline");
+        }, budget);
+        entry.timer?.unref?.();
+        state.pending.push(entry);
+        try {
+          state.port.postMessage(packet);
+        } catch {
+          teardownPort(state);
+        }
+      });
+    }
     return new Promise(resolve => {
       let settled = false;
       let port = null;
@@ -327,7 +423,7 @@ function canonicalV3(packet) {
     blocks: (packet.blocks || []).map(b =>
       b.type === "figure"
         ? ["figure", b.ref, b.alt || ""]
-        : [b.type, b.level || 0, b.text || ""]
+        : [b.type, b.level || 0, b.language || "", b.text || ""]
     ),
     media: (packet.media || []).map(m =>
       m.role === "chart"
@@ -503,7 +599,7 @@ function cancelFeedbackWaiters(id, rev) {
   for (const w of list) w(null);
 }
 
-export function waitForFeedback(id, rev = 1, timeoutMs = 2_800) {
+export function waitForFeedback(id, rev = 1, timeoutMs = 12_000) {
   if (!id) return Promise.resolve(null);
   const key = `${id}:${rev || 1}`;
   if (recentFeedbacks.has(key)) {
@@ -535,23 +631,26 @@ export function waitForFeedback(id, rev = 1, timeoutMs = 2_800) {
   });
 }
 
-function formatSuccessTitle(last) {
-  if (!last) return DEFAULT_TITLE;
+function formatSuccessTitle(last, locale = DEFAULT_LOCALE) {
+  if (!last) return t(locale, "action.defaultTitle");
   const mode = last.savedAs || last.mode || "";
+  if (last.status === "exists") return t(locale, "action.exists");
+  if (last.status === "annotated") return t(locale, "action.annotated");
+  if (last.status === "kept") return t(locale, "action.kept");
+  if (last.status === "file_registered") return t(locale, "action.file_registered");
   if (mode === "video_ingest") {
-    const kind = collectorLabelFor(last.url || "") || "视频";
+    const kind = collectorLabelFor(last.url || "", locale) || t(locale, "badge.video");
     return last.queuedCapture
-      ? `纸燕 · 已收入${kind}，后台解析中`
-      : `纸燕 · 已收入${kind}`;
+      ? t(locale, "action.videoQueued", {kind})
+      : t(locale, "action.videoSaved", {kind});
   }
   if (mode === "page_rich" && last.imagesSaved > 0) {
-    return `纸燕 · 已保存正文与 ${last.imagesSaved} 张配图`;
+    return t(locale, "action.pageSavedImages", {saved: last.imagesSaved});
   }
-  if (last.status === "exists") return "纸燕 · 已在纸燕中";
-  if (last.status === "annotated") return "纸燕 · 已补充备注或标签";
-  if (last.status === "excerpt") return "纸燕 · 已保存选段";
-  if (last.status === "linked") return "纸燕 · 已保存链接";
-  return "纸燕 · 已保存";
+  if (last.status === "excerpt") return t(locale, "action.excerpt");
+  if (last.status === "linked") return t(locale, "action.linked");
+  if (last.status === "updated") return t(locale, "action.updated");
+  return t(locale, "action.saved");
 }
 
 function clearBadgeTimer() {
@@ -577,9 +676,10 @@ function canSend(row, {enabled, catchUp, visibleOnly = false, richCapture = fals
 
 async function badge() {
   const state = await storage.get([
-    "queue", "last", "badgeClearAt", "enabled", "catchUp", "visibleOnly", "richCapture", "retryAt",
+    "queue", "last", "badgeClearAt", "enabled", "catchUp", "visibleOnly", "richCapture", "retryAt", "ui_language",
   ]);
   const {queue = [], last, badgeClearAt = 0, retryAt = 0} = state;
+  const locale = normalizeLocale(state.ui_language);
   const pendingRows = queue.filter(row => canSend(row, state));
   const pending = pendingRows.length;
   const hasUpgrade = pendingRows.some(row => row.lastStatus === "upgrade_required");
@@ -590,27 +690,29 @@ async function badge() {
   clearBadgeTimer();
   let text = "";
   let color = "#27795C";
-  let title = DEFAULT_TITLE;
+  let title = t(locale, "action.defaultTitle");
+  let keepBadgeAlarm = false;
 
   if (pending > 0) {
     text = pending > 99 ? "99+" : String(pending);
     color = issue ? "#AA5822" : "#27795C";
-    if (hasUpgrade) title = `纸燕 · ${pending} 条待收（需要更新桌面端）`;
-    else if (hasProtocolError) title = `纸燕 · ${pending} 条待收（有异常需检查）`;
-    else if (last?.status === "offline") title = `纸燕 · ${pending} 条离线暂存，连上后自动同步`;
-    else if (last?.status === "not_ready") title = `纸燕 · ${pending} 条待收（请先打开纸燕）`;
-    else title = `纸燕 · ${pending} 条待收`;
+    if (hasUpgrade) title = t(locale, "action.pendingUpgrade", {count: pending});
+    else if (hasProtocolError) title = t(locale, "action.pendingProtocolError", {count: pending});
+    else if (last?.status === "offline") title = t(locale, "action.pendingOffline", {count: pending});
+    else if (last?.status === "not_ready") title = t(locale, "action.pendingNotReady", {count: pending});
+    else title = t(locale, "action.pending", {count: pending});
     if (badgeClearAt) await storage.remove("badgeClearAt");
   } else if (issue) {
     text = "!";
     color = "#AA5822";
-    const reason = titleStatusLabels[last?.status] || "请打开剪藏面板查看";
-    title = `纸燕 · 需要处理：${reason}`;
+    const reason = titleStatusLabel(last?.status, locale);
+    title = t(locale, "action.attention", {reason});
     if (badgeClearAt) await storage.remove("badgeClearAt");
   } else if (last && Number.isFinite(badgeClearAt) && badgeClearAt > now) {
     text = "✓";
     color = "#27795C";
-    title = formatSuccessTitle(last);
+    title = formatSuccessTitle(last, locale);
+    keepBadgeAlarm = true;
     badgeTimer = setTimeout(() => {
       badgeTimer = null;
       badge().catch(() => {});
@@ -619,13 +721,19 @@ async function badge() {
   } else {
     text = "";
     color = "#27795C";
-    title = DEFAULT_TITLE;
+    title = t(locale, "action.defaultTitle");
     if (badgeClearAt) await storage.remove("badgeClearAt");
   }
 
   await chrome.action.setBadgeBackgroundColor({color});
   await chrome.action.setBadgeText({text});
   await setActionTitle(title);
+
+  if (keepBadgeAlarm) {
+    await chrome.alarms.create(badgeAlarm, {when: badgeClearAt});
+  } else {
+    await chrome.alarms.clear(badgeAlarm);
+  }
 
   const schedulable = pendingRows.filter(row => !row.protocolError);
   if (!schedulable.length) {
@@ -1052,6 +1160,38 @@ function stillSendable(row) {
   });
 }
 
+function capabilityMatchesPacket(capStatus, packet) {
+  if (!packet) return false;
+  if (capStatus === "v4_video") return packet.v === 4;
+  if (capStatus === "v3_social") return packet.v <= 3;
+  if (capStatus === "v3") {
+    return packet.v === 2 || (packet.v === 3 && !packet.comments?.length && packet.has_video !== true);
+  }
+  if (capStatus === "v2") return packet.v === 2;
+  return false;
+}
+
+function clearUpgradeBackoffFor(capStatus) {
+  return atomic(async () => {
+    const {queue = []} = await storage.get(["queue"]);
+    let changed = false;
+    const nextQueue = queue.map(item => {
+      if ((item.upgradeRetryAt || item.upgradeFailures || item.lastStatus === "upgrade_required") &&
+          capabilityMatchesPacket(capStatus, item.packet)) {
+        changed = true;
+        return {
+          ...item,
+          upgradeRetryAt: 0,
+          upgradeFailures: 0,
+          ...(item.lastStatus === "upgrade_required" ? {lastStatus: undefined} : {}),
+        };
+      }
+      return item;
+    });
+    if (changed) await storage.set({queue: nextQueue});
+  });
+}
+
 async function deliver(force) {
   const skippedIncompatible = new Set();
   while (true) {
@@ -1096,6 +1236,7 @@ async function deliver(force) {
     if (row.packet.v === 4) {
       const cap = await nativeReply({v: 1, op: "capabilities", target: "v4_video"});
       if (cap.status === "v4_video") {
+        await clearUpgradeBackoffFor("v4_video");
         const receiptBlock = await maybeProbeV4Receipt();
         if (receiptBlock) {
           reply = receiptBlock;
@@ -1120,6 +1261,7 @@ async function deliver(force) {
       const expectedCap = needsSocial ? "v3_social" : (row.packet.v === 3 ? "v3" : "v2");
       const cap = await nativeReply(probe);
       if (cap.status === expectedCap) {
+        await clearUpgradeBackoffFor(expectedCap);
         const receiptBlock = await maybeProbeV4Receipt();
         if (receiptBlock) {
           reply = receiptBlock;
@@ -1308,7 +1450,6 @@ async function deliver(force) {
       cancelFeedbackWaiters(row.id, row.rev);
     }
     if (superseded) {
-      force = false;
       continue;
     }
     if (!done) {
@@ -1318,7 +1459,6 @@ async function deliver(force) {
       }
       return;
     }
-    force = false;
   }
 }
 
@@ -1348,6 +1488,7 @@ export function drain(force = false) {
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === clock) drain();
+  else if (alarm.name === badgeAlarm) reconcileBadge().catch(() => {});
 });
 chrome.runtime.onStartup.addListener(async () => {
   await reconcileBadge();

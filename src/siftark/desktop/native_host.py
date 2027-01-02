@@ -392,11 +392,7 @@ def main() -> None:
     args = sys.argv[1:]
     client: Client = "chrome"
     explicit_client = False
-    if args[:1] == ["--ego"]:
-        client = "ego"
-        explicit_client = True
-        args = args[1:]
-    elif len(args) >= 2 and args[0] == "--client":
+    if len(args) >= 2 and args[0] == "--client":
         client = args[1]
         explicit_client = True
         args = args[2:]

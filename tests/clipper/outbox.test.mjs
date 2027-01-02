@@ -159,7 +159,8 @@ test("concurrent retries merge, back off and wake after browser restart", async 
   await restarted.drain(true);
   assert.equal(local.queue.length, 0);
   assert.equal(new Set(delivered.map(p => p.url)).size, 10);
-  assert.equal(alarms.size, 0);
+  assert.equal(alarms.has("deliver-clips"), false);
+  assert.equal(alarms.has("clear-badge"), true);
 });
 
 test("a full queue rejects the next batch without removing prior clips", async () => {

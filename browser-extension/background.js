@@ -5,9 +5,11 @@ import {
   collectorLabelFor,
   matchCollector,
   metaSelectorsFor,
+  videoMetaConfigFor,
 } from "./collectors.js";
 import {readRichPage, readTab, readVideoMeta} from "./capture.js";
-import {allowedUrl, canonicalizeClipUrl, samePageUrl} from "./validation.js";
+import {DEFAULT_LOCALE, LOCALE_STORAGE_KEY, getLocale, normalizeLocale, t} from "./i18n.js";
+import {allowedUrl, canonicalizeClipUrl, hasRawUnsafeQuery, samePageUrl} from "./validation.js";
 import {
   clearDraft,
   discardItem,
@@ -25,30 +27,16 @@ import {
   waitForFeedback,
 } from "./outbox.js";
 
-const toastCaptions = {
-  saved: "已保存到纸燕",
-  updated: "已保存新版本",
-  excerpt: "选段已保存到摘录本",
-  linked: "已保存链接",
-  annotated: "已在纸燕中（已补充备注或标签）",
-  exists: "已在纸燕中",
-  kept: "已保留本地较完整版本",
-  already_queued: "正在等待同步，已在待收队列中",
-  queued: "正在收入纸燕…",
-  needs_content: "已收链接，待补帖子文字",
-  removed: "此项已在纸燕中移除",
-  blocked: "未保存：请检查链接或内容",
-  too_long: "内容过长，请缩小选段",
-  empty: "没找到可保存的正文",
-  unsupported: "此页暂不支持剪藏",
-  offline: "已离线暂存，连上纸燕后自动同步",
-  not_ready: "已暂存，请先打开纸燕",
-  retry: "纸燕暂时忙，稍后自动重试",
-  queue_full: "待收队列已满，请先连接纸燕",
-  upgrade_required: "需要更新桌面端（内容已安全保留）",
-  protocol_error: "同步返回异常，请检查桌面端版本",
-  failed: "剪藏失败，请重试",
-};
+const TOAST_WAIT_MS = 12_000;
+const GOOD_STATUSES = new Set([
+  "saved", "updated", "linked", "excerpt", "annotated", "exists", "kept", "file_registered",
+]);
+
+function toastCaption(status, locale = DEFAULT_LOCALE) {
+  const key = `toast.${status}`;
+  const translated = t(locale, key);
+  return translated !== key ? translated : t(locale, "toast.failed");
+}
 
 // Self-contained Shadow-DOM toast injected via chrome.scripting.executeScript.
 // Shows ONLY safe status text/count and verifies the active document still matches expectedOriginPath.
@@ -190,46 +178,60 @@ async function showToast(tabId, {tone = "good", message = "", expectedUrl = "", 
   }
 }
 
-function formatSettledToast(snapshot) {
+export function formatSettledToast(snapshot, locale = DEFAULT_LOCALE) {
+  const loc = normalizeLocale(locale);
   const status = snapshot?.status || "failed";
   const mode = snapshot?.savedAs || snapshot?.mode || "";
-  if (["saved", "updated", "linked", "excerpt", "annotated", "exists", "kept"].includes(status)) {
-    let message = toastCaptions[status] || "已保存";
-    if (mode === "video_ingest") {
-      const kind = collectorLabelFor(snapshot?.url || "") || "视频";
-      if (snapshot?.queuedCapture) message = `已收入${kind}，后台解析中 ✓`;
-      else if (status === "annotated") message = "已在纸燕中（已补充备注或标签）";
-      else if (status === "exists") message = "已在纸燕中 ✓";
-      else message = `已收入${kind} ✓`;
+  if (GOOD_STATUSES.has(status)) {
+    let message = toastCaption(status, loc);
+    if (status === "annotated") {
+      message = toastCaption("annotated", loc);
+    } else if (status === "kept") {
+      message = `${toastCaption("kept", loc)} ✓`;
+    } else if (status === "file_registered") {
+      message = `${toastCaption("file_registered", loc)} ✓`;
+    } else if (mode === "video_ingest") {
+      const kind = collectorLabelFor(snapshot?.url || "", loc) || t(loc, "badge.video");
+      if (snapshot?.queuedCapture) message = t(loc, "toast.videoQueued", {kind});
+      else if (status === "exists") message = t(loc, "feedback.exists");
+      else message = t(loc, "toast.videoSaved", {kind});
     } else if (mode === "page_rich") {
-      if (status === "annotated") message = "已在纸燕中（已补充备注或标签）";
-      else if (status === "exists") message = "已在纸燕中 ✓";
-      else if (snapshot?.imagesSaved > 0) {
-        const failPart = snapshot?.imagesFailed > 0 ? `（${snapshot.imagesFailed} 张未下载）` : "";
-        message = `已保存正文与 ${snapshot.imagesSaved} 张配图${failPart} ✓`;
+      if (status === "exists") {
+        message = t(loc, "feedback.exists");
+      } else if (snapshot?.imagesSaved > 0) {
+        message = snapshot?.imagesFailed > 0
+          ? t(loc, "toast.pageSavedWithImagesFailed", {
+              saved: snapshot.imagesSaved,
+              failed: snapshot.imagesFailed,
+            })
+          : t(loc, "toast.pageSavedWithImages", {saved: snapshot.imagesSaved});
+      } else if (status === "updated") {
+        message = `${toastCaption("updated", loc)} ✓`;
       } else {
-        message = "已保存正文 ✓";
+        message = t(loc, "toast.pageSaved");
       }
-    } else if (!message.endsWith("✓") && status !== "annotated") {
+    } else if (!message.endsWith("✓")) {
       message += " ✓";
     }
     return {tone: "good", message};
   }
-  return {tone: "warn", message: toastCaptions[status] || toastCaptions.failed};
+  return {tone: "warn", message: toastCaption(status, loc)};
 }
 
 async function notifyOutcome(tabId, result, expectedUrl = "") {
   if (!result) return;
+  const locale = await getLocale();
   if (result.status === "queued" && result.item?.id) {
     await showToast(tabId, {
       tone: "saving",
-      message: "正在收入纸燕…",
+      message: t(locale, "toast.queued"),
       expectedUrl,
-      durationMs: 2500,
+      durationMs: TOAST_WAIT_MS,
     });
-    const settled = await waitForFeedback(result.item.id, result.item.rev, 2800);
+    const settled = await waitForFeedback(result.item.id, result.item.rev, TOAST_WAIT_MS);
     if (settled) {
-      await showToast(tabId, {...formatSettledToast(settled), expectedUrl});
+      const activeLocale = await getLocale();
+      await showToast(tabId, {...formatSettledToast(settled, activeLocale), expectedUrl});
     }
     return;
   }
@@ -238,14 +240,14 @@ async function notifyOutcome(tabId, result, expectedUrl = "") {
       : "warn";
   await showToast(tabId, {
     tone,
-    message: toastCaptions[result.status] || toastCaptions.failed,
+    message: toastCaption(result.status, locale),
     expectedUrl,
   });
 }
 
 async function clipActivePage(tab, pageUrl) {
   const safePageUrl = canonicalizeClipUrl(pageUrl);
-  if (!tab?.id || tab.incognito || !allowedUrl(safePageUrl)) {
+  if (!tab?.id || tab.incognito || hasRawUnsafeQuery(pageUrl) || !allowedUrl(safePageUrl)) {
     const res = await record("unsupported");
     await notifyOutcome(tab?.id, res, pageUrl);
     return res;
@@ -258,7 +260,18 @@ async function clipActivePage(tab, pageUrl) {
       await notifyOutcome(tab.id, res, pageUrl);
       return res;
     }
-    const res = await enqueue([{mode: "post", url}]);
+    let item = {mode: "post", url};
+    if (typeof chrome.tabs?.sendMessage === "function") {
+      try {
+        const snapRes = await chrome.tabs.sendMessage(tab.id, {kind: "postSnapshot"}, {frameId: 0});
+        if (snapRes && snapRes.url === url && snapRes.snapshot) {
+          item = {mode: "post_rich", url, snapshot: snapRes.snapshot};
+        }
+      } catch {
+        /* Content script unavailable (e.g. tab opened prior to extension load); fall back to public post. */
+      }
+    }
+    const res = await enqueue([item]);
     await notifyOutcome(tab.id, res, pageUrl);
     return res;
   }
@@ -271,9 +284,11 @@ async function clipActivePage(tab, pageUrl) {
   }
   try {
     if (kind === "video_ingest") {
+      const videoMetaCfg = videoMetaConfigFor(pageUrl);
       const [meta] = await chrome.scripting.executeScript({
         target: {tabId: tab.id},
         func: readVideoMeta,
+        ...(videoMetaCfg ? {args: [videoMetaCfg]} : {}),
       });
       if (!meta?.result?.url || !samePageUrl(meta.result.url, pageUrl)) {
         const res = await record("unsupported");
@@ -284,7 +299,7 @@ async function clipActivePage(tab, pageUrl) {
       const title = cleanTitleWithCollectors(meta.result.title || tab.title || "", canonicalUrl);
       const item = {
         mode: "video_ingest",
-        url: canonicalUrl,
+        url: meta.result.url,
         title,
         ...(meta.result.cover_preview_url ? {cover_preview_url: meta.result.cover_preview_url} : {}),
         note: "",
@@ -343,32 +358,54 @@ async function clipActivePage(tab, pageUrl) {
   }
 }
 
+export async function rebuildContextMenus(locale = null) {
+  if (!chrome.contextMenus?.removeAll || !chrome.contextMenus?.create) return;
+  const loc = locale ? normalizeLocale(locale) : await getLocale();
+  await chrome.contextMenus.removeAll();
+  for (const [id, key] of [
+    ["selection", "menu.selection"],
+    ["link", "menu.link"],
+    ["page", "menu.page"],
+  ]) {
+    chrome.contextMenus.create({
+      id,
+      title: t(loc, key),
+      contexts: [id],
+      documentUrlPatterns: ["https://*/*", "http://*/*"],
+    });
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async ({reason}) => {
   await reconcileBadge();
   const installing = installBookmarks(reason === "install");
-  await chrome.contextMenus.removeAll();
-  for (const [id, title] of [
-    ["selection", "把选段收进纸燕"],
-    ["link", "把链接收进纸燕"],
-    ["page", "剪藏此页（正文或视频）"],
-  ]) {
-    chrome.contextMenus.create({
-      id, title, contexts: [id], documentUrlPatterns: ["https://*/*", "http://*/*"],
-    });
-  }
+  await rebuildContextMenus();
   await installing;
   await drain(true);
 });
 
+chrome.runtime.onStartup?.addListener?.(async () => {
+  await rebuildContextMenus();
+  await reconcileBadge();
+});
+
+chrome.storage?.onChanged?.addListener?.((changes, area) => {
+  if (area !== "local" || !changes || !(LOCALE_STORAGE_KEY in changes)) return;
+  const nextLocale = normalizeLocale(changes[LOCALE_STORAGE_KEY]?.newValue);
+  rebuildContextMenus(nextLocale).catch(() => {});
+  reconcileBadge().catch(() => {});
+});
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const safePageUrl = canonicalizeClipUrl(info.pageUrl);
-  if (info.frameId || info.editable || tab.incognito || !allowedUrl(safePageUrl)) {
+  if (info.frameId || info.editable || tab.incognito ||
+      hasRawUnsafeQuery(info.pageUrl) || !allowedUrl(safePageUrl)) {
     const res = await record("unsupported");
     await notifyOutcome(tab?.id, res, info.pageUrl);
     return res;
   }
   if (info.menuItemId === "link") {
-    const res = await enqueue([{mode: "link", url: canonicalizeClipUrl(info.linkUrl)}]);
+    const res = await enqueue([{mode: "link", url: info.linkUrl}]);
     await notifyOutcome(tab.id, res, info.pageUrl);
     return res;
   }
@@ -377,7 +414,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (selection && !isX) {
     const res = await enqueue([{
       mode: "selection",
-      url: safePageUrl,
+      url: info.pageUrl,
       title: tab.title?.slice(0, 300),
       text: info.selectionText || "",
     }]);

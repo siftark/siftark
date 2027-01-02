@@ -39,6 +39,18 @@ h1 { color: var(--text); font-size: 15px; margin: 0; flex-shrink: 0; }
 }
 #connection { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 12px; flex-shrink: 0; }
 #connection::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+.lang-toggle {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+}
+.lang-toggle:hover:not(:disabled) { color: var(--text); border-color: var(--accent); filter: none; }
 [data-tone="good"] { color: var(--good); }
 [data-tone="warn"], #setup, #local { color: var(--amber); }
 main { padding: 16px 20px 15px; }
@@ -56,7 +68,20 @@ button:hover:not(:disabled) { filter: brightness(1.13); }
 .modes { gap: 2px; padding: 3px; background: var(--soft); border-radius: 10px; }
 .modes button { padding: 5px 4px; border-radius: 7px; flex: 1; color: var(--muted); }
 .modes [aria-pressed=true] { background: var(--paper); color: var(--text); font-weight: 590; box-shadow: 0 1px 4px #00000012; }
-#hint { margin: 9px 0 12px; }
+#hint { margin: 9px 0 10px; }
+.extra-toggle {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+  background: transparent;
+}
+.extra-toggle:hover:not(:disabled) { color: var(--text); border-color: var(--accent); filter: none; }
 .fields { border: 1px solid var(--line); border-radius: 11px; margin-bottom: 12px; }
 .fields:focus-within { border-color: var(--accent); }
 textarea, input[type=text] { display: block; width: 100%; background: transparent; border: 0; outline: 0; }
@@ -149,6 +174,8 @@ svg { stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-lin
 .queue-panel summary::-webkit-details-marker { display: none; }
 .queue-panel summary::after { content: "展开"; font-weight: 400; color: var(--muted); }
 .queue-panel[open] summary::after { content: "收起"; }
+html[lang="en-US"] .queue-panel summary::after { content: "Show"; }
+html[lang="en-US"] .queue-panel[open] summary::after { content: "Hide"; }
 .queue-list {
   list-style: none;
   margin: 8px 0 2px;

@@ -241,7 +241,11 @@ def browser_inbox(
         "clients": clients,
         "state": state,
         "extension": str(link.extension) if link else None,
-        "bookmark_setup": bookmark_setup.status(client) if state == "registered" else None,
+        "bookmark_setup": (
+            bookmark_setup.status(client, host_name=link.host_name)
+            if (link and state == "registered")
+            else None
+        ),
         "counts": counts,
         "list": {"total": total, "page": page, "pages": pages, "items": clips},
     }

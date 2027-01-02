@@ -225,11 +225,17 @@ test("CMCP-BUG-03: twitter.com, mobile.x.com, and pro.x.com are supported end-to
   const manifest = JSON.parse(fs.readFileSync(path.resolve(here, "../../browser-extension/manifest.json"), "utf8"));
   assert.deepEqual(manifest.content_scripts[0].matches, [
     "https://x.com/*",
+    "https://www.x.com/*",
     "https://twitter.com/*",
+    "https://www.twitter.com/*",
     "https://mobile.x.com/*",
+    "https://mobile.twitter.com/*",
     "https://pro.x.com/*",
   ]);
-  for (const host of ["x.com", "twitter.com", "mobile.x.com", "pro.x.com"]) {
+  for (const host of [
+    "x.com", "www.x.com", "twitter.com", "www.twitter.com",
+    "mobile.x.com", "mobile.twitter.com", "pro.x.com",
+  ]) {
     assert.equal(
       globalThis.JianPosts.permalink(`https://${host}/alice/status/1234567890`),
       `https://x.com/alice/status/1234567890`,

@@ -11,7 +11,12 @@ globalThis.JianRaster = (() => {
     "animate", "animatetransform", "animatemotion", "set", "audio", "video",
   ]);
   const MAX_SVG_ELEMENTS = 5000;
+  const MAX_SVG_STYLE_ELEMENTS = 1500;
   const MAX_SVG_BYTES = 512 * 1024;
+  const SVG_SHAPE_TAGS = new Set([
+    "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+  ]);
+  const SVG_TEXT_TAGS = new Set(["text", "tspan"]);
   const EXTERNAL_URL_RE = /url\(\s*['"]?\s*(?!#)[^)]*\)/gi;
   const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
   const CSS_IMPORT_RE = /@import\b[^;]*(?:;|$)/gi;
@@ -131,6 +136,132 @@ globalThis.JianRaster = (() => {
     return "";
   }
 
+  function chartAlt(node) {
+    if (!node) return "";
+    const tag = (node.tagName || "").toLowerCase();
+    const aria = (node.getAttribute?.("aria-label") || "").trim();
+    if (aria) return aria.slice(0, 200);
+    if (tag === "svg") {
+      let titleEl = null;
+      const children = Array.from(node.children || node.childNodes || []);
+      for (const ch of children) {
+        if (ch && ch.nodeType === 1 && (ch.tagName || "").toLowerCase() === "title") {
+          titleEl = ch;
+          break;
+        }
+      }
+      if (!titleEl && typeof node.querySelector === "function") {
+        titleEl = node.querySelector("title");
+      }
+      const titleText = (titleEl?.textContent || "").replace(/\s+/g, " ").trim();
+      if (titleText) return titleText.slice(0, 200);
+    }
+    return tag === "canvas" ? "图表" : "矢量图";
+  }
+
+  function inlineSvgComputedStyles(sourceRoot, cloneRoot) {
+    if (!sourceRoot || !cloneRoot || typeof getComputedStyle !== "function") return;
+    let visited = 0;
+    let styled = 0;
+    const stack = [{src: sourceRoot, dst: cloneRoot, parentColor: "", parentFont: ""}];
+    while (stack.length && visited < MAX_SVG_ELEMENTS && styled < MAX_SVG_STYLE_ELEMENTS) {
+      const {src, dst, parentColor, parentFont} = stack.pop();
+      visited++;
+      const tag = (src.tagName || "").toLowerCase();
+      let css = null;
+      try { css = getComputedStyle(src); } catch { css = null; }
+      const color = css?.color ? sanitizeCssText(String(css.color)).trim() : "";
+      const fontFamily = css?.fontFamily ? sanitizeCssText(String(css.fontFamily)).trim() : "";
+      const fontSize = css?.fontSize ? sanitizeCssText(String(css.fontSize)).trim() : "";
+      const fontWeight = css?.fontWeight ? sanitizeCssText(String(css.fontWeight)).trim() : "";
+      const fontSig = `${fontFamily}|${fontSize}|${fontWeight}`;
+
+      if (css) {
+        const existingStyle = (dst.getAttribute?.("style") || "").trim();
+        const existingKeys = new Set(
+          existingStyle
+            .split(";")
+            .map(part => part.split(":")[0]?.trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const decls = [];
+        const pushDecl = (prop, rawVal) => {
+          if (existingKeys.has(prop)) return;
+          const val = sanitizeCssText(String(rawVal || "")).trim();
+          if (!val || /url\(/i.test(val)) return;
+          decls.push(`${prop}:${val}`);
+        };
+        if (src === sourceRoot) {
+          if (color) pushDecl("color", color);
+          if (fontFamily) pushDecl("font-family", fontFamily);
+          if (fontSize) pushDecl("font-size", fontSize);
+        } else {
+          if (color && color !== parentColor) pushDecl("color", color);
+          if (SVG_SHAPE_TAGS.has(tag)) {
+            if (css.fill) pushDecl("fill", css.fill);
+            if (css.stroke) pushDecl("stroke", css.stroke);
+            if (css.stroke && css.stroke !== "none" && css.strokeWidth) {
+              pushDecl("stroke-width", css.strokeWidth);
+            }
+          } else if (SVG_TEXT_TAGS.has(tag)) {
+            if (css.fill) pushDecl("fill", css.fill);
+            if (css.stroke && css.stroke !== "none") pushDecl("stroke", css.stroke);
+            if (fontSig !== parentFont) {
+              if (fontFamily) pushDecl("font-family", fontFamily);
+              if (fontSize) pushDecl("font-size", fontSize);
+              if (fontWeight && fontWeight !== "400" && fontWeight !== "normal") {
+                pushDecl("font-weight", fontWeight);
+              }
+            }
+            if (css.textAnchor && css.textAnchor !== "start") {
+              pushDecl("text-anchor", css.textAnchor);
+            }
+          }
+          if (css.opacity && css.opacity !== "1") pushDecl("opacity", css.opacity);
+          if (css.fillOpacity && css.fillOpacity !== "1") pushDecl("fill-opacity", css.fillOpacity);
+          if (css.strokeOpacity && css.strokeOpacity !== "1") pushDecl("stroke-opacity", css.strokeOpacity);
+        }
+        if (decls.length) {
+          styled++;
+          const merged = existingStyle
+            ? `${decls.join(";")};${existingStyle}`
+            : decls.join(";");
+          dst.setAttribute?.("style", merged);
+        }
+      }
+      const srcChildren = src.children || [];
+      const dstChildren = dst.children || [];
+      const len = Math.min(srcChildren.length, dstChildren.length);
+      for (let i = len - 1; i >= 0; i--) {
+        stack.push({
+          src: srcChildren[i],
+          dst: dstChildren[i],
+          parentColor: color || parentColor,
+          parentFont: fontSig !== "||" ? fontSig : parentFont,
+        });
+      }
+    }
+  }
+
+  function isBlankCanvas(ctx, width, height) {
+    if (!ctx || typeof ctx.getImageData !== "function" || !(width > 0 && height > 0)) {
+      return false;
+    }
+    const imgData = ctx.getImageData(0, 0, width, height);
+    const data = imgData?.data;
+    if (!data || data.length < 4) return false;
+    const r0 = data[0];
+    const g0 = data[1];
+    const b0 = data[2];
+    const a0 = data[3];
+    for (let i = 4; i < data.length; i += 4) {
+      if (data[i] !== r0 || data[i + 1] !== g0 || data[i + 2] !== b0 || data[i + 3] !== a0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function sanitizeSvgElement(root, width, height) {
     const stack = [root];
     while (stack.length) {
@@ -194,6 +325,9 @@ globalThis.JianRaster = (() => {
       ctx.fillRect(0, 0, target.width, target.height);
       try {
         drawFn(ctx, target.width, target.height);
+        if (isBlankCanvas(ctx, target.width, target.height)) {
+          return {ok: false, reason: "blank_canvas"};
+        }
         const b64 = dataUrlToB64(out.toDataURL("image/png"));
         if (!b64) return {ok: false, reason: "encode_failed"};
         const bytes = estimatedRawBytes(b64);
@@ -227,6 +361,7 @@ globalThis.JianRaster = (() => {
         return {ok: false, reason: "svg_too_large"};
       }
       const clone = node.cloneNode(true);
+      inlineSvgComputedStyles(node, clone);
       sanitizeSvgElement(clone, size.width, size.height);
       const markup = new XMLSerializer().serializeToString(clone);
       const markupBytes = typeof TextEncoder !== "undefined"
@@ -293,8 +428,11 @@ globalThis.JianRaster = (() => {
     MAX_SVG_ELEMENTS,
     MAX_SVG_BYTES,
     MIN_CHART_EDGE,
+    chartAlt,
     chartSize,
     boundedSize,
+    inlineSvgComputedStyles,
+    isBlankCanvas,
     sanitizeCssText,
     sanitizeSvgElement,
     sanitizeSvgMarkup,

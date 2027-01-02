@@ -6,74 +6,113 @@ import {
   collectorLabelFor,
   matchCollector,
   metaSelectorsFor,
+  videoMetaConfigFor,
 } from "./collectors.js";
 import {readRichPage, readTab, readVideoMeta} from "./capture.js";
-import {allowedUrl, canonicalizeClipUrl, payload, samePageUrl} from "./validation.js";
+import {
+  DEFAULT_LOCALE,
+  LOCALE_STORAGE_KEY,
+  applyI18nToDom,
+  getLocale,
+  normalizeLocale,
+  setLocale,
+  t,
+} from "./i18n.js";
+import {allowedUrl, canonicalizeClipUrl, hasRawUnsafeQuery, payload, samePageUrl} from "./validation.js";
 
 const $ = id => document.getElementById(id);
 const send = (kind, data = {}) => chrome.runtime.sendMessage({kind, ...data});
-const captions = {
-  saved: "已保存正文", updated: "已保存新版本", excerpt: "选段已保存到摘录本",
-  linked: "已保存链接", annotated: "已在纸燕中（已补充备注或标签）", exists: "已在纸燕中",
-  kept: "保留本地较完整版本", queued: "正在收入纸燕…",
-  already_queued: "正在等待同步，已在待收队列中",
-  needs_content: "已收链接 · 待补帖子文字", removed: "此项已在纸燕中移除，未自动恢复",
-  file_registered: "已登记文件链接，未下载文件", blocked: "未保存。请检查链接或内容是否含有凭证。",
-  too_long: "内容过长，请缩小选段或只存链接。", tags: "最多 5 个标签，每个不超过 40 个字。",
-  unsupported: "此页不支持剪藏。请打开普通网页或单条帖子。",
-  capture_failed: "读取页面时出错，请刷新页面后重试（未改动原网页）。",
-  empty: "没找到可保存的正文，请选择一段文字或只存链接。",
-  offline: "未连接纸燕", not_ready: "请先打开正式版纸燕，准备好本机资料库。",
-  retry: "纸燕暂时忙，稍后自动重试", queue_full: "待收队列已满。请先连接本机纸燕再重试。",
-  upgrade_required: "需要更新桌面端",
-  upgrade_required_detail: "当前纸燕版本较旧，无法接收此内容格式。待收内容已为你安全保留。",
-  protocol_error: "纸燕返回了异常状态，请检查客户端版本后重试。",
-  failed: "写入待收队列失败，请重试。", changed: "页面已变化，请重新打开剪藏。",
-};
-const queueStatusLabels = {
-  pending: "待同步",
-  offline: "离线暂存",
-  not_ready: "待打开纸燕",
-  retry: "待重试",
-  upgrade_required: "需更新桌面端",
-  protocol_error: "返回异常",
-  paused: "已暂停",
-};
+
 const warnings = new Set(["needs_content", "removed", "blocked", "empty", "unsupported",
   "too_long", "offline", "not_ready", "retry", "queue_full", "upgrade_required",
   "protocol_error", "failed", "capture_failed"]);
-const terminalSuccess = new Set(["saved", "updated", "linked", "excerpt", "annotated", "exists", "kept"]);
+const terminalSuccess = new Set([
+  "saved", "updated", "linked", "excerpt", "annotated", "exists", "kept", "file_registered",
+]);
 const restrictedPageErrorRe = /(?:cannot access contents of url|cannot access a chrome|extensions gallery cannot be scripted|no tab with id|frame was removed|cannot script|missing host permission)/i;
 
+let currentLocale = DEFAULT_LOCALE;
 let tab;
-let chosen;
+let tabContext = null;
+let chosen = "";
+let userPickedMode = false;
+let selectionCount = 0;
+let pageScriptable = true;
 let refreshed = 0;
 let lastPingStatus = "";
 let lastHasUpgradeRequired = false;
+let lastOverviewState = null;
 let submitting = false;
 let activeSubmission = null;
 let lastDraft = null;
 let restoredDraftId = null;
 
+function caption(status, locale = currentLocale) {
+  if (!status) return "";
+  const key = `caption.${status}`;
+  const val = t(locale, key);
+  return val !== key ? val : t(locale, "caption.failed");
+}
+
+function queueStatusLabel(status, locale = currentLocale) {
+  const key = `queue.status.${status}`;
+  const val = t(locale, key);
+  return val !== key ? val : status;
+}
+
 function setSaveButtonState(saving) {
   $("save").disabled = saving;
-  $("save-label").textContent = saving ? "正在收入纸燕…" : "收进纸燕";
+  $("save-label").textContent = t(currentLocale, saving ? "clip.saving" : "clip.save");
+}
+
+function setExtraExpanded(expanded, {focusNote = false} = {}) {
+  const toggle = $("extra-toggle");
+  const fields = $("extra-fields");
+  if (!toggle || !fields) return;
+  fields.hidden = !expanded;
+  toggle.hidden = expanded;
+  toggle.setAttribute("aria-expanded", String(expanded));
+  if (expanded && focusNote) {
+    $("note").focus();
+  }
+}
+
+function updateLangToggle() {
+  const btn = $("lang-toggle");
+  if (!btn) return;
+  btn.textContent = currentLocale === "en-US" ? "中" : "EN";
+  btn.setAttribute("aria-label", t(currentLocale, "lang.toggleAria"));
+}
+
+function updateConnectionBadge() {
+  if (!lastPingStatus) {
+    $("connection").textContent = t(currentLocale, "conn.connecting");
+    $("connection").dataset.tone = "";
+    return;
+  }
+  const ok = lastPingStatus === "ready";
+  $("connection").textContent = ok
+    ? t(currentLocale, "conn.connected")
+    : lastPingStatus === "not_ready"
+      ? t(currentLocale, "conn.notReady")
+      : t(currentLocale, "conn.offline");
+  $("connection").dataset.tone = ok ? "good" : "warn";
 }
 
 function updateSetupBanner() {
   if (lastPingStatus === "ready") {
     $("setup").hidden = !lastHasUpgradeRequired;
-    if (lastHasUpgradeRequired) $("setup").textContent = captions.upgrade_required_detail;
+    if (lastHasUpgradeRequired) $("setup").textContent = caption("upgrade_required_detail");
     return;
   }
   if (!lastPingStatus) return;
   $("setup").hidden = false;
   if (lastPingStatus === "not_ready") {
-    $("setup").textContent = captions.not_ready;
+    $("setup").textContent = caption("not_ready");
   } else if (lastPingStatus === "blocked") {
-    $("setup").textContent = "扩展连接被拦截，请在纸燕重新连接当前浏览器。";
+    $("setup").textContent = t(currentLocale, "setup.blocked");
   } else {
-    $("setup").textContent = "当前未连接本机纸燕。待收内容已保存在本机队列，打开纸燕后会自动补送。";
+    $("setup").textContent = t(currentLocale, "setup.offline");
   }
 }
 
@@ -99,49 +138,61 @@ function showFeedbackCard(state, headline, detail = "") {
   card.hidden = false;
 }
 
-function formatFeedbackCard(fb) {
+function formatFeedbackCard(fb, locale = currentLocale) {
   const status = fb.status;
   const title = fb.title || "";
   const mode = fb.savedAs || fb.mode || "";
   if (terminalSuccess.has(status)) {
-    let headline = captions[status] || "已保存";
-    if (mode === "video_ingest") {
-      const kind = collectorLabelFor(fb.url || "") || "视频";
-      if (fb.queuedCapture) headline = `已收入${kind}，正在后台解析封面与字幕 ✓`;
-      else if (status === "annotated") headline = "已在纸燕中（已补充备注或标签）";
-      else if (status === "exists") headline = "已在纸燕中 ✓";
-      else headline = `已收入${kind} ✓`;
+    let headline = caption(status, locale) || t(locale, "feedback.savedFallback");
+    if (status === "annotated") {
+      headline = caption("annotated", locale);
+    } else if (status === "kept") {
+      headline = `${caption("kept", locale)} ✓`;
+    } else if (status === "file_registered") {
+      headline = `${caption("file_registered", locale)} ✓`;
+    } else if (mode === "video_ingest") {
+      const kind = collectorLabelFor(fb.url || "", locale) || t(locale, "badge.video");
+      if (fb.queuedCapture) headline = t(locale, "feedback.videoQueued", {kind});
+      else if (status === "exists") headline = t(locale, "feedback.exists");
+      else headline = t(locale, "feedback.videoSaved", {kind});
     } else if (mode === "page_rich") {
-      if (status === "annotated") headline = "已在纸燕中（已补充备注或标签）";
-      else if (status === "exists") headline = "已在纸燕中 ✓";
-      else if (fb.imagesSaved > 0) {
-        const failedPart = fb.imagesFailed > 0 ? `（${fb.imagesFailed} 张未下载）` : "";
-        headline = `已保存正文与 ${fb.imagesSaved} 张配图${failedPart} ✓`;
+      if (status === "exists") {
+        headline = t(locale, "feedback.exists");
+      } else if (fb.imagesSaved > 0) {
+        headline = fb.imagesFailed > 0
+          ? t(locale, "feedback.pageSavedWithImagesFailed", {saved: fb.imagesSaved, failed: fb.imagesFailed})
+          : t(locale, "feedback.pageSavedWithImages", {saved: fb.imagesSaved});
       } else if (fb.imagesFailed > 0) {
-        headline = `已保存正文（${fb.imagesFailed} 张配图未下载） ✓`;
+        headline = t(locale, "feedback.pageSavedImagesFailed", {failed: fb.imagesFailed});
+      } else if (status === "updated") {
+        headline = `${caption("updated", locale)} ✓`;
       } else {
-        headline = "已保存正文 ✓";
+        headline = t(locale, "feedback.pageSaved");
       }
-    } else if (status !== "annotated" && !headline.endsWith("✓")) {
+    } else if (!headline.endsWith("✓")) {
       headline += " ✓";
     }
     return {state: "good", headline, detail: title};
   }
   if (status === "offline") {
-    return {state: "warn", headline: "已离线暂存，连上纸燕后自动同步", detail: title};
+    return {state: "warn", headline: t(locale, "feedback.offlineQueued"), detail: title};
   }
   if (status === "not_ready") {
-    return {state: "warn", headline: "已暂存，请先打开纸燕", detail: title};
+    return {state: "warn", headline: t(locale, "feedback.notReadyQueued"), detail: title};
   }
   if (status === "retry") {
-    return {state: "warn", headline: captions.retry, detail: title};
+    return {state: "warn", headline: caption("retry", locale), detail: title};
   }
   if (status === "upgrade_required") {
-    return {state: "warn", headline: captions.upgrade_required, detail: title || captions.upgrade_required_detail};
+    return {
+      state: "warn",
+      headline: caption("upgrade_required", locale),
+      detail: title || caption("upgrade_required_detail", locale),
+    };
   }
   return {
     state: "warn",
-    headline: captions[status] || captions.failed,
+    headline: caption(status, locale) || caption("failed", locale),
     detail: title,
   };
 }
@@ -159,8 +210,8 @@ function renderQueuePanel(queueItems) {
     ["upgrade_required", "protocol_error", "offline", "not_ready", "retry"].includes(q.status)
   ).length;
   $("queue-summary").textContent = issueCount
-    ? `待收队列（${queueItems.length} 条 · ${issueCount} 条需留意）`
-    : `待收队列（${queueItems.length} 条）`;
+    ? t(currentLocale, "queue.summaryWithIssues", {total: queueItems.length, issues: issueCount})
+    : t(currentLocale, "queue.summary", {total: queueItems.length});
   list.replaceChildren();
   for (const item of queueItems) {
     const li = document.createElement("li");
@@ -171,11 +222,10 @@ function renderQueuePanel(queueItems) {
     titleEl.className = "queue-title";
     let hostLabel = "";
     try { hostLabel = new URL(item.url).hostname; } catch { hostLabel = item.url; }
-    titleEl.textContent = item.title || hostLabel || "未命名项目";
+    titleEl.textContent = item.title || hostLabel || t(currentLocale, "queue.untitled");
     const subEl = document.createElement("div");
     subEl.className = "queue-sub";
-    const stLabel = queueStatusLabels[item.status] || item.status;
-    subEl.textContent = stLabel;
+    subEl.textContent = queueStatusLabel(item.status);
     if (["upgrade_required", "protocol_error", "offline", "not_ready", "retry"].includes(item.status)) {
       subEl.dataset.tone = "warn";
     }
@@ -186,7 +236,7 @@ function renderQueuePanel(queueItems) {
     if (!item.paused) {
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
-      retryBtn.textContent = "重试";
+      retryBtn.textContent = t(currentLocale, "queue.retry");
       retryBtn.onclick = async () => {
         retryBtn.disabled = true;
         await send("retryItem", {id: item.id});
@@ -197,7 +247,7 @@ function renderQueuePanel(queueItems) {
     const discardBtn = document.createElement("button");
     discardBtn.type = "button";
     discardBtn.className = "discard";
-    discardBtn.textContent = "移除";
+    discardBtn.textContent = t(currentLocale, "queue.discard");
     discardBtn.onclick = async () => {
       discardBtn.disabled = true;
       await send("discardItem", {id: item.id});
@@ -222,9 +272,10 @@ function restoreDraftIfEmpty(draft) {
   if (!$("note").value && !$("tags").value) {
     $("note").value = draft.note || "";
     $("tags").value = Array.isArray(draft.tags) ? draft.tags.join(", ") : String(draft.tags || "");
+    setExtraExpanded(true);
     restoredDraftId = draft.id || null;
     lastDraft = null;
-    return "已为你保留刚才填写的备注与标签。";
+    return t(currentLocale, "feedback.draftRestored");
   }
   return "";
 }
@@ -252,7 +303,7 @@ async function restorePersistedBlockedDraft(url, mode = "") {
   const modeBtn = modeBtnId ? $(modeBtnId) : null;
   if (modeBtn && !modeBtn.disabled) modeBtn.click();
   notice(msg);
-  showFeedbackCard("warn", captions[draft.status] || captions.blocked, msg);
+  showFeedbackCard("warn", caption(draft.status) || caption("blocked"), msg);
   return true;
 }
 
@@ -282,35 +333,33 @@ function updateActiveFeedback(queueItems, feedbacks) {
   const queuedRow = queueItems.find(q => q.id === activeSubmission.id);
   if (queuedRow) {
     if (queuedRow.status === "upgrade_required") {
-      showFeedbackCard("warn", captions.upgrade_required, activeSubmission.title || captions.upgrade_required_detail);
+      showFeedbackCard("warn", caption("upgrade_required"), activeSubmission.title || caption("upgrade_required_detail"));
       return false;
     }
     if (queuedRow.status === "protocol_error") {
-      showFeedbackCard("warn", captions.protocol_error, activeSubmission.title);
+      showFeedbackCard("warn", caption("protocol_error"), activeSubmission.title);
       return false;
     }
     if (queuedRow.status === "offline" || lastPingStatus === "offline") {
-      showFeedbackCard("warn", "已离线暂存，连上纸燕后自动同步", activeSubmission.title);
+      showFeedbackCard("warn", t(currentLocale, "feedback.offlineQueued"), activeSubmission.title);
       return false;
     }
     if (queuedRow.status === "not_ready" || lastPingStatus === "not_ready") {
-      showFeedbackCard("warn", "已暂存，请先打开纸燕", activeSubmission.title);
+      showFeedbackCard("warn", t(currentLocale, "feedback.notReadyQueued"), activeSubmission.title);
       return false;
     }
     if (queuedRow.status === "retry") {
-      showFeedbackCard("warn", captions.retry, activeSubmission.title);
+      showFeedbackCard("warn", caption("retry"), activeSubmission.title);
       return false;
     }
-    showFeedbackCard("saving", "正在收入纸燕…", activeSubmission.title);
+    showFeedbackCard("saving", t(currentLocale, "clip.saving"), activeSubmission.title);
     return true;
   }
   return false;
 }
 
-async function refresh() {
-  const seq = ++refreshed;
-  const state = await send("state");
-  if (seq !== refreshed || !state) return;
+function renderOverviewState(state) {
+  if (!state) return;
   const {
     enabled, visibleOnly, richCapture = false, catchUp, pending, paused,
     last, feedbacks = {}, batch, batchQueueCount = 0,
@@ -328,11 +377,10 @@ async function refresh() {
   $("method").value = richCapture ? "rich" : (visibleOnly ? "visible" : "public");
   $("method").disabled = false;
   $("way").hidden = !enabled && $("scan").hidden;
-  $("sync-info").textContent = richCapture ?
-    "保存已展开正文、引用帖、配图与视频封面，详情页附带已展开回复；不自动下载视频，评论独立于正文。" :
-    visibleOnly ?
-    "仅保存链接和当时已展开的帖子文字，不下载图片或收集评论。" :
-    "在此浏览器点书签后，通过链接获取公开文字。取消书签后保留本地收藏。";
+  $("sync-info").textContent = t(
+    currentLocale,
+    richCapture ? "auto.infoRich" : (visibleOnly ? "auto.infoVisible" : "auto.infoPublic"),
+  );
   $("sync").checked = enabled;
   $("sync").disabled = false;
 
@@ -343,22 +391,31 @@ async function refresh() {
   );
 
   const parts = [];
-  if (pending) parts.push(pending + " 条待收");
-  if (paused) parts.push(paused + " 条书签已暂停，恢复原收录设置后继续");
+  if (pending) parts.push(t(currentLocale, "footer.pending", {count: pending}));
+  if (paused) parts.push(t(currentLocale, "footer.paused", {count: paused}));
   if (last) {
-    const time = new Date(last.at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
-    parts.push("上次 " + time + " · " + (captions[last.status] || ""));
+    const time = new Date(last.at).toLocaleTimeString(currentLocale, {hour: "2-digit", minute: "2-digit"});
+    parts.push(t(currentLocale, "footer.last", {time, caption: caption(last.status)}));
   }
-  $("status").textContent = parts.join(" · ") || "保存到本机 · 不自动调用 AI";
+  $("status").textContent = parts.join(" · ") || t(currentLocale, "footer.defaultStatus");
   $("status").dataset.tone = (lastHasUpgradeRequired || warnings.has(last?.status)) ? "warn" : "";
   $("progress").hidden = !batch || (!pending && $("scan").hidden);
   if (batch) {
-    $("progress").textContent = "补收进度 " + batch.done + "/" + batch.total +
-      (batch.partial ? " · " + batch.partial + " 条需检查" : "") +
-      (batch.rejected ? " · " + batch.rejected + " 条未收，请检查内容" : "") +
-      (batch.skipped ? " · " + batch.skipped + " 条已收或等待中" : "") +
-      (batchQueueCount ? " · 另有 " + batchQueueCount + " 批排队中" : "");
+    $("progress").textContent =
+      t(currentLocale, "footer.batchProgress", {done: batch.done, total: batch.total}) +
+      (batch.partial ? t(currentLocale, "footer.batchPartial", {count: batch.partial}) : "") +
+      (batch.rejected ? t(currentLocale, "footer.batchRejected", {count: batch.rejected}) : "") +
+      (batch.skipped ? t(currentLocale, "footer.batchSkipped", {count: batch.skipped}) : "") +
+      (batchQueueCount ? t(currentLocale, "footer.batchQueued", {count: batchQueueCount}) : "");
   }
+}
+
+async function refresh() {
+  const seq = ++refreshed;
+  const state = await send("state");
+  if (seq !== refreshed || !state) return;
+  lastOverviewState = state;
+  renderOverviewState(state);
 }
 
 async function connect() {
@@ -366,11 +423,23 @@ async function connect() {
   const status = res?.status || "offline";
   lastPingStatus = status;
   const ok = status === "ready";
-  $("connection").textContent = ok ? "本机已连接" : status === "not_ready" ? "资料库未就绪" : "未连接";
-  $("connection").dataset.tone = ok ? "good" : "warn";
+  updateConnectionBadge();
   updateSetupBanner();
   if (ok && (await send("state"))?.pending) await send("retry");
   await refresh();
+}
+
+function selectMode(mode, {byUser = false} = {}) {
+  const btn = $("mode-" + mode);
+  if (!btn || btn.disabled) return false;
+  chosen = mode;
+  if (byUser) userPickedMode = true;
+  notice();
+  for (const other of $("modes").children) {
+    other.setAttribute("aria-pressed", String(other === btn));
+  }
+  $("hint").textContent = btn.dataset.hint || "";
+  return true;
 }
 
 function option(mode, name, hint, disabled = false) {
@@ -379,17 +448,89 @@ function option(mode, name, hint, disabled = false) {
   button.id = "mode-" + mode;
   button.textContent = name;
   button.disabled = disabled;
+  button.dataset.hint = hint;
   button.setAttribute("aria-pressed", "false");
-  if (disabled) button.title = "请先在网页中选中文字";
-  button.onclick = () => {
-    chosen = mode;
-    notice();
-    for (const other of $("modes").children) {
-      other.setAttribute("aria-pressed", String(other === button));
-    }
-    $("hint").textContent = hint;
-  };
+  if (disabled && mode === "selection") {
+    button.title = t(currentLocale, "mode.selectionDisabledTitle");
+  }
+  button.onclick = () => selectMode(mode, {byUser: true});
   $("modes").append(button);
+}
+
+function renderTabModes({preserveChosen = false} = {}) {
+  if (!tabContext) return;
+  const {post, col, clipKind, isX} = tabContext;
+  const label = collectorLabelFor(tab.url, currentLocale);
+  const hint = collectorHintFor(tab.url, currentLocale);
+
+  const badgeText = post ? t(currentLocale, "badge.xPost")
+    : clipKind === "video_ingest" ? (label || t(currentLocale, "badge.video"))
+      : clipKind === "link_only" ? (label || t(currentLocale, "badge.link"))
+        : col ? (label || t(currentLocale, "badge.article"))
+          : isX ? t(currentLocale, "badge.xPage")
+            : t(currentLocale, "badge.article");
+  $("kind-badge").textContent = badgeText;
+  $("kind-badge").hidden = !badgeText;
+
+  $("modes").replaceChildren();
+  let defaultMode;
+  if (post) {
+    option("rich", t(currentLocale, "mode.rich"), t(currentLocale, "mode.richHint"));
+    option("post", t(currentLocale, "mode.post"), t(currentLocale, "mode.postHint"));
+    option("visible", t(currentLocale, "mode.visible"), t(currentLocale, "mode.visibleHint"));
+    defaultMode = selectionCount ? "selection" : "rich";
+  } else if (clipKind === "video_ingest") {
+    option("video", t(currentLocale, "mode.video"), hint || t(currentLocale, "mode.videoHint"));
+    defaultMode = "video";
+  } else if (clipKind === "link_only") {
+    defaultMode = selectionCount ? "selection" : "link";
+  } else if (col?.scriptFile) {
+    option("page", label || t(currentLocale, "mode.page"), hint || t(currentLocale, "mode.collectorPageHint"));
+    defaultMode = selectionCount ? "selection" : "page";
+  } else if (!isX && pageScriptable) {
+    option("page", label || t(currentLocale, "mode.page"), hint || t(currentLocale, "mode.pageHint"));
+    defaultMode = selectionCount ? "selection" : "page";
+  } else {
+    defaultMode = selectionCount ? "selection" : "link";
+  }
+  option(
+    "selection",
+    t(currentLocale, "mode.selection"),
+    t(currentLocale, "mode.selectionHint", {count: selectionCount}),
+    !selectionCount,
+  );
+  option(
+    "link",
+    t(currentLocale, "mode.link"),
+    hint && clipKind === "link_only" ? hint : t(currentLocale, "mode.linkHint"),
+  );
+
+  const targetMode = preserveChosen && chosen && $("mode-" + chosen) && !$("mode-" + chosen).disabled
+    ? chosen
+    : defaultMode;
+  selectMode(targetMode);
+}
+
+function applyLocaleUi(locale) {
+  currentLocale = applyI18nToDom(document, locale);
+  updateLangToggle();
+  setSaveButtonState(submitting);
+  updateConnectionBadge();
+  updateSetupBanner();
+  if (tabContext) {
+    renderTabModes({preserveChosen: true});
+  } else if (tab !== undefined && (!tab?.url || !allowedUrl(canonicalizeClipUrl(tab.url)) || tab.incognito)) {
+    $("title").textContent = t(currentLocale, "editor.openPage");
+  }
+  if (!$("scan").hidden) {
+    $("scan").textContent = t(currentLocale, $("importer").hidden ? "auto.scan" : "auto.backToClip");
+  }
+  if (!$("importer").hidden) {
+    count();
+  }
+  if (lastOverviewState) {
+    renderOverviewState(lastOverviewState);
+  }
 }
 
 async function read(mode) {
@@ -402,15 +543,16 @@ async function read(mode) {
 
 function classifyError(error) {
   const msg = String(error?.message || "");
-  if (msg === "changed") return captions.changed;
-  if (msg === "unsupported" || restrictedPageErrorRe.test(msg)) return captions.unsupported;
-  return captions.capture_failed;
+  if (msg === "changed") return caption("changed");
+  if (msg === "unsupported" || restrictedPageErrorRe.test(msg)) return caption("unsupported");
+  return caption("capture_failed");
 }
 
 async function initTab() {
   [tab] = await chrome.tabs.query({active: true, currentWindow: true});
-  if (!tab?.url || !allowedUrl(canonicalizeClipUrl(tab.url)) || tab.incognito) {
-    $("title").textContent = "打开网页后就能剪藏";
+  if (!tab?.url || hasRawUnsafeQuery(tab.url) || !allowedUrl(canonicalizeClipUrl(tab.url)) || tab.incognito) {
+    tabContext = null;
+    $("title").textContent = t(currentLocale, "editor.openPage");
     $("kind-badge").hidden = true;
     $("auto-section").hidden = true;
     return;
@@ -419,77 +561,82 @@ async function initTab() {
   const post = JianPosts.permalink(tab.url);
   const col = matchCollector(tab.url);
   const clipKind = clipKindFor(tab.url);
-  const label = collectorLabelFor(tab.url);
-  const hint = collectorHintFor(tab.url);
   const isX = JianPosts.isXHost(url.hostname);
+  const canonicalUrl = canonicalizeClipUrl(tab.url);
+
+  tabContext = {url, post, col, clipKind, isX, canonicalUrl};
+  selectionCount = 0;
+  pageScriptable = true;
+  userPickedMode = false;
 
   // Hide X bookmark auto-sync section on non-X pages without altering persisted settings.
   $("auto-section").hidden = !isX;
-
-  const badgeText = post ? "X 帖子"
-    : clipKind === "video_ingest" ? (label || "视频")
-      : clipKind === "link_only" ? (label || "链接")
-        : col ? (label || "网页正文")
-          : isX ? "X 页面"
-            : "网页正文";
-  $("kind-badge").textContent = badgeText;
-  $("kind-badge").hidden = !badgeText;
-
   $("domain").textContent = url.hostname;
-  const canonicalUrl = canonicalizeClipUrl(tab.url);
   const displayTitle = (clipKind === "video_ingest" || clipKind === "link_only")
     ? (cleanTitleWithCollectors(tab.title || "", canonicalUrl) || url.hostname)
     : (tab.title || url.hostname);
   $("title").textContent = displayTitle;
 
+  // Render #clip and #save immediately from tab.url + tab.title (zero startup waterfall).
+  renderTabModes();
+  $("clip").hidden = false;
+  $("save").focus({preventScroll: true});
+
+  // Restore any persisted blocked draft asynchronously without blocking first paint.
+  restorePersistedBlockedDraft(canonicalUrl).catch(() => {});
+
   if (isX) {
     const route = JianPosts.bookmarkRoute(tab.url);
-    const activeBookmarks = route === "bookmarks" || (route === "history" &&
-      await chrome.tabs.sendMessage(tab.id, {kind: "onBookmarks"}, {frameId: 0}).catch(() => false));
-    $("scan").hidden = !activeBookmarks;
-    $("visit").hidden = !$("scan").hidden;
-    if (!$("scan").hidden) $("way").hidden = false;
+    const applyBookmarkControls = activeBookmarks => {
+      $("scan").hidden = !activeBookmarks;
+      $("visit").hidden = !$("scan").hidden;
+      if (!$("scan").hidden) $("way").hidden = false;
+    };
+    if (route === "bookmarks") {
+      applyBookmarkControls(true);
+    } else if (route === "history") {
+      applyBookmarkControls(false);
+      chrome.tabs.sendMessage(tab.id, {kind: "onBookmarks"}, {frameId: 0})
+        .then(ok => applyBookmarkControls(Boolean(ok)))
+        .catch(() => {});
+    } else {
+      applyBookmarkControls(false);
+    }
   }
 
-  const page = await read("inspect").catch(() => ({}));
-  const selection = page.selection || 0;
-  let defaultMode;
-  if (post) {
-    option("post", "公开帖子", "通过 X 的公开链接取得文字。引用帖和媒体请看原帖。");
-    option("visible", "仅可见文字", "仅保存当时已展开的帖子文字，不下载图片或收集评论。");
-    option("rich", "完整帖子", "保存正文、引用帖、配图、封面与详情页已展开回复；不下载视频，评论独立于正文。");
-    defaultMode = selection ? "selection" : "post";
-  } else if (clipKind === "video_ingest") {
-    option(
-      "video",
-      "收藏视频",
-      hint || "仅保存视频链接、干净标题和封面预览，由纸燕在后台解析字幕与详情（不抓取网页评论）。",
-    );
-    defaultMode = "video";
-  } else if (clipKind === "link_only") {
-    defaultMode = selection ? "selection" : "link";
-  } else if (col?.scriptFile) {
-    option(
-      "page",
-      label || "网页正文",
-      hint || "保存可见正文、配图与已展开评论（不下载视频，评论独立于正文）。",
-    );
-    defaultMode = selection ? "selection" : "page";
-  } else if (!isX && page.url) {
-    option(
-      "page",
-      label || "网页正文",
-      hint || "保存正文、配图与图表（离线归档）。",
-    );
-    defaultMode = selection ? "selection" : "page";
-  } else {
-    defaultMode = selection ? "selection" : "link";
+  // Skip inspect on video_ingest and link_only pages; run asynchronously elsewhere.
+  if (clipKind !== "video_ingest" && clipKind !== "link_only") {
+    read("inspect").then(page => {
+      const nextSelection = page?.selection || 0;
+      const nextScriptable = Boolean(page?.url);
+      if (nextSelection === selectionCount && nextScriptable === pageScriptable) return;
+      selectionCount = nextSelection;
+      pageScriptable = nextScriptable;
+      const shouldPreserve = userPickedMode || submitting || (nextSelection === 0 && pageScriptable);
+      renderTabModes({preserveChosen: shouldPreserve});
+    }).catch(() => {
+      if (!isX && !col && pageScriptable) {
+        pageScriptable = false;
+        renderTabModes({preserveChosen: userPickedMode || submitting});
+      }
+    });
   }
-  option("selection", "选中文字", "仅保存选中的 " + selection + " 个字，最多 8,000 字。", !selection);
-  option("link", "只存链接", hint && clipKind === "link_only" ? hint : "保留标题和原链接，不读取正文或下载文件。");
-  $("clip").hidden = false;
-  $("mode-" + defaultMode).click();
-  await restorePersistedBlockedDraft(canonicalUrl);
+}
+
+$("extra-toggle").onclick = () => setExtraExpanded(true, {focusNote: true});
+$("lang-toggle").onclick = async () => {
+  const next = currentLocale === "en-US" ? "zh-CN" : "en-US";
+  const saved = await setLocale(next);
+  applyLocaleUi(saved);
+};
+
+for (const field of [$("note"), $("tags")]) {
+  field.addEventListener("keydown", event => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      $("clip").requestSubmit();
+    }
+  });
 }
 
 $("clip").addEventListener("submit", async event => {
@@ -499,44 +646,46 @@ $("clip").addEventListener("submit", async event => {
   setSaveButtonState(true);
   $("retry").hidden = true;
   notice();
-  showFeedbackCard("saving", "正在收入纸燕…", $("title").textContent || "");
+  showFeedbackCard("saving", t(currentLocale, "clip.saving"), $("title").textContent || "");
   try {
     const [active] = await chrome.tabs.query({active: true, currentWindow: true});
     if (active?.id !== tab.id || !samePageUrl(active.url, tab.url)) {
-      showFeedbackCard("warn", captions.changed);
-      return notice(captions.changed);
+      showFeedbackCard("warn", caption("changed"));
+      return notice(caption("changed"));
     }
     let clip;
     if (chosen === "video") {
       // NEVER call readRichPage() or inject raster.js on video_ingest pages.
+      const videoMetaCfg = videoMetaConfigFor(tab.url);
       const [meta] = await chrome.scripting.executeScript({
         target: {tabId: tab.id},
         func: readVideoMeta,
+        ...(videoMetaCfg ? {args: [videoMetaCfg]} : {}),
       });
       if (!meta?.result?.url || !samePageUrl(meta.result.url, tab.url)) {
-        showFeedbackCard("warn", captions.changed);
-        return notice(captions.changed);
+        showFeedbackCard("warn", caption("changed"));
+        return notice(caption("changed"));
       }
       const canonicalUrl = canonicalizeClipUrl(meta.result.url);
       const cleanTitle = cleanTitleWithCollectors(meta.result.title || tab.title || "", canonicalUrl);
       clip = {
         mode: "video_ingest",
-        url: canonicalUrl,
+        url: meta.result.url,
         title: cleanTitle,
         ...(meta.result.cover_preview_url ? {cover_preview_url: meta.result.cover_preview_url} : {}),
       };
     } else if (chosen === "visible") {
       const result = await chrome.tabs.sendMessage(tab.id, {kind: "postText"}, {frameId: 0});
       if (!result || result.url !== JianPosts.permalink(tab.url)) {
-        showFeedbackCard("warn", captions.changed);
-        return notice(captions.changed);
+        showFeedbackCard("warn", caption("changed"));
+        return notice(caption("changed"));
       }
       clip = {mode: "post_visible", url: result.url, text: result.text || ""};
     } else if (chosen === "rich") {
       const result = await chrome.tabs.sendMessage(tab.id, {kind: "postSnapshot"}, {frameId: 0});
       if (!result || result.url !== JianPosts.permalink(tab.url)) {
-        showFeedbackCard("warn", captions.changed);
-        return notice(captions.changed);
+        showFeedbackCard("warn", caption("changed"));
+        return notice(caption("changed"));
       }
       clip = result.snapshot
         ? {mode: "post_rich", url: result.url, snapshot: result.snapshot}
@@ -544,11 +693,11 @@ $("clip").addEventListener("submit", async event => {
     } else if (chosen === "post") {
       clip = {mode: "post", url: JianPosts.permalink(tab.url)};
     } else if (chosen === "link") {
-      clip = {mode: "link", url: canonicalizeClipUrl(tab.url), title: tab.title?.slice(0, 300)};
+      clip = {mode: "link", url: tab.url, title: tab.title?.slice(0, 300)};
     } else if (chosen === "page") {
       if (clipKindFor(tab.url) === "link_only") {
         const canonicalUrl = canonicalizeClipUrl(tab.url);
-        clip = {mode: "link", url: canonicalUrl, title: cleanTitleWithCollectors(tab.title || "", canonicalUrl)};
+        clip = {mode: "link", url: tab.url, title: cleanTitleWithCollectors(tab.title || "", canonicalUrl)};
       } else {
         const col = matchCollector(tab.url);
         const readGlobal = col?.readGlobal || col?.globalName;
@@ -560,14 +709,14 @@ $("clip").addEventListener("submit", async event => {
             args: [readGlobal, col.readMethod],
           });
           if (!res?.result?.url || !samePageUrl(res.result.url, tab.url)) {
-            showFeedbackCard("warn", captions.changed);
-            return notice(captions.changed);
+            showFeedbackCard("warn", caption("changed"));
+            return notice(caption("changed"));
           }
           if (res.result.error) {
-            showFeedbackCard("warn", captions[res.result.error] || captions.failed);
-            return notice(captions[res.result.error]);
+            showFeedbackCard("warn", caption(res.result.error));
+            return notice(caption(res.result.error));
           }
-          clip = {mode: "page_rich", ...res.result, url: canonicalizeClipUrl(res.result.url)};
+          clip = {mode: "page_rich", ...res.result, url: res.result.url};
         } else {
           await chrome.scripting.executeScript({target: {tabId: tab.id}, files: ["raster.js"]});
           const [rich] = await chrome.scripting.executeScript({
@@ -576,23 +725,23 @@ $("clip").addEventListener("submit", async event => {
             args: [metaSelectorsFor(tab.url)],
           });
           if (!samePageUrl(rich?.result?.url, tab.url)) {
-            showFeedbackCard("warn", captions.changed);
-            return notice(captions.changed);
+            showFeedbackCard("warn", caption("changed"));
+            return notice(caption("changed"));
           }
           if (rich.result.error) {
-            showFeedbackCard("warn", captions[rich.result.error] || captions.failed);
-            return notice(captions[rich.result.error]);
+            showFeedbackCard("warn", caption(rich.result.error));
+            return notice(caption(rich.result.error));
           }
-          clip = {mode: "page_rich", ...rich.result, url: canonicalizeClipUrl(rich.result.url)};
+          clip = {mode: "page_rich", ...rich.result, url: rich.result.url};
         }
       }
     } else {
       const {source, ...page} = await read(chosen);
       if (page.error) {
-        showFeedbackCard("warn", captions[page.error] || captions.failed);
-        return notice(captions[page.error]);
+        showFeedbackCard("warn", caption(page.error));
+        return notice(caption(page.error));
       }
-      clip = {mode: chosen, ...page, url: source || canonicalizeClipUrl(page.url)};
+      clip = {mode: chosen, ...page, url: source || page.url};
     }
     const rawNote = $("note").value;
     const rawTags = $("tags").value;
@@ -600,14 +749,14 @@ $("clip").addEventListener("submit", async event => {
     clip.tags = [...new Set(rawTags.split(/[,，]/).map(t => t.trim()).filter(Boolean))];
     const check = payload(clip);
     if (check.error) {
-      showFeedbackCard("warn", captions[check.error] || captions.failed);
-      return notice(captions[check.error]);
+      showFeedbackCard("warn", caption(check.error));
+      return notice(caption(check.error));
     }
     const draftToClear = restoredDraftId || "";
     const result = await send("save", {clip, sourceDraftId: draftToClear});
     if (!result) {
-      showFeedbackCard("warn", captions.failed);
-      return notice(captions.failed);
+      showFeedbackCard("warn", caption("failed"));
+      return notice(caption("failed"));
     }
     if (result.status === "already_queued" && result.item) {
       activeSubmission = {
@@ -617,14 +766,14 @@ $("clip").addEventListener("submit", async event => {
         mode: result.item.mode || clip.mode,
         url: result.item.url || clip.url,
       };
-      showFeedbackCard("saving", captions.already_queued, activeSubmission.title);
+      showFeedbackCard("saving", caption("already_queued"), activeSubmission.title);
       await refresh();
       return;
     }
     if (result.status !== "queued") {
       const tone = result.status === "exists" ? "good" : "warn";
-      showFeedbackCard(tone, captions[result.status] || captions.failed, clip.title || "");
-      return notice(result.status === "exists" ? "" : (captions[result.status] || captions.failed));
+      showFeedbackCard(tone, caption(result.status), clip.title || "");
+      return notice(result.status === "exists" ? "" : caption(result.status));
     }
     if (result.item) {
       restoredDraftId = null;
@@ -636,10 +785,11 @@ $("clip").addEventListener("submit", async event => {
         mode: result.item.mode || clip.mode,
         url: result.item.url || clip.url,
       };
-      showFeedbackCard("saving", "正在收入纸燕…", activeSubmission.title);
+      showFeedbackCard("saving", t(currentLocale, "clip.saving"), activeSubmission.title);
     }
     $("note").value = "";
     $("tags").value = "";
+    setExtraExpanded(false);
     submitting = false;
     setSaveButtonState(false);
     await refresh();
@@ -665,8 +815,8 @@ async function updateSync(event) {
   if (tab?.url && JianPosts.bookmarkRoute(tab.url)) {
     await chrome.tabs.sendMessage(tab.id, {kind: "refreshWatch"}, {frameId: 0}).catch(() => {});
   }
-  if (state.enabled !== enabled) notice(captions.failed);
-  else if (event.target === $("sync") && enabled) notice("已开启。安装前打开的 X 页面请先刷新。");
+  if (state.enabled !== enabled) notice(caption("failed"));
+  else if (event.target === $("sync") && enabled) notice(t(currentLocale, "auto.enabledRefreshHint"));
   else notice();
   await refresh();
 }
@@ -679,9 +829,14 @@ $("retry").onclick = async () => {
 
 function count() {
   const n = $("posts").querySelectorAll("input:checked").length;
-  $("import").textContent = "补收所选" + (n ? " · " + n : "");
+  $("import").textContent = n
+    ? t(currentLocale, "importer.importCount", {count: n})
+    : t(currentLocale, "importer.import");
   $("import").disabled = !n;
-  $("all").textContent = n === $("posts").children.length ? "取消全选" : "全选";
+  $("all").textContent = t(
+    currentLocale,
+    n === $("posts").children.length ? "importer.deselectAll" : "importer.selectAll",
+  );
 }
 
 $("scan").onclick = async () => {
@@ -689,12 +844,12 @@ $("scan").onclick = async () => {
   if (!$("importer").hidden) {
     $("editor").hidden = false;
     $("importer").hidden = true;
-    $("scan").textContent = "补收当前页的书签";
+    $("scan").textContent = t(currentLocale, "auto.scan");
     return;
   }
   const posts = await chrome.tabs.sendMessage(tab.id, {kind: "scan"}, {frameId: 0}).catch(() => null);
-  if (!posts) return notice("请刷新一次 X 书签页后再试。");
-  if (!posts.length) return notice("没有识别到已加载的书签，请等待加载或往下滚动后再试。");
+  if (!posts) return notice(t(currentLocale, "importer.refreshNeeded"));
+  if (!posts.length) return notice(t(currentLocale, "importer.noneFound"));
   $("posts").replaceChildren();
   for (const {url, preview} of posts) {
     const label = document.createElement("label");
@@ -712,7 +867,7 @@ $("scan").onclick = async () => {
   }
   $("editor").hidden = true;
   $("importer").hidden = false;
-  $("scan").textContent = "返回剪藏";
+  $("scan").textContent = t(currentLocale, "auto.backToClip");
   count();
 };
 $("all").onclick = () => {
@@ -729,7 +884,7 @@ $("import").onclick = async () => {
   const picked = await chrome.tabs.sendMessage(tab.id, {kind: "picked", urls,
     visibleOnly: visibleOnly || rich, rich}, {frameId: 0}).catch(() => null);
   if (!picked || picked.length !== urls.length) {
-    notice("书签列表已变化，请返回后重新选择。");
+    notice(t(currentLocale, "importer.listChanged"));
     count();
     return;
   }
@@ -742,14 +897,23 @@ $("import").onclick = async () => {
     }
   }
   if (lastStatus === "queued") $("scan").click();
-  else notice(captions[lastStatus] || captions.failed);
+  else notice(caption(lastStatus));
   count();
   await refresh();
 };
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local") refresh();
+  if (area !== "local") return;
+  if (LOCALE_STORAGE_KEY in changes) {
+    applyLocaleUi(normalizeLocale(changes[LOCALE_STORAGE_KEY]?.newValue));
+  }
+  refresh();
 });
+
+getLocale().then(loc => {
+  if (loc !== currentLocale) applyLocaleUi(loc);
+  else updateLangToggle();
+}).catch(() => {});
 initTab().catch(err => notice(classifyError(err)));
 refresh();
 connect();
