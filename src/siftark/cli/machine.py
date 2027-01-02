@@ -8,37 +8,17 @@ and can NEVER self-approve sensitive actions.
 
 from __future__ import annotations
 
+import inspect
 import json
 import platform
 import shutil
 import sqlite3
 import sys
 from contextlib import closing, contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from siftark.application.capabilities import (
-    InteractionContext,
-    build_registry,
-    get_action,
-    list_actions,
-    request_transcription_action,
-)
-from siftark.application.capabilities.processing import (
-    jobs_get,
-    jobs_list,
-    transcription_status,
-)
-from siftark.application.capabilities.resources import (
-    documents_read,
-    inspect_resource,
-    list_resources,
-    resolve_resource,
-    search_library,
-)
-from siftark.asr.destination import classify_asr_endpoint, probe_local_asr
-from siftark.catalog import MIGRATIONS, current_version
-from siftark.policy import PolicyLoadError, load_policy
-from siftark.service.config import LibraryConfig
+if TYPE_CHECKING:
+    from siftark.service.config import LibraryConfig
 
 SCHEMA = "siftark.cli/v1"
 
@@ -69,6 +49,8 @@ def emit(
 
 
 def _schema_mismatch_exit(cfg: LibraryConfig, op: str) -> int | None:
+    from siftark.catalog import MIGRATIONS, current_version
+
     if not cfg.catalog_path.is_file():
         return None
     with _ro_conn(cfg) as conn:
@@ -150,13 +132,54 @@ def _ro_conn(cfg: LibraryConfig):
 
 
 def _safe_load_policy(cfg: LibraryConfig):
+    from siftark.policy import PolicyLoadError, load_policy
+
     try:
         return load_policy(cfg.policy_path)
     except PolicyLoadError:
         return None
 
 
+def _run_plugin_health_check(hc: Any, cfg: LibraryConfig) -> dict[str, Any]:
+    """Execute one plugin ``HealthCheck`` in an isolated read-only envelope."""
+    try:
+        sig = inspect.signature(hc.check)
+        accepts_arg = any(
+            p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+            for p in sig.parameters.values()
+        )
+        raw = hc.check(cfg) if accepts_arg else hc.check()
+    except Exception as exc:  # noqa: BLE001 — isolate faulty plugins without crashing doctor
+        return {
+            "id": hc.id,
+            "label": hc.label,
+            "ok": False,
+            "status": "error",
+            "message": f"health check failed ({type(exc).__name__})",
+        }
+    if isinstance(raw, dict):
+        ok = bool(raw.get("ok", True))
+        return {
+            "id": hc.id,
+            "label": hc.label,
+            "ok": ok,
+            "status": str(raw.get("status") or ("ok" if ok else "degraded")),
+            "message": str(raw.get("message") or ""),
+        }
+    ok = bool(raw)
+    return {
+        "id": hc.id,
+        "label": hc.label,
+        "ok": ok,
+        "status": "ok" if ok else "degraded",
+        "message": "",
+    }
+
+
 def _ro_capabilities(cfg: LibraryConfig, *, domain: str | None, probe_asr: bool) -> dict[str, Any]:
+    from siftark.application.capabilities import build_registry
+    from siftark.asr.destination import classify_asr_endpoint, probe_local_asr
+
     policy = _safe_load_policy(cfg)
     reg = build_registry()
     caller = "cli"
@@ -186,7 +209,11 @@ def _ro_capabilities(cfg: LibraryConfig, *, domain: str | None, probe_asr: bool)
                 "availability": avail,
             }
         )
-    asr_probe = probe_local_asr(policy.asr.endpoint) if probe_asr and policy is not None else None
+    asr_probe = (
+        probe_local_asr(policy.asr.endpoint, policy=policy)
+        if probe_asr and policy is not None
+        else None
+    )
     return {
         "schema": SCHEMA,
         "caller": caller,
@@ -203,10 +230,15 @@ def _ro_capabilities(cfg: LibraryConfig, *, domain: str | None, probe_asr: bool)
 
 
 def _ro_doctor(cfg: LibraryConfig, *, probe_asr: bool) -> dict[str, Any]:
+    from siftark.adapters.ytdlp_output import find_ytdlp
+    from siftark.asr.destination import classify_asr_endpoint, probe_local_asr
+    from siftark.catalog import MIGRATIONS, current_version
     from siftark.desktop.browser_link import browser_host_status
-    from siftark.plugins import get_plugins
+    from siftark.plugins import get_license_context, get_plugins, iter_health_checks
     from siftark.search.embeddings import embedding_cache_status
+    from siftark.service.user_config import load_user_config
 
+    user_cfg = load_user_config()
     policy = _safe_load_policy(cfg)
     catalog_exists = cfg.catalog_path.is_file()
     schema_ver: int | None = None
@@ -215,25 +247,63 @@ def _ro_doctor(cfg: LibraryConfig, *, probe_asr: bool) -> dict[str, Any]:
         with _ro_conn(cfg) as conn:
             schema_ver = current_version(conn)
     asr_mode = classify_asr_endpoint(policy.asr.endpoint) if policy else "invalid"
-    asr_probe = probe_local_asr(policy.asr.endpoint) if probe_asr and policy is not None else None
+    asr_probe = (
+        probe_local_asr(policy.asr.endpoint, policy=policy)
+        if probe_asr and policy is not None
+        else None
+    )
     embeddings = embedding_cache_status()
+    license_ctx = get_license_context()
+    health_checks = [_run_plugin_health_check(hc, cfg) for hc in iter_health_checks()]
     plugins = [
         {
             "name": p.name,
             "version": p.version,
+            "api_version": p.api_version,
             "platforms": [plat.id for plat in p.platforms],
             "browsers": [b.id for b in p.browsers],
             "vault": p.vault_provider.id if p.vault_provider is not None else None,
+            "sync": p.sync_provider.id if p.sync_provider is not None else None,
         }
         for p in get_plugins()
     ]
+    hints: list[str] = []
+    if not catalog_exists:
+        hints.append(
+            f"Run `siftark init --root {cfg.library_root}` to initialize a library here, "
+            "or set SIFTARK_LIBRARY_ROOT / config.json to an existing library."
+        )
+    elif schema_ver != expected_ver:
+        hints.append(
+            f"Catalog schema is v{schema_ver} (expected v{expected_ver}); "
+            "back up first, then run `siftark init` or open Siftark desktop to upgrade."
+        )
+    if policy is None and catalog_exists:
+        hints.append(
+            f"policy.json is missing or invalid at {cfg.policy_path}; "
+            "run `siftark init` to create defaults or repair policy.json."
+        )
     return {
         "library_root": str(cfg.library_root),
+        "config_path": str(user_cfg.config_path),
+        "secrets_dir": str(user_cfg.secrets_dir),
+        "backup_root": str(user_cfg.backup_root),
+        "platform": sys.platform,
         "catalog_exists": catalog_exists,
         "schema_version": schema_ver,
         "expected_schema_version": expected_ver,
         "schema_ok": schema_ver == expected_ver if schema_ver is not None else False,
         "policy_ok": policy is not None,
+        "license": {
+            "tier": license_ctx.tier,
+            "edition": license_ctx.edition,
+            "capabilities": sorted(license_ctx.capabilities),
+            "seats": license_ctx.seats,
+            "expires_at": license_ctx.expires_at,
+            "verified_offline": license_ctx.verified_offline,
+        },
+        "health_checks": health_checks,
+        "hints": hints,
         "local_asr": {
             "endpoint_mode": asr_mode,
             "auto_transcription_enabled": bool(policy.auto_transcription.enabled)
@@ -243,13 +313,15 @@ def _ro_doctor(cfg: LibraryConfig, *, probe_asr: bool) -> dict[str, Any]:
             "probe": asr_probe,
         },
         "environment": {
+            "platform": sys.platform,
             "python": platform.python_version(),
-            "yt_dlp": shutil.which("yt-dlp"),
+            "yt_dlp": find_ytdlp(),
             "ffmpeg": shutil.which("ffmpeg"),
             "cwebp": shutil.which("cwebp"),
             "embeddings": embeddings,
             "browser_host": browser_host_status(),
             "plugins": plugins,
+            "health_checks": health_checks,
         },
     }
 
@@ -264,6 +336,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
 
     try:
         if cmd == "version":
+            from siftark.catalog import MIGRATIONS
+
             return emit(
                 op="version",
                 ok=True,
@@ -298,6 +372,13 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             )
 
         if cmd == "resources":
+            from siftark.application.capabilities import InteractionContext
+            from siftark.application.capabilities.resources import (
+                inspect_resource,
+                list_resources,
+                resolve_resource,
+            )
+
             sub = args.resources_cmd
             with _ro_conn(cfg) as conn:
                 if sub == "list":
@@ -349,6 +430,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
         if cmd == "video":
             sub = args.video_cmd
             if sub == "status":
+                from siftark.application.capabilities.processing import transcription_status
+
                 policy = _safe_load_policy(cfg)
                 with _ro_conn(cfg) as conn:
                     data = transcription_status(
@@ -377,6 +460,10 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
                         "request_flag_required",
                         "外部命令行只能提交待确认申请，请加 --request。",
                     )
+                from siftark.application.capabilities import (
+                    InteractionContext,
+                    request_transcription_action,
+                )
                 from siftark.service import ClipService
 
                 rid = extra.get("resource_id") or args.id
@@ -408,6 +495,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             return _error("video", "unknown_subcommand", "未知的 video 子命令。")
 
         if cmd == "actions":
+            from siftark.application.capabilities import get_action, list_actions
+
             sub = args.actions_cmd
             with _ro_conn(cfg) as conn:
                 if sub == "get":
@@ -429,6 +518,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             return _error("actions", "unknown_subcommand", "未知的 actions 子命令。")
 
         if cmd == "jobs":
+            from siftark.application.capabilities.processing import jobs_get, jobs_list
+
             sub = args.jobs_cmd
             with _ro_conn(cfg) as conn:
                 if sub == "get":
@@ -450,6 +541,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             return _error("jobs", "unknown_subcommand", "未知的 jobs 子命令。")
 
         if cmd == "search-json":
+            from siftark.application.capabilities.resources import search_library
+
             query_val = _strict_str(
                 extra.get("query", None),
                 field="query",
@@ -469,6 +562,8 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
 
         if cmd == "documents":
             if args.documents_cmd == "read":
+                from siftark.application.capabilities.resources import documents_read
+
                 with _ro_conn(cfg) as conn:
                     data = documents_read(
                         conn,
@@ -486,6 +581,7 @@ def run_machine_command(args: Any, cfg: LibraryConfig) -> int:
             return _error("documents", "unknown_subcommand", "未知的 documents 子命令。")
 
         if cmd in ("capture-req", "summary-req", "translate-req", "index-req"):
+            from siftark.application.capabilities import InteractionContext, build_registry
             from siftark.service import ClipService
 
             if not getattr(args, "request", False):

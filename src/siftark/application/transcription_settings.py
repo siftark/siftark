@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 
 import jsonschema
 from pydantic import SecretStr
@@ -59,7 +60,11 @@ def load_transcription_settings(service: Any) -> dict[str, Any]:
 
 
 def probe_transcription_service(service: Any, *, transport=None) -> dict[str, Any]:
-    return probe_local_asr(service.policy.asr.endpoint, transport=transport)
+    return probe_local_asr(
+        service.policy.asr.endpoint,
+        policy=service.policy,
+        transport=transport,
+    )
 
 
 def revoke_auto_policy_grants(conn, *, reason: str = "policy_changed") -> int:
@@ -190,6 +195,29 @@ def _save_transcription_settings_locked(
     return load_transcription_settings(service)
 
 
+def _loopback_host_port_origin(url: str) -> tuple[str, int, str] | None:
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    raw_host = parts.hostname.lower()
+    if raw_host.endswith(".."):
+        return None
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not host:
+        return None
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    origin = f"{scheme}://{host_fmt}" if port is None else f"{scheme}://{host_fmt}:{port}"
+    return host, eff_port, origin
+
+
 def save_asr_endpoint(
     service: Any,
     *,
@@ -229,6 +257,20 @@ def save_asr_endpoint(
             elif unbind_key:
                 asr_doc["key_ref"] = "env:SIFTARK_ASR_API_KEY"
             doc["asr"] = asr_doc
+            target = _loopback_host_port_origin(cleaned)
+            if target is not None:
+                want_host, want_port, origin = target
+                net_doc = dict(doc.get("network") or {})
+                allowlist = [str(item) for item in (net_doc.get("local_service_allowlist") or [])]
+                already = any(
+                    (parsed := _loopback_host_port_origin(entry)) is not None
+                    and (parsed[0], parsed[1]) == (want_host, want_port)
+                    for entry in allowlist
+                )
+                if not already:
+                    allowlist.append(origin)
+                    net_doc["local_service_allowlist"] = allowlist
+                    doc["network"] = net_doc
             jsonschema.validate(doc, POLICY_SCHEMA)
         if old_fp and old_fp != new_fp:
             with service.catalog_connection() as conn:

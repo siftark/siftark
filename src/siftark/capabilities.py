@@ -9,10 +9,10 @@ CLI 与文档共用同一份事实源。
    :class:`EvidenceRef`（kind ∈ implemented | offline_proof | live_proof，
    where 指向代码/测试/verification-log 节名）。live 证明会过期，展示时
    只按 verification-log 节名引用，不宣称「永远可用」。
-2. **未实现就是未实现**：抖音平台字幕/ASR 受 a_bogus 签名层风控当前不可用
-   （P06 实测 403）——能力集合如实排除该项，绝不因为在代码里「看得到
-   适配器目录」就宣称可用。YouTube 已交付单条获取（R02-S01：元信息 +
-   平台字幕），但媒体下载/授权转写未接——能力集合如实不含这两项。
+2. **未实现就是未实现**：未交付或受上游风控/鉴权限制的能力如实排除，
+   绝不因为在代码里「看得到适配器目录」就宣称可用。YouTube 已交付单条
+   获取（元信息 + 平台字幕 + 原站观看），但媒体下载/授权转写未接——能力
+   集合如实不含这两项。
 3. **能力存在 ≠ 流程打通**：视觉 provider（DeepSeekVisionProvider，P13）
    的 OCR 能力存在，但完整入库流程未接——单独列在 INPUT_ROUTES 状态里，
    不并入任何平台的 capabilities。
@@ -34,7 +34,9 @@ __all__ = [
     "CAP_ORIGIN_PLAY",
     "CAP_LOCAL_PLAY",
     "CAPABILITY_LABELS",
+    "CAPABILITY_LABELS_EN",
     "EVIDENCE_LABELS",
+    "EVIDENCE_LABELS_EN",
     "EVIDENCE_ORDER",
     "EvidenceKind",
     "EvidenceRef",
@@ -68,6 +70,15 @@ CAPABILITY_LABELS: dict[str, str] = {
     CAP_LOCAL_PLAY: "本地播放",
 }
 
+CAPABILITY_LABELS_EN: dict[str, str] = {
+    CAP_METADATA: "Metadata",
+    CAP_PLATFORM_SUBTITLE: "Platform Subtitles",
+    CAP_ARTICLE_FULLTEXT: "Full Article",
+    CAP_AUTHORIZED_ASR: "Authorized ASR",
+    CAP_ORIGIN_PLAY: "Origin Playback",
+    CAP_LOCAL_PLAY: "Local Playback",
+}
+
 #: 证据级别：实现存在 → 离线证明 → 最近 live 证明（强度递增；
 #: live 证明只代表「当时实测可用」，不保证未来）
 EvidenceKind = str
@@ -76,6 +87,12 @@ EVIDENCE_LABELS: dict[str, str] = {
     "implemented": "已实现（代码存在）",
     "offline_proof": "离线证明（fixture 测试）",
     "live_proof": "live 证明（verification-log 节）",
+}
+
+EVIDENCE_LABELS_EN: dict[str, str] = {
+    "implemented": "Implemented (code present)",
+    "offline_proof": "Offline proof (fixture tests)",
+    "live_proof": "Live proof (verification-log section)",
 }
 
 
@@ -106,6 +123,10 @@ class PlatformCapability:
     limits: tuple[str, ...] = ()
     #: 证据（平台至少一条；能力为空=未实现时同样要给「未实现」的出处）
     evidence: tuple[EvidenceRef, ...] = ()
+    #: 可选英文展示字段（默认沿用主字段，不改变既有快照哈希）
+    display_name_en: str | None = None
+    login_note_en: str | None = None
+    limits_en: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         unknown = self.capabilities - frozenset(CAPABILITY_LABELS)
@@ -244,28 +265,45 @@ INPUT_ROUTES: dict[str, InputRoute] = {
 # ---------------------------------------------------------------------------
 
 
-def as_rows() -> list[dict[str, object]]:
+def as_rows(locale: str = "zh-CN") -> list[dict[str, object]]:
     """Capability table -> display rows (core OSS + installed platform plugins)."""
+    from siftark.i18n import normalize_locale
+
+    is_en = normalize_locale(locale) == "en-US"
+    cap_labels = CAPABILITY_LABELS_EN if is_en else CAPABILITY_LABELS
+    ev_labels = EVIDENCE_LABELS_EN if is_en else EVIDENCE_LABELS
     rows: list[dict[str, object]] = []
     for cap in all_platform_capabilities().values():
-        caps = (
-            "未实现（获取适配器未接）"
-            if not cap.capabilities
-            else "、".join(CAPABILITY_LABELS[k] for k in CAPABILITY_LABELS if k in cap.capabilities)
-        )
-        login = "需登录" if cap.login_required else "无需登录"
-        if cap.login_note:
-            login = f"{login}；{cap.login_note}"
+        if not cap.capabilities:
+            caps = (
+                "Not implemented (adapter unavailable)"
+                if is_en
+                else "未实现（获取适配器未接）"
+            )
+        else:
+            sep = ", " if is_en else "、"
+            caps = sep.join(cap_labels[k] for k in cap_labels if k in cap.capabilities)
+        if is_en:
+            login = "Login required" if cap.login_required else "No login required"
+            note = cap.login_note_en or cap.login_note
+            if note:
+                login = f"{login}; {note}"
+            display_name = cap.display_name_en or cap.display_name
+            limits = list(cap.limits_en or cap.limits)
+        else:
+            login = "需登录" if cap.login_required else "无需登录"
+            if cap.login_note:
+                login = f"{login}；{cap.login_note}"
+            display_name = cap.display_name
+            limits = list(cap.limits)
         rows.append(
             {
                 "platform": cap.platform,
-                "display_name": cap.display_name,
+                "display_name": display_name,
                 "capabilities": caps,
                 "login": login,
-                "limits": list(cap.limits),
-                "evidence_levels": [
-                    EVIDENCE_LABELS[k] for k in cap.evidence_levels
-                ],
+                "limits": limits,
+                "evidence_levels": [ev_labels[k] for k in cap.evidence_levels],
             }
         )
     return rows

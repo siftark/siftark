@@ -261,7 +261,7 @@ def _result(
 def _state_next_action(state: JobState, category: str | None = None) -> str:
     """Explicit retries give action-specific recovery instructions for four states."""
     if state is JobState.NEEDS_LOGIN:
-        return "需要登录态：等待用户用 ego-browser 路线刷新凭证后再 refetch"
+        return "需要登录态：请通过浏览器剪藏刷新或导出后导入，再执行 refetch"
     if state is JobState.NEEDS_CLIENT:
         return "需要客户端/渲染环境（或该平台适配器未就绪）：人工取得内容后走文件导入"
     if state is JobState.RETRYABLE_FAILURE:

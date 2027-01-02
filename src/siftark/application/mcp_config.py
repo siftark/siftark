@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from siftark.paths import claude_desktop_config_hint
+
 __all__ = ["build_mcp_config", "resolve_mcp_command"]
 
 
@@ -81,7 +83,7 @@ def build_mcp_config(library_root: Path | str) -> dict[str, Any]:
             "id": "claude_desktop",
             "name": "Claude Desktop",
             "format": "json",
-            "path_hint": "~/Library/Application Support/Claude/claude_desktop_config.json",
+            "path_hint": claude_desktop_config_hint(),
             "snippet": json_snippet,
         },
         {

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from siftark.policy.engine import classify_asr_endpoint, endpoint_fingerprint
+from siftark.policy.network import LOCAL_MODEL, NetworkForbidden, NetworkGuard
 
 __all__ = [
     "classify_asr_endpoint",
@@ -25,12 +26,14 @@ def _models_url(endpoint: str) -> str:
 def probe_local_asr(
     endpoint: str,
     *,
+    policy: Any = None,
     timeout_s: float = 1.5,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, object]:
     """Check whether a loopback ASR endpoint responds on /v1/models.
 
     Never sends audio, never follows redirects, never reads proxy env vars,
+    enforces ``NetworkGuard(..., LOCAL_MODEL)`` when ``policy`` is supplied,
     and clearly separates reachability from an actual transcription test.
     """
     mode = classify_asr_endpoint(endpoint)
@@ -50,6 +53,22 @@ def probe_local_asr(
             ),
         }
     url = _models_url(endpoint)
+    if policy is not None:
+        try:
+            NetworkGuard(policy).check_url(url, LOCAL_MODEL)
+        except (NetworkForbidden, AttributeError, ValueError):
+            return {
+                "endpoint_mode": "local",
+                "endpoint_fingerprint": fp,
+                "reachable": False,
+                "local_asr_ready": False,
+                "tested_transcription": False,
+                "reason": "endpoint_forbidden",
+                "message": (
+                    "当前本机转写地址不在本地服务白名单中，"
+                    "请重新保存转写服务地址或更新策略白名单。"
+                ),
+            }
     try:
         with httpx.Client(
             transport=transport,
@@ -200,6 +219,23 @@ def is_local_asr_ready(
             "reason": "model_missing",
             "message": "尚未配置本地转写模型名称，请先在设置中填写。",
         }
+    if policy is not None:
+        try:
+            NetworkGuard(policy).check_url(_models_url(endpoint), LOCAL_MODEL)
+        except (NetworkForbidden, AttributeError, ValueError):
+            return {
+                "ready": False,
+                "local_asr_ready": False,
+                "endpoint_mode": "local",
+                "endpoint_fingerprint": fp,
+                "model_configured": bool(configured_model) if has_model_attr else None,
+                "reachable": False,
+                "reason": "endpoint_forbidden",
+                "message": (
+                    "当前本机转写地址不在本地服务白名单中，"
+                    "请重新保存转写服务地址或更新策略白名单。"
+                ),
+            }
     if not probe_provider:
         return {
             "ready": False,
@@ -211,7 +247,7 @@ def is_local_asr_ready(
             "reason": "unprobed",
             "message": "已配置本机转写地址（未检测连通性）。",
         }
-    probe = probe_local_asr(endpoint, timeout_s=timeout_s, transport=transport)
+    probe = probe_local_asr(endpoint, policy=policy, timeout_s=timeout_s, transport=transport)
     ready = bool(probe.get("local_asr_ready"))
     return {
         **probe,

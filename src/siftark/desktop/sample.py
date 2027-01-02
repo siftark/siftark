@@ -8,13 +8,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from siftark.application.workspace import Workspace
+from siftark.paths import default_library_root, default_sample_root
 from siftark.service import ClipService, LibraryConfig, organize, topics
 from siftark.service.config import DEFAULT_LIBRARY_ROOT
 
 SAMPLE_MARKER = ".siftark-sample"
 _PREPARING_MARKER = ".siftark-sample-preparing"
 _LEGACY_SAMPLE_MARKER = ".super-clip-example"
-SAMPLE_ROOT = Path("~/Library/Application Support/Siftark/Sample Library")
+SAMPLE_ROOT = default_sample_root(expand=False)
 
 # Original short texts for the walkthrough. All domains are reserved examples.
 _PAGES = (
@@ -210,8 +211,11 @@ def prepare_sample(path: Path, *, reset_partial: bool = False) -> None:
     if raw.is_symlink():
         raise ValueError("体验库目录不能是符号链接。")
     root = raw.resolve()
-    real = DEFAULT_LIBRARY_ROOT.expanduser().resolve()
-    if root == real or root.is_relative_to(real):
+    protected_roots = {
+        DEFAULT_LIBRARY_ROOT.expanduser().resolve(),
+        default_library_root().resolve(),
+    }
+    if any(root == real or root.is_relative_to(real) for real in protected_roots):
         raise ValueError("体验库需要独立目录。")
     marker = root / SAMPLE_MARKER
     preparing = root / _PREPARING_MARKER
@@ -220,7 +224,10 @@ def prepare_sample(path: Path, *, reset_partial: bool = False) -> None:
         return
     if root.exists() and any(root.iterdir()):
         has_catalog = (root / "catalog.sqlite").exists()
-        is_default_sample = root == SAMPLE_ROOT.expanduser().resolve()
+        is_default_sample = root in {
+            SAMPLE_ROOT.expanduser().resolve(),
+            default_sample_root().resolve(),
+        }
         if (preparing.is_file() and (not has_catalog or is_default_sample)) or (
             reset_partial and is_default_sample and not has_catalog
         ):

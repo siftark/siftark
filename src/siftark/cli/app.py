@@ -20,14 +20,16 @@ import argparse
 import dataclasses
 import json
 import os
+import signal
 import sys
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from siftark.service import ClipService, default_config, init_library
+from siftark.service.config import default_config
 
 if TYPE_CHECKING:
     import httpx
@@ -81,6 +83,27 @@ HF_HUB_OFFLINE_DEFAULT = "1"
 #: （端点配错）自动降级证据包模式，运行期失败由管道如实报类别）
 ASK_LLM: LlmProvider | None = None
 
+#: 惰性服务工厂注入口（保持测试 monkeypatch ``siftark.cli.app.ClipService`` /
+#: ``init_library`` 兼容，同时避免只读命令提前导入重型编排层）。
+ClipService: Any = None
+init_library: Any = None
+
+
+def _get_clip_service() -> Any:
+    if ClipService is not None:
+        return ClipService
+    from siftark.service.orchestrator import ClipService as _ClipService
+
+    return _ClipService
+
+
+def _get_init_library() -> Any:
+    if init_library is not None:
+        return init_library
+    from siftark.service.library import init_library as _init_library
+
+    return _init_library
+
 
 # ---------------------------------------------------------------------------
 # 参数解析
@@ -98,8 +121,10 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     """siftark CLI argument parser (--root works before or after subcommands)."""
     from siftark.contracts.import_formats import IMPORT_SUFFIXES
-    from siftark.drill import DEFAULT_BACKUP_BASE
+    from siftark.paths import default_backup_root
     from siftark.plugins import get_plugins, get_vault_provider
+
+    default_backup_base = default_backup_root(expand=False)
 
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     _add_common(common)
@@ -198,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     imp = sub.add_parser(
         "import-file",
-        help="人工路线产物导入（P2-G2：ego-browser 保存的 HTML/MD 入库）",
+        help="人工路线产物导入（将浏览器剪藏或本地保存的 HTML/MD 入库）",
         parents=[common],
         allow_abbrev=False,
     )
@@ -440,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backup-base",
         dest="backup_base",
         default=None,
-        help=f"备份基目录（默认 {DEFAULT_BACKUP_BASE}）",
+        help=f"备份基目录（默认 {default_backup_base}）",
     )
     drill.add_argument(
         "--keep-restore-dir",
@@ -677,6 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
     worker_cmd.add_argument("--kinds", default="summarize,translate,index")
     worker_cmd.add_argument("--include-asr", action="store_true")
     worker_cmd.add_argument("--limit", type=int, default=8)
+    worker_cmd.add_argument("--poll-interval", type=float, default=2.0)
     return parser
 
 
@@ -686,14 +712,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_init(cfg: LibraryConfig) -> int:
+    from siftark.service.user_config import load_user_config
+
     try:
-        report = init_library(cfg)
+        report = _get_init_library()(cfg)
     except PermissionError as exc:
         print(
             f"错误：没有权限在 {cfg.library_root} 初始化资料库（{exc.strerror or exc}）。",
             file=sys.stderr,
         )
         return 1
+    user_cfg = load_user_config()
     if report.changed:
         created = "、".join(report.created_dirs) if report.created_dirs else "无"
         print(f"库根就绪: {report.library_root}")
@@ -702,11 +731,17 @@ def _cmd_init(cfg: LibraryConfig) -> int:
         print(f"  catalog.sqlite: {'已创建' if report.catalog_created else '已存在，未改动'}")
     else:
         print(f"库根已就绪（幂等，本次零变化）: {report.library_root}")
+    print(f"  配置文件: {user_cfg.config_path}")
+    print(f"  凭证目录: {user_cfg.secrets_dir}")
+    print(
+        "下一步: 运行 `siftark doctor` 检查环境，`siftark capture <url>` 收藏链接，"
+        "或 `siftark mcp config` 获取 AI 客户端配置。"
+    )
     return 0
 
 
 def _cmd_capture(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     if args.intent == "site_entry":
         # R03-T18：网站入口（metadata_only，不抓取）
         saved = service.save_site(args.url, note=args.note)
@@ -730,7 +765,7 @@ def _cmd_capture(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_set_intent(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     try:
         value = service.set_save_intent(args.resource_id, args.intent)
     except LookupError as exc:
@@ -753,7 +788,7 @@ def _cmd_export(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.export.selection import ExportScope
     from siftark.service import topics as topics_mod
 
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     resources = [s for s in (args.resources or "").split(",") if s.strip()]
     captures = [s for s in (args.captures or "").split(",") if s.strip()]
     with service.catalog_connection() as conn:
@@ -801,7 +836,7 @@ def _cmd_export(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_import_file(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     result = service.import_manual_file(args.file, args.url, note=args.note)
     print(f"job_id: {result.job_id}")
     print(f"resource_id: {result.resource_id}")
@@ -813,7 +848,7 @@ def _cmd_import_file(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_import_video(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     result = service.import_video_file(args.file, args.url, note=args.note, platform=args.platform)
     print(f"job_id: {result.job_id}")
     print(f"resource_id: {result.resource_id}")
@@ -828,7 +863,7 @@ def _cmd_import_video(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_status(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     status: StatusResult = service.get_status(resource_id=args.resource_id, job_id=args.job_id)
     print(f"resource_id: {status.resource_id}")
     print(f"活跃 job: {status.job_id}")
@@ -847,7 +882,7 @@ def _cmd_status(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_approve(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     scopes = [part.strip() for part in args.scopes.split(",") if part.strip()]
     result = service.approve(
         args.resource_id,
@@ -873,7 +908,7 @@ def _cmd_approve_request(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     approve = 落批准记录 + 合并权限快照（该 scope 即刻生效）；
     deny = 落拒绝记录，快照不动。
     """
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     record, merged = service.decide_approval_request(
         args.request_id,
         approve=not args.deny,
@@ -894,7 +929,7 @@ def _cmd_approve_request(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 def _cmd_approvals(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R03-T15：列出授权请求（缺省 pending；--all 全部）。"""
 
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     with service.catalog_connection() as conn:
         sql = "SELECT request_id, resource_id, scopes, requested_by, status, created_at, decided_at, decided_by, note FROM approval_requests"  # noqa: E501
         rows = [dict(r) for r in conn.execute(sql).fetchall()]
@@ -918,7 +953,7 @@ def _cmd_deep_read(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.policy import PermissionDenied
     from siftark.service import next_action_text
 
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     try:
         result = service.deep_read(args.resource_id)
     except (AsrError, PermissionDenied) as exc:
@@ -948,7 +983,7 @@ def _cmd_vision_sample(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.vision.sample import UniformStrategy
 
     strategy = UniformStrategy(n_frames=args.n_frames) if args.n_frames else None
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     try:
         result = service.vision_sample(args.resource_id, strategy=strategy)
     except VisionError as exc:
@@ -986,7 +1021,7 @@ def _cmd_run_stages(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.search.embedder_factory import lazy_embedder
     from siftark.service.stages import run_due_stages
 
-    service = ClipService(cfg, embedder=lazy_embedder())
+    service = _get_clip_service()(cfg, embedder=lazy_embedder())
     kwargs = {"limit": args.limit} if args.limit else {}
     events = run_due_stages(service, **kwargs)
     if not events:
@@ -1000,7 +1035,7 @@ def _cmd_run_stages(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 def _cmd_retry(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R02-T08 retry：对最新失败尝试重试；信封非 accepted 退出码 1。"""
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     result = service.retry_resource(args.resource_id)
     print(f"action_status: {result.action_status.value}")
     print(result.message)
@@ -1011,7 +1046,7 @@ def _cmd_retry(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 def _cmd_refetch(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     """R02-T08 refetch：同资源新 capture（旧版本不动）。"""
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     result = service.refetch(args.resource_id)
     print(f"action_status: {result.action_status.value}")
     print(result.message)
@@ -1064,7 +1099,7 @@ def _cmd_check_link(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         check_link,
     )
 
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     try:
         result = check_link(service, args.resource_id)
     except LinkcheckUnknown:
@@ -1093,7 +1128,7 @@ def _cmd_summarize(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.policy import PermissionDenied
     from siftark.summarize import LlmError
 
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     if getattr(args, "fresh", False):
         # R02-T08：fresh=对选定 capture 受控代际重采样（绕过失败缓存一次）
         from siftark.service.capture_select import select_capture
@@ -1194,7 +1229,7 @@ def _cmd_search(args: argparse.Namespace, cfg: LibraryConfig, *, read_only: bool
         return 0
     from siftark.export.public_text import sanitize_urls_in_text
 
-    service = ClipService(cfg, embedder=_load_embedder())
+    service = _get_clip_service()(cfg, embedder=_load_embedder())
     filters = {
         key: value
         for key, value in (
@@ -1263,7 +1298,7 @@ def _cmd_repair_images(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         print(f"可补图资源：{len(candidates)} / {len(previews)}")
         return 0
 
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     with service.catalog_connection() as conn:
         if args.resource_id:
             rids = [args.resource_id]
@@ -1287,7 +1322,7 @@ def _cmd_repair_images(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 
 
 def _cmd_read(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     span: SpanResult | None = service.read_span(args.doc_id)
     if span is None:
         print(f"错误：doc_id 不存在: {args.doc_id}", file=sys.stderr)
@@ -1325,7 +1360,7 @@ def _cmd_ask(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.export.public_text import sanitize_urls_in_text
     from siftark.qa import position_label
 
-    service = ClipService(cfg, embedder=_load_embedder())
+    service = _get_clip_service()(cfg, embedder=_load_embedder())
     outcome: AskOutcome = service.ask(args.question, llm=ASK_LLM)
     print(f"问题: {sanitize_urls_in_text(outcome.question, cfg.library_root)}")
     if outcome.answer_md is not None:
@@ -1357,7 +1392,7 @@ def _cmd_ask(args: argparse.Namespace, cfg: LibraryConfig) -> int:
 def _cmd_snapshot(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     from siftark.objects import ArtifactExistsError
 
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     try:
         result = service.snapshot(
             args.resource_id, chrome_bin=args.chrome_bin, cwebp_bin=args.cwebp_bin
@@ -1385,7 +1420,7 @@ def _cmd_report(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         print(text_report(cfg))
         return 0
     # 默认（P1-T11）：无框架单 HTML 状态报告页 → exports/status.html
-    service = ClipService(cfg)
+    service = _get_clip_service()(cfg)
     path = service.html_report()
     print(f"状态报告页: {path}")
     print("（纯静态离线文件：无脚本、无外链；--text 可输出文本版）")
@@ -1448,7 +1483,7 @@ def _cmd_backup(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         while dest.exists():
             dest = base / f"{backup_svc.BACKUP_DIR_PREFIX}{stamp}-{suffix}"
             suffix += 1
-    service = ClipService(cfg, transport=TRANSPORT)
+    service = _get_clip_service()(cfg, transport=TRANSPORT)
     print(f"备份到: {dest}")
     print(
         "（写入暂停窗内快照：catalog 用 backup API，文件逐个 sha256 记 manifest；"
@@ -1598,7 +1633,7 @@ def _cmd_reindex(
         )
         return 1
     else:
-        init_library(cfg)
+        _get_init_library()(cfg)
     conn = (
         catalog_connect(cfg.catalog_path)
         if cfg.catalog_path.exists()
@@ -1683,14 +1718,58 @@ def _cmd_mcp_config(args: argparse.Namespace, cfg: LibraryConfig) -> int:
     return 0
 
 
-def _cmd_embeddings(args: argparse.Namespace) -> int:
+def _validate_hf_endpoint(
+    cfg: LibraryConfig,
+    *,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+) -> None:
+    """Validate optional ``HF_ENDPOINT`` env var against ``NetworkGuard(..., FETCH_EXTERNAL)``."""
+    raw = os.environ.get("HF_ENDPOINT", "").strip()
+    if not raw:
+        return
+    from urllib.parse import urlsplit
+
+    from siftark.policy.default import default_policy_dict
+    from siftark.policy.engine import Policy, PolicyLoadError, load_policy
+    from siftark.policy.network import FETCH_EXTERNAL, NetworkForbidden, NetworkGuard
+
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        raise NetworkForbidden("invalid_target", raw) from None
+    if parts.username is not None or parts.password is not None:
+        raise NetworkForbidden("invalid_target", raw)
+    try:
+        policy = load_policy(cfg.policy_path) if cfg.policy_path.is_file() else None
+    except PolicyLoadError:
+        policy = None
+    if policy is None:
+        policy = Policy.from_dict(default_policy_dict())
+    NetworkGuard(policy, resolver=resolver).check_url(raw, FETCH_EXTERNAL)
+
+
+def _cmd_embeddings(args: argparse.Namespace, cfg: LibraryConfig) -> int:
+    from siftark.policy.network import NetworkForbidden
     from siftark.search.embeddings import download_embeddings, embedding_cache_status
 
-    data = (
-        embedding_cache_status()
-        if args.embeddings_cmd == "status"
-        else download_embeddings()
-    )
+    if args.embeddings_cmd == "download":
+        try:
+            _validate_hf_endpoint(cfg)
+        except NetworkForbidden as exc:
+            print(
+                f"错误：HF_ENDPOINT 被网络策略拒绝（{exc.category}），已中止模型下载。",
+                file=sys.stderr,
+            )
+            return 1
+        except OSError as exc:
+            print(
+                f"错误：无法解析 HF_ENDPOINT（{type(exc).__name__}），已中止模型下载。",
+                file=sys.stderr,
+            )
+            return 1
+        data = download_embeddings()
+    else:
+        data = embedding_cache_status()
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
@@ -1717,12 +1796,18 @@ def _cmd_doctor_human(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         return 1
     env = data["environment"]
     emb = env["embeddings"]
+    lic = data["license"]
     print(f"Library Root: {data['library_root']}")
+    print(f"Config Path:  {data['config_path']}")
+    print(f"Secrets Dir:  {data['secrets_dir']}")
+    print(f"Backup Root:  {data['backup_root']}")
+    print(f"Platform:     {data['platform']}")
     print(
         f"Catalog:      {'ok' if data['schema_ok'] else 'missing/mismatch'} "
         f"(schema={data['schema_version']}, expected={data['expected_schema_version']})"
     )
     print(f"Policy:       {'ok' if data['policy_ok'] else 'missing/invalid'}")
+    print(f"License:      {lic['tier']} ({lic['edition']})")
     print(f"Python:       {env['python']}")
     print(f"yt-dlp:       {env['yt_dlp'] or 'not found'}")
     print(f"ffmpeg:       {env['ffmpeg'] or 'not found'}")
@@ -1739,6 +1824,14 @@ def _cmd_doctor_human(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         print(f"Plugins:      {names}")
     else:
         print("Plugins:      none (OSS core)")
+    for hc in data.get("health_checks") or ():
+        detail = f" — {hc['message']}" if hc.get("message") else ""
+        print(f"Health [{hc['id']}]: {hc['status']}{detail}")
+    hints = data.get("hints") or ()
+    if hints:
+        print("Hints:")
+        for hint in hints:
+            print(f"  - {hint}")
     return 0 if (data["catalog_exists"] and data["schema_ok"] and data["policy_ok"]) else 1
 
 
@@ -1926,7 +2019,7 @@ def main(argv: Sequence[str] | None = None, *, forbid_root_override: bool = Fals
         if args.command == "embeddings":
             if args.embeddings_cmd == "reindex":
                 return _cmd_reindex(args, cfg, forbid_create=forbid_root_override)
-            return _cmd_embeddings(args)
+            return _cmd_embeddings(args, cfg)
         if args.command == "worker":
             return _cmd_worker(args, cfg)
         if args.command == "init":
@@ -2074,7 +2167,7 @@ def _dispatch_search_json(
 
 
 def _cmd_worker(args: argparse.Namespace, cfg: LibraryConfig) -> int:
-    from siftark.jobs.asr_worker import AsrWorker
+    from siftark.jobs.asr_worker import AsrWorker, DesktopAsrLoop
     from siftark.jobs.worker import ALLOWED_STAGE_KINDS, StageWorker
 
     raw_kinds = tuple(k.strip() for k in str(args.kinds).split(",") if k.strip())
@@ -2085,40 +2178,87 @@ def _cmd_worker(args: argparse.Namespace, cfg: LibraryConfig) -> int:
         return 2
     run_asr = bool(args.include_asr) or ("asr" in raw_kinds)
     stage_kinds = tuple(k for k in raw_kinds if k != "asr")
-    service = ClipService(cfg, embedder=_load_embedder())
-    events = (
-        StageWorker(service, kinds=stage_kinds).run_once(limit=max(1, int(args.limit)))
-        if stage_kinds
-        else []
-    )
-    asr_recovered = 0
-    asr_result = None
-    if run_asr:
-        asr_worker = AsrWorker(service)
-        asr_recovered = asr_worker.recover_interrupted()
-        asr_result = asr_worker.run_once()
-    print(
-        json.dumps(
-            {
-                "stages_run": len(events),
-                "stages_completed": sum(1 for e in events if e.outcome == "completed"),
-                "stages_waiting_embedder": sum(
-                    1 for e in events if e.outcome == "waiting_embedder"
-                ),
-                "stage_events": [
-                    {
-                        "job_id": e.job_id,
-                        "kind": e.kind,
-                        "capture_id": e.capture_id,
-                        "outcome": e.outcome,
-                        "detail": e.detail,
-                    }
-                    for e in events
-                ],
-                "asr_recovered": asr_recovered,
-                "asr": asr_result,
-            },
-            ensure_ascii=False,
+    embedder = EMBEDDER if EMBEDDER is not None else _load_embedder()
+    service = _get_clip_service()(cfg, embedder=embedder)
+    stage_embedder = getattr(service, "embedder", embedder)
+
+    if getattr(args, "once", False):
+        events = (
+            StageWorker(service, embedder=stage_embedder, kinds=stage_kinds).run_once(
+                limit=max(1, int(args.limit))
+            )
+            if stage_kinds
+            else []
         )
+        asr_recovered = 0
+        asr_result = None
+        if run_asr:
+            asr_worker = AsrWorker(service)
+            asr_recovered = asr_worker.recover_interrupted()
+            asr_result = asr_worker.run_once()
+        print(
+            json.dumps(
+                {
+                    "stages_run": len(events),
+                    "stages_completed": sum(1 for e in events if e.outcome == "completed"),
+                    "stages_waiting_embedder": sum(
+                        1 for e in events if e.outcome == "waiting_embedder"
+                    ),
+                    "stage_events": [
+                        {
+                            "job_id": e.job_id,
+                            "kind": e.kind,
+                            "capture_id": e.capture_id,
+                            "outcome": e.outcome,
+                            "detail": e.detail,
+                        }
+                        for e in events
+                    ],
+                    "asr_recovered": asr_recovered,
+                    "asr": asr_result,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    poll_interval = max(0.05, float(getattr(args, "poll_interval", 2.0)))
+    stop_event = threading.Event()
+    stage_worker = (
+        StageWorker(service, embedder=stage_embedder, kinds=stage_kinds) if stage_kinds else None
     )
+    asr_loop = (
+        DesktopAsrLoop(service, poll_interval=poll_interval)
+        if (run_asr and stage_worker)
+        else None
+    )
+    prev_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop_event.set()
+            if stage_worker is not None:
+                stage_worker.stop()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+    try:
+        if stage_worker is not None:
+            if asr_loop is not None:
+                asr_loop.start()
+            stage_worker.serve(poll_interval=poll_interval, stop=stop_event)
+        elif run_asr:
+            asr_worker = AsrWorker(service)
+            asr_worker.recover_interrupted()
+            while not stop_event.is_set():
+                ran = asr_worker.run_once()
+                if ran is None:
+                    stop_event.wait(poll_interval)
+    except KeyboardInterrupt:
+        stop_event.set()
+    finally:
+        if asr_loop is not None:
+            asr_loop.stop()
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
     return 0

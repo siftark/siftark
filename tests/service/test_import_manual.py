@@ -108,7 +108,7 @@ class TestImportPipeline:
             "SELECT * FROM captures WHERE capture_id=?", (row["capture_id"],)
         ).fetchone()
         assert cap is not None
-        assert cap["adapter"] == "ego_browser"
+        assert cap["adapter"] == "browser_clipper"
         assert cap["coverage_mode"] == "full_text"
         kinds = {
             r["kind"]

@@ -291,15 +291,18 @@ def test_cli_doctor_human_exit_code_and_init_permission_error(
 
 def test_cli_worker_wires_lazy_embedder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sentinel = object()
-    captured: list[object] = []
+    captured_service: list[object] = []
+    captured_worker: list[object] = []
 
     class _FakeService:
         def __init__(self, cfg, *, embedder=None):
-            captured.append(embedder)
+            self.embedder = embedder
+            captured_service.append(embedder)
 
     class _FakeWorker:
-        def __init__(self, service, *, kinds=()):
+        def __init__(self, service, *, embedder=None, kinds=()):
             self.service = service
+            captured_worker.append(embedder)
 
         def run_once(self, *, limit=8):
             return []
@@ -308,7 +311,8 @@ def test_cli_worker_wires_lazy_embedder(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(cli_app, "ClipService", _FakeService)
     monkeypatch.setattr("siftark.jobs.worker.StageWorker", _FakeWorker)
     assert cli_app.main(["worker", "--root", str(tmp_path), "--once"]) == 0
-    assert captured == [sentinel]
+    assert captured_service == [sentinel]
+    assert captured_worker == [sentinel]
 
 
 def test_cli_summarize_fresh_returns_nonzero_on_failed_outcome(

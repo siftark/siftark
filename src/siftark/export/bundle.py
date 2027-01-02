@@ -572,7 +572,7 @@ def build_bundle(
             resource_ids=resolved.resource_ids,
             capture_ids=tuple(resolved.explicit_captures.values()),
             topic_id=resolved.topic_id,
-            topic_title=resolved.topic_title,
+            topic_title=red(resolved.topic_title) if resolved.topic_title is not None else None,
             count=len(items),
             description=red(resolved.description),
         ),

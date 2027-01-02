@@ -11,6 +11,8 @@ from siftark.export.public_text import safe_text
 from siftark.identity import is_file_link_url
 from siftark.identity.public import public_link
 from siftark.objects import atomic_write_bytes
+from siftark.paths import default_secrets_dir as paths_default_secrets_dir
+from siftark.policy.secrets import default_secrets_dir as active_secrets_dir
 
 FILENAME = "siftark-subscriptions.opml"
 MAX_SOURCES = 250
@@ -101,11 +103,15 @@ def read_sources(root: Path) -> list[dict]:
 
 def import_file(file: str) -> tuple[list[dict], int]:
     path = Path(file)
-    if (
-        not path.is_absolute()
-        or path.suffix.lower() != ".opml"
-        or path.resolve().is_relative_to((Path.home() / ".secrets").resolve())
-    ):
+    if not path.is_absolute() or path.suffix.lower() != ".opml":
+        raise SubscriptionError("请选择可访问的 OPML 文件。")
+    resolved = path.resolve()
+    confined_roots = (
+        (Path.home() / ".secrets").resolve(),
+        paths_default_secrets_dir().resolve(),
+        active_secrets_dir().resolve(),
+    )
+    if any(resolved.is_relative_to(root) for root in confined_roots):
         raise SubscriptionError("请选择可访问的 OPML 文件。")
     return _parse(_read(path))
 

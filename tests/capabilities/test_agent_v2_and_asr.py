@@ -3544,11 +3544,17 @@ def _seed_committed_asr_job(
     ],
 )
 def test_r8_b03_cli_worker_isolates_stage_worker_and_recovers_committed_asr(
-    tmp_path: Path, capsys, extra_args: list[str], native_id: str, seed_index: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    extra_args: list[str],
+    native_id: str,
+    seed_index: bool,
 ) -> None:
     from siftark.cli import app as cli_app
     from siftark.jobs.worker import StageWorker
 
+    monkeypatch.setattr(cli_app, "_load_embedder", lambda: None)
     service = _make_service(tmp_path)
     with pytest.raises(ValueError, match="unsupported stage worker kind"):
         StageWorker(service, kinds=("asr",))
