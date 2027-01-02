@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -42,10 +43,11 @@ import tempfile
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import urlsplit
 
 from siftark.file_hash import sha256_file
 
@@ -54,6 +56,7 @@ __all__ = [
     "EMBEDDING_DIM",
     "EMBEDDING_HF_REPO",
     "EMBEDDING_HF_REVISION",
+    "EMBEDDING_PINNED_FILES",
     "MAX_TEXT_CHARS",
     "USER_EMBEDDING_CACHE_DIR",
     "EmbeddingCaps",
@@ -74,6 +77,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 EMBEDDING_HF_REPO = "Qdrant/Qwen3-Embedding-0.6B-onnx"
 EMBEDDING_HF_REVISION = "af95f2c416ffe9379369ad64f9113e865db6112c"
+#: Canonical SHA-256 table matching packaging/macos/offline_model.py (zero boundary coupling).
+EMBEDDING_PINNED_FILES: dict[str, str] = {
+    "config.json": "da2b52e46d1469b9f6ff3a45e2bec36b2bb667de5ea9dd5a076e8bfe3b30cc05",
+    "onnx/model.onnx": "754d6ba1c7a323d7b3af0d85b8268f8b716b0cd362ce73295e0f71d3dd831639",
+    "onnx/model.onnx_data": "15d02a315e3b95296700c73d72a436e79facf4e17d919345bed730e98433bcb4",
+    "special_tokens_map.json": "76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd",
+    "tokenizer.json": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+    "tokenizer_config.json": "1c45aaa97b2bec1d2e1ab0df53e1b2ed2f9568b871b25ca56095c0b83a5d4e93",
+}
 def _default_user_embedding_cache_dir() -> Path:
     if sys.platform == "darwin":
         return Path("~/Library/Application Support/Siftark/models/qwen3-embedding-0.6b")
@@ -130,9 +142,13 @@ def _has_symlink(root: Path, paths: Sequence[Path]) -> bool:
 
 
 def _read_revision_cache(
-    cache_root: Path, model_name: str, model_dir_key: str
+    cache_root: Path,
+    model_name: str,
+    model_dir_key: str,
+    *,
+    filename: str = REVISION_CACHE_FILENAME,
 ) -> dict[str, tuple[list[int], str]] | None:
-    sidecar = cache_root / REVISION_CACHE_FILENAME
+    sidecar = cache_root / filename
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(sidecar, flags)
@@ -172,14 +188,37 @@ def _is_inside_app_bundle(path: Path) -> bool:
     return any(part.lower().endswith(".app") for part in path.parts)
 
 
+def _user_revision_cache_dir() -> Path:
+    """Writable user cache dir for revision sidecars (e.g. bundled .app models)."""
+    explicit = os.environ.get("SIFTARK_REVISION_CACHE_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    cfg_path = os.environ.get("SIFTARK_CONFIG_PATH", "").strip()
+    if cfg_path:
+        return Path(cfg_path).expanduser().parent / "embedding_revision_cache"
+    return (
+        USER_EMBEDDING_CACHE_DIR.expanduser()
+        if sys.platform == "darwin"
+        else _default_user_embedding_cache_dir().expanduser()
+    )
+
+
 def _write_revision_cache(
     cache_root: Path,
     model_name: str,
     model_dir_key: str,
     entries: dict[str, tuple[list[int], str]],
+    *,
+    filename: str = REVISION_CACHE_FILENAME,
+    create_dir: bool = False,
 ) -> None:
     if _is_inside_app_bundle(cache_root):
         return
+    if create_dir:
+        try:
+            cache_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
     payload = {
         "version": _REVISION_CACHE_VERSION,
         "model": model_name,
@@ -187,11 +226,11 @@ def _write_revision_cache(
         "files": {rel: [stamp, digest] for rel, (stamp, digest) in sorted(entries.items())},
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    sidecar = cache_root / REVISION_CACHE_FILENAME
+    sidecar = cache_root / filename
     tmp_path: Path | None = None
     try:
         fd, tmp_name = tempfile.mkstemp(
-            prefix=f"{REVISION_CACHE_FILENAME}.",
+            prefix=f"{filename}.",
             suffix=".tmp",
             dir=str(cache_root),
         )
@@ -252,15 +291,26 @@ def _valid_onnx_file(path: Path) -> bool:
 
 
 def _valid_tokenizer_file(path: Path) -> bool:
+    """Fast O(1) stat + head/tail JSON-object check (avoids parsing 11MB tokenizer.json on init)."""
     try:
-        if path.stat().st_size <= 2:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 2:
             return False
         with path.open("rb") as fh:
-            raw = fh.read(32 * 1024 * 1024)
-        parsed = json.loads(raw)
-    except (OSError, UnicodeDecodeError, ValueError):
+            head = fh.read(64)
+            if st.st_size > 64:
+                fh.seek(st.st_size - 64)
+                tail = fh.read(64)
+            else:
+                tail = head
+    except OSError:
         return False
-    return isinstance(parsed, dict)
+    head_stripped = head.lstrip()
+    tail_stripped = tail.rstrip()
+    if not head_stripped.startswith(b"{") or not tail_stripped.endswith(b"}"):
+        return False
+    after_brace = head_stripped[1:].lstrip()
+    return after_brace.startswith(b'"')
 
 
 def _cache_has_weights(directory: Path) -> tuple[bool, int]:
@@ -361,12 +411,88 @@ def embedding_cache_status(cache_dir: str | Path | None = None) -> dict[str, Any
     }
 
 
+def _validate_hf_endpoint(
+    hf_endpoint: str,
+    *,
+    resolver: Callable[[str], Sequence[str]] | None = None,
+) -> str:
+    """Validate an explicit custom Hugging Face endpoint against SSRF/private networks."""
+    from siftark.policy.default import DEFAULT_POLICY_DICT
+    from siftark.policy.engine import Policy
+    from siftark.policy.network import FETCH_EXTERNAL, NetworkForbidden, NetworkGuard
+
+    cleaned = hf_endpoint.strip()
+    guard = NetworkGuard(Policy.from_dict(DEFAULT_POLICY_DICT), resolver=resolver)
+    guard.check_url(cleaned, FETCH_EXTERNAL)
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() != "https":
+        raise NetworkForbidden("insecure_scheme", cleaned)
+    return cleaned
+
+
+def _verify_pinned_snapshot(
+    snapshot_dir: Path,
+    expected_files: Mapping[str, str] | None = None,
+) -> None:
+    """Verify all pinned embedding snapshot files exist and match canonical SHA-256 digests."""
+    pinned = EMBEDDING_PINNED_FILES if expected_files is None else expected_files
+    for rel_path, expected_sha in pinned.items():
+        file_path = snapshot_dir / rel_path
+        if not file_path.is_file():
+            raise ValueError(f"离线检索模型校验失败：缺少文件 {rel_path}")
+        actual_sha = sha256_file(file_path)
+        if actual_sha != expected_sha:
+            raise ValueError(f"离线检索模型校验失败：文件 {rel_path} SHA-256 不匹配")
+
+
+def _reset_embedder_if_loaded() -> None:
+    """Reset the lazy embedder singleton/cooldown without creating a static import cycle."""
+    factory_mod = sys.modules.get("siftark.search.embedder_factory")
+    if factory_mod is not None:
+        reset_fn = getattr(factory_mod, "reset_embedder", None)
+        if callable(reset_fn):
+            reset_fn(close_previous=False)
+
+
+def _call_custom_downloader(
+    downloader: Callable[..., str],
+    *,
+    cache_dir: str,
+    endpoint: str | None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "repo_id": EMBEDDING_HF_REPO,
+        "revision": EMBEDDING_HF_REVISION,
+        "cache_dir": cache_dir,
+    }
+    optional: dict[str, Any] = {
+        "token": False,
+        "allow_patterns": list(EMBEDDING_PINNED_FILES),
+    }
+    if endpoint is not None:
+        optional["endpoint"] = endpoint
+    try:
+        sig = inspect.signature(downloader)
+        accepts_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        for key, value in optional.items():
+            if accepts_varkw or key in sig.parameters:
+                kwargs[key] = value
+    except (TypeError, ValueError):
+        pass
+    return str(downloader(**kwargs))
+
+
 def download_embeddings(
     cache_dir: str | Path | None = None,
     *,
+    hf_endpoint: str | None = None,
     downloader: Callable[..., str] | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    verify_hashes: bool | None = None,
+    resolver: Callable[[str], Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Explicitly download the pinned Qwen3-Embedding-0.6B ONNX snapshot into user cache."""
 
@@ -378,6 +504,10 @@ def download_embeddings(
         if cancel_event is not None and cancel_event.is_set():
             _emit("cancelled", "下载已取消。")
             raise RuntimeError("download_cancelled")
+
+    validated_endpoint: str | None = None
+    if hf_endpoint is not None and hf_endpoint.strip():
+        validated_endpoint = _validate_hf_endpoint(hf_endpoint, resolver=resolver)
 
     default_target = (
         USER_EMBEDDING_CACHE_DIR
@@ -397,6 +527,7 @@ def download_embeddings(
 
     # Temporarily clear offline guards set by lazy_embedder() so explicit in-process
     # downloads can reach Hugging Face without poisoning subsequent queries.
+    # Never mutate global HF_ENDPOINT: pass endpoint explicitly to snapshot_download.
     saved_env = {
         key: os.environ.pop(key, None)
         for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
@@ -411,19 +542,24 @@ def download_embeddings(
         _check_cancel()
         _emit("downloading", "正在下载模型权重…")
         if downloader is not None:
-            downloader(
-                repo_id=EMBEDDING_HF_REPO,
-                revision=EMBEDDING_HF_REVISION,
+            snapshot_str = _call_custom_downloader(
+                downloader,
                 cache_dir=str(target),
+                endpoint=validated_endpoint,
             )
         else:
             from huggingface_hub import snapshot_download
 
-            snapshot_download(
-                repo_id=EMBEDDING_HF_REPO,
-                revision=EMBEDDING_HF_REVISION,
-                cache_dir=str(target),
-            )
+            dl_kwargs: dict[str, Any] = {
+                "repo_id": EMBEDDING_HF_REPO,
+                "revision": EMBEDDING_HF_REVISION,
+                "cache_dir": str(target),
+                "allow_patterns": list(EMBEDDING_PINNED_FILES),
+                "token": False,
+            }
+            if validated_endpoint is not None:
+                dl_kwargs["endpoint"] = validated_endpoint
+            snapshot_str = str(snapshot_download(**dl_kwargs))
     finally:
         for key, prev in saved_env.items():
             if prev is None:
@@ -435,6 +571,19 @@ def download_embeddings(
 
     _check_cancel()
     _emit("finalizing", "正在校验并整理模型文件…")
+    should_verify = (downloader is None) if verify_hashes is None else bool(verify_hashes)
+    if should_verify:
+        snap_path = (
+            Path(snapshot_str)
+            if snapshot_str
+            else (
+                target
+                / ("models--" + EMBEDDING_HF_REPO.replace("/", "--"))
+                / "snapshots"
+                / EMBEDDING_HF_REVISION
+            )
+        )
+        _verify_pinned_snapshot(snap_path)
     provider = FastembedProvider(cache_dir=str(target))
     provider._materialize_onnx_links(
         [
@@ -446,6 +595,8 @@ def download_embeddings(
         ]
     )
     status = embedding_cache_status(target)
+    if status.get("installed"):
+        _reset_embedder_if_loaded()
     _emit("done", status["message"])
     return status
 
@@ -760,21 +911,40 @@ class FastembedProvider:
         paths = [path for path in candidates if path.is_file()]
         return (root, paths) if paths else None
 
-    def _revision_cache_target(self, root: Path) -> tuple[Path, str] | None:
+    def _revision_cache_target(self, root: Path) -> tuple[Path, str, str, bool] | None:
+        """Return ``(sidecar_dir, model_dir_key, filename, create_dir)`` for revision caching.
+
+        For read-only / bundled ``.app`` models, store the sidecar inside the writable
+        user cache dir keyed by the resolved model path so ``.app`` bundles are never
+        mutated AND never re-hash 1.2GB ONNX weights on every restart.
+        """
         try:
             cache_root = Path(self._cache_dir).resolve()
             root_resolved = root.resolve()
-            if _is_inside_app_bundle(cache_root) or _is_inside_app_bundle(root_resolved):
-                return None
             bundled = _bundled_embedding_cache_dir()
-            if bundled is not None and cache_root == bundled.resolve():
-                return None
+            in_bundle = (
+                _is_inside_app_bundle(cache_root)
+                or _is_inside_app_bundle(root_resolved)
+                or (bundled is not None and cache_root == bundled.resolve())
+            )
+            if in_bundle:
+                user_dir = _user_revision_cache_dir()
+                if _is_inside_app_bundle(user_dir):
+                    return None
+                path_hash = hashlib.sha256(str(root_resolved).encode("utf-8")).hexdigest()[:16]
+                filename = f".siftark_revision_cache.{path_hash}.json"
+                return user_dir, str(root_resolved), filename, True
             if not cache_root.is_dir():
                 return None
             if root_resolved == cache_root:
-                return cache_root, "."
+                return cache_root, ".", REVISION_CACHE_FILENAME, False
             if cache_root in root_resolved.parents:
-                return cache_root, root_resolved.relative_to(cache_root).as_posix()
+                return (
+                    cache_root,
+                    root_resolved.relative_to(cache_root).as_posix(),
+                    REVISION_CACHE_FILENAME,
+                    False,
+                )
         except OSError:
             return None
         return None
@@ -828,9 +998,11 @@ class FastembedProvider:
         rel_stamps = {p.relative_to(root).as_posix(): stamps[str(p.absolute())] for p in paths}
         target = self._revision_cache_target(root)
         if target is not None:
-            cache_root, model_dir_key = target
+            sidecar_dir, model_dir_key, sidecar_name, _create_dir = target
             if not _has_symlink(root, paths):
-                cached = _read_revision_cache(cache_root, self._model_name, model_dir_key)
+                cached = _read_revision_cache(
+                    sidecar_dir, self._model_name, model_dir_key, filename=sidecar_name
+                )
                 if (
                     cached is not None
                     and set(cached.keys()) == set(rel_stamps.keys())
@@ -850,12 +1022,14 @@ class FastembedProvider:
             except OSError:
                 after_stamps = None
             if after_stamps == stamps:
-                cache_root, model_dir_key = target
+                sidecar_dir, model_dir_key, sidecar_name, create_dir = target
                 _write_revision_cache(
-                    cache_root,
+                    sidecar_dir,
                     self._model_name,
                     model_dir_key,
                     {rel: (rel_stamps[rel], digests[rel]) for rel in digests},
+                    filename=sidecar_name,
+                    create_dir=create_dir,
                 )
         return digests
 

@@ -799,7 +799,7 @@ def summarize_resource(
     if capture_id is None:
         capture = conn.execute(
             "SELECT capture_id FROM captures WHERE resource_id = ? "
-            "ORDER BY captured_at DESC, capture_id LIMIT 1",
+            "ORDER BY captured_at DESC, capture_id DESC LIMIT 1",
             (resource_id,),
         ).fetchone()
         if capture is None:
@@ -1057,25 +1057,51 @@ def _prescreen_spans_with_local_decision(
         "解决方案、叙事进展、历史事件、实用知识、概念定义），而不是口头过渡、"
         "闲聊客套、引导姿态？"
     )
-    kept: list[SpanRef] = []
-    skipped = 0
-    for span in spans:
-        state = span.text
-        if not state.strip():
-            kept.append(span)
-            continue
+    non_empty_indices = [i for i, span in enumerate(spans) if span.text.strip()]
+    if not non_empty_indices:
+        return list(spans), 0
+
+    def _check_one(idx: int) -> tuple[int, bool]:
         try:
             p_true, _conf, _lat, automatable = client.noul(
-                state=state, question_id="worth_summarizing", instructions=instructions
+                state=spans[idx].text,
+                question_id="worth_summarizing",
+                instructions=instructions,
             )
         except DecisionClientError:
-            kept.append(span)
-            continue
-        if automatable and p_true < 0.5:
+            return idx, False
+        return idx, bool(automatable and p_true < 0.5)
+
+    skip_flags: dict[int, bool] = {}
+    if len(non_empty_indices) == 1:
+        idx, should_skip = _check_one(non_empty_indices[0])
+        skip_flags[idx] = should_skip
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        max_workers = min(8, len(non_empty_indices))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for idx, should_skip in pool.map(_check_one, non_empty_indices):
+                skip_flags[idx] = should_skip
+
+    kept: list[SpanRef] = []
+    skipped = 0
+    for i, span in enumerate(spans):
+        if skip_flags.get(i, False):
             skipped += 1
-            continue
-        kept.append(span)
+        else:
+            kept.append(span)
     return kept, skipped
+
+
+#: 1-batch short-article char ceiling for collapsing extract+integrate into one call.
+_SHORT_ARTICLE_COLLAPSE_CHARS = 12_000
+
+
+def _extract_is_complete(raw: str) -> bool:
+    """Return True when a single-batch extract already produced valid structured JSON."""
+    parsed = parse_model_output(raw)
+    return parsed is not None and bool(parsed.one_line) and bool(parsed.points)
 
 
 def _generate(
@@ -1087,7 +1113,7 @@ def _generate(
     policy: Any = None,
     library_root: Path | None = None,
 ) -> tuple[str, str | None, int]:
-    """两段链生成（分批结构化提取 → 整合）。
+    """两段链生成（分批结构化提取 → 整合；单批短文提取已完整时跳过冗余整合）。
 
     返回 (最终模型输出 JSON, 解析后的模型 ID, skipped_low_value_count)。
     LlmError 向上传播由编排层归类。中间提取块不缓存（与旧管道口径一致，
@@ -1112,5 +1138,13 @@ def _generate(
         extracts.append(
             provider.complete(extract_system, segment_extract_prompt(batch, template))
         )
+    collapse_limit = min(_SHORT_ARTICLE_COLLAPSE_CHARS, max_span_chars_per_call)
+    if (
+        template == TEMPLATE_ARTICLE
+        and len(batches) == 1
+        and sum(len(s.text) for s in spans) <= collapse_limit
+        and _extract_is_complete(extracts[0])
+    ):
+        return extracts[0], provider.caps().model_id, skipped_low_value
     final = provider.complete(INTEGRATE_SYSTEM, integrate_prompt(extracts, template))
     return final, provider.caps().model_id, skipped_low_value

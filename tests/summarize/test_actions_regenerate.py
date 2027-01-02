@@ -128,7 +128,7 @@ class TestFreshGeneration:
         recovered = run(seed, good, fresh=True)
         assert recovered.action_status is ActionStatus.ACCEPTED
         assert recovered.summary_outcome is not None and recovered.summary_outcome.ok
-        assert len(good.calls) == 3  # 失败摘要 fresh 增加 provider 调用次数（含语义复核）
+        assert len(good.calls) == 2  # 单批短文折叠提取+整合，加语义复核共 2 次调用
 
         # 成功后：fresh=False → noop（正常复用不增加）
         sentinel = FakeLlmProvider([])
@@ -143,7 +143,7 @@ class TestFreshGeneration:
         good = good_provider(seed)
         result = run(seed, good)  # fresh=False
         assert result.summary_outcome is not None and result.summary_outcome.ok
-        assert len(good.calls) == 3  # 提取+整合+复核（R03-T10）
+        assert len(good.calls) == 2  # 单批短文折叠提取+整合 + 复核
 
     def test_fresh_on_valid_summary_bypasses_once(self, tmp_path: Path) -> None:
         """有效摘要 + fresh=True：受控代际绕过一次（+2 调用）；随后
@@ -153,7 +153,7 @@ class TestFreshGeneration:
         again = good_provider(seed)
         result = run(seed, again, fresh=True)
         assert result.summary_outcome is not None and result.summary_outcome.ok
-        assert len(again.calls) == 3  # 绕过生效（提取+整合+复核）
+        assert len(again.calls) == 2  # 绕过生效（单批短文提取+复核）
         sentinel = FakeLlmProvider([])
         assert run(seed, sentinel).action_status is ActionStatus.NOOP
         assert sentinel.calls == []

@@ -54,6 +54,7 @@ from siftark.search.keyword import (
     _clean_opt_title,
     _derived_sets_ready,
     _filter_sql,
+    _has_significant,
     _hydrate_keyword_candidate,
     _KeywordCandidate,
     _origin_select_sql,
@@ -78,6 +79,7 @@ __all__ = [
     "CHANNEL_VECTOR",
     "DEFAULT_VEC_TOP_K",
     "MAX_SCOPED_VEC_K",
+    "MAX_VECTOR_L2_DISTANCE",
     "RRF_K",
     "VECTOR_SUPPLEMENT_SCORE",
     "HybridHit",
@@ -105,6 +107,24 @@ DEFAULT_VEC_TOP_K = 40
 #: scope 下受控补候选的单轮 KNN 上限（从 vec_top_k 起逐轮翻倍到此封顶：
 #: 「继续取→过滤→直到预算或耗尽」，V13/V15——禁止取前 N 后过滤返回空）
 MAX_SCOPED_VEC_K = 2000
+
+#: 单位归一化向量的 L2 距离相关度阈值（L2=1.22 ≈ 余弦相似度 0.256；
+#: 低于此阈值的无意义乱码/完全无关向量不作语义补充，避免整库倾倒）
+MAX_VECTOR_L2_DISTANCE = 1.22
+
+#: 参与 RRF 优先加权的元数据子类型（标题/个人命名/笔记/标签/作者）
+_HIGH_PRIORITY_META_KINDS: frozenset[str] = frozenset(
+    {"title", "user_title", "note", "tag", "author"}
+)
+_META_KIND_ORDER: dict[str, int] = {
+    "user_title": 0,
+    "title": 1,
+    "note": 2,
+    "tag": 3,
+    "author": 4,
+    "published_at": 5,
+    "captured_at": 6,
+}
 
 #: 查询分类的精确形态正则（命中任一 → precise；§10.2：型号/金额/版本号/
 #: 代码标识符需要关键词命中；引号/书名号 = 用户手动锚定精确短语）
@@ -177,6 +197,7 @@ def _vec_pairs(
     stripped: str,
     *,
     vec_top_k: int,
+    max_vec_distance: float | None = MAX_VECTOR_L2_DISTANCE,
 ) -> tuple[list[tuple[str, float]], str | None]:
     """向量 KNN；成功返回 ``(pairs, None)``，降级返回 ``((), 原因)``。
 
@@ -185,7 +206,10 @@ def _vec_pairs(
     向量是增强不是依赖，如实降级不炸）。
     """
     try:
-        return query_vec(conn, embedder, stripped, top_k=vec_top_k), None
+        pairs = query_vec(conn, embedder, stripped, top_k=vec_top_k)
+        if max_vec_distance is not None:
+            pairs = [(doc_id, dist) for doc_id, dist in pairs if dist <= max_vec_distance]
+        return pairs, None
     except VecIndexError as exc:
         return [], exc.category
     except Exception as exc:  # noqa: BLE001 —— 向量通道整体降级（模式注记可追溯）
@@ -254,6 +278,7 @@ def _scoped_vec_pairs(
     start_k: int,
     target: int,
     allowed_capture_ids: frozenset[str] | None = None,
+    max_vec_distance: float | None = MAX_VECTOR_L2_DISTANCE,
 ) -> tuple[list[tuple[str, float]], str | None, dict[str, sqlite3.Row]]:
     """scope 下的向量通道：**受控补候选**（契约 §3.1）。
 
@@ -261,18 +286,14 @@ def _scoped_vec_pairs(
     就会在已移除/历史候选占满前 N 时把有效命中挤掉（V13/V15 反例）。
     这里改为：优先走 ``query_vec_in_memory``（按 ``allowed_capture_ids``
     前置过滤再取 top-k），不可用时自动回退 ``sqlite-vec``；每轮仍用
-    ``docs_where`` 过滤，未到目标且未耗尽则翻倍继续取（上限
-    :data:`MAX_SCOPED_VEC_K`）。
+    ``docs_where`` 与 ``max_vec_distance`` 过滤，未到目标且未耗尽且最远
+    距离未越阈值则翻倍继续取（上限 :data:`MAX_SCOPED_VEC_K`）。
 
     返回 ``(eligible_pairs, None, rows)``（eligible 按 KNN 距离序、全部通过
-    scope）或降级 ``([], 原因, {})``。融合直接复用本轮已校验的 rows。
-
-    每轮仍读取当前数据库与范围；生产 provider 复用同一查询向量，
-    避免补候选轮次重复推理。向量缓存不缓存命中或过滤结果。
+    scope 与距离阈值、至多 ``target`` 条）或降级 ``([], 原因, {})``。
     """
-    # Pagination requests the complete, bounded candidate pool. Smaller rounds
-    # cannot meet that target, so query the same final budget once.
-    k = MAX_SCOPED_VEC_K if target == MAX_SCOPED_VEC_K else max(1, start_k)
+    bounded_target = max(1, min(target, MAX_SCOPED_VEC_K))
+    k = max(1, min(start_k, MAX_SCOPED_VEC_K))
     while True:
         try:
             if query_vec is not _DEFAULT_QUERY_VEC:
@@ -290,13 +311,24 @@ def _scoped_vec_pairs(
         except Exception as exc:  # noqa: BLE001 —— 向量通道整体降级（脱敏类别）
             logger.warning("向量通道降级（%s：%s）", type(exc).__name__, exc)
             return [], f"vec_query_failed({type(exc).__name__})", {}
-        rows = _supplement_rows(
-            conn, [doc_id for doc_id, _distance in pairs], docs_where, scope_params
+        # pairs 按 L2 距离升序：一旦尾部已超过相关度阈值，后续整库只会更远，立即截停
+        beyond_cutoff = (
+            max_vec_distance is not None
+            and bool(pairs)
+            and pairs[-1][1] > max_vec_distance
         )
-        eligible = [(doc_id, distance) for doc_id, distance in pairs if doc_id in rows]
+        within_cutoff = (
+            [(doc_id, dist) for doc_id, dist in pairs if dist <= max_vec_distance]
+            if max_vec_distance is not None
+            else pairs
+        )
+        rows = _supplement_rows(
+            conn, [doc_id for doc_id, _distance in within_cutoff], docs_where, scope_params
+        )
+        eligible = [(doc_id, distance) for doc_id, distance in within_cutoff if doc_id in rows]
         exhausted = len(pairs) < k
-        if exhausted or len(eligible) >= target or k >= MAX_SCOPED_VEC_K:
-            return eligible, None, rows
+        if exhausted or beyond_cutoff or len(eligible) >= bounded_target or k >= MAX_SCOPED_VEC_K:
+            return eligible[:bounded_target], None, rows
         k = min(k * 2, MAX_SCOPED_VEC_K)
 
 
@@ -326,6 +358,10 @@ def _hydrate_hybrid_candidate(
     if kw_cand.kind == "vector_supplement":
         assert kw_cand.row is not None
         row = kw_cand.row
+        try:
+            raw_kind = row["kind"]
+        except (KeyError, IndexError):
+            raw_kind = None
         return HybridHit(
             doc_id=kw_cand.doc_id,
             resource_id=kw_cand.resource_id,
@@ -343,6 +379,7 @@ def _hydrate_hybrid_candidate(
             score=kw_cand.score,
             channel=CHANNEL_VECTOR,
             origin=kw_cand.origin,
+            kind=str(raw_kind) if raw_kind else "paragraph",
             vec_distance=candidate.vec_distance,
             final_score=candidate.final_score,
             channels=candidate.channels,
@@ -372,6 +409,7 @@ def _search_hybrid_candidates(
     vec_top_k: int = DEFAULT_VEC_TOP_K,
     include_history: bool = False,
     scope: SearchScope | None = None,
+    max_vec_distance: float | None = MAX_VECTOR_L2_DISTANCE,
 ) -> _HybridCandidateOutcome:
     """Two-phase phase 1: fuse, rank, and slice hybrid candidates without redaction."""
     if scope is not None:
@@ -392,7 +430,7 @@ def _search_hybrid_candidates(
         scope=scope,
     )
     stripped = (query or "").strip()
-    if not any(ch.isalnum() for ch in stripped):
+    if not _has_significant(stripped):
         # 空查询口径与 keyword 引擎逐字一致（mode 'like' + 注记），不碰 embedder
         return _HybridCandidateOutcome((), 0, kw.mode, note=kw.note)
 
@@ -416,8 +454,8 @@ def _search_hybrid_candidates(
             selected_json=selected_json,
             include_derived_sets=True,
         )
-        # 受控补候选：目标 = 填满融合前预算（不截断时取到封顶/耗尽为止）
-        target = total_limit if isinstance(total_limit, int) else MAX_SCOPED_VEC_K
+        # 受控补候选：向量预算固定封顶为 vec_top_k（不因 total_limit=None 膨胀至 2000）
+        vec_target = max(1, vec_top_k)
         pairs, degrade, scoped_rows = _scoped_vec_pairs(
             conn,
             embedder,
@@ -425,11 +463,18 @@ def _search_hybrid_candidates(
             docs_where=resolved_docs_where,
             scope_params=resolved_docs_params,
             start_k=vec_top_k,
-            target=target,
+            target=vec_target,
             allowed_capture_ids=allowed_capture_ids,
+            max_vec_distance=max_vec_distance,
         )
     else:
-        pairs, degrade = _vec_pairs(conn, embedder, stripped, vec_top_k=vec_top_k)
+        pairs, degrade = _vec_pairs(
+            conn,
+            embedder,
+            stripped,
+            vec_top_k=vec_top_k,
+            max_vec_distance=max_vec_distance,
+        )
 
     if degrade is not None:
         mode = f"keyword_only({degrade})"
@@ -507,8 +552,9 @@ def _search_hybrid_candidates(
         )
         mode = f"hybrid_precise({kw.mode})"
     else:
-        # RRF：keyword 排名表（正文命中，0 基）+ 向量排名表（0 基）各贡献
-        # 1/(60+rank)，双通道命中取和；同分时 keyword 命中在前、doc_id 兜底
+        # RRF：keyword 正文排名表 + 元数据通道（带精确/标题/笔记/标签优先加权）
+        # + 向量排名表共同参与融合，杜绝精确标题/笔记/标签被大量向量结果埋在末尾。
+        needle_lower = stripped.lower()
         kw_rank = {cand.doc_id: rank for rank, cand in enumerate(kw_body)}
         entries: list[tuple[float, int, str, _HybridCandidate]] = []
         for cand in kw_body:
@@ -516,6 +562,14 @@ def _search_hybrid_candidates(
             in_vec = cand.doc_id is not None and cand.doc_id in vec_rank
             if in_vec:
                 score += 1.0 / (RRF_K + vec_rank[cand.doc_id or ""])
+            # 精确命中资源标题段（ord=0）加权，确保搜精确标题必进前排
+            if (
+                cand.raw_title
+                and cand.raw_title.strip().lower() == needle_lower
+                and cand.row is not None
+                and cand.row["ord"] == 0
+            ):
+                score += 1.5 / RRF_K
             entries.append(
                 (
                     score,
@@ -529,17 +583,38 @@ def _search_hybrid_candidates(
                     ),
                 )
             )
+        sorted_meta = sorted(
+            kw_meta,
+            key=lambda c: (
+                0 if (c.raw_value or "").strip().lower() == needle_lower else 1,
+                _META_KIND_ORDER.get(c.kind, 7),
+                c.resource_id,
+            ),
+        )
+        for meta_rank, cand in enumerate(sorted_meta):
+            score = 1.0 / (RRF_K + meta_rank)
+            if cand.kind in _HIGH_PRIORITY_META_KINDS:
+                is_exact = (cand.raw_value or "").strip().lower() == needle_lower
+                score += (1.5 if is_exact else 0.5) / RRF_K
+            entries.append(
+                (
+                    score,
+                    1,
+                    f"meta:{cand.resource_id}:{cand.channel}",
+                    _HybridCandidate(
+                        keyword=cand,
+                        final_score=score,
+                        channels=(cand.channel,),
+                    ),
+                )
+            )
         for doc_id, distance in pairs:
             if doc_id in kw_doc_ids or doc_id not in rows:
                 continue
             score = 1.0 / (RRF_K + vec_rank[doc_id])
-            entries.append((score, 1, doc_id, supplement_candidate(doc_id, distance, score)))
+            entries.append((score, 2, doc_id, supplement_candidate(doc_id, distance, score)))
         entries.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
-        # metadata 不参与 RRF（无排名依据），保持 keyword 原序垫底
-        cands = [entry[3] for entry in entries] + [
-            _HybridCandidate(keyword=cand, final_score=0.0, channels=(cand.channel,))
-            for cand in kw_meta
-        ]
+        cands = [entry[3] for entry in entries]
         mode = f"hybrid_semantic({kw.mode})"
 
     # total = 截断前命中总数：keyword 侧沿用引擎的截断前计数（kw.total），
@@ -573,6 +648,7 @@ def search_hybrid(
     vec_top_k: int = DEFAULT_VEC_TOP_K,
     include_history: bool = False,
     scope: SearchScope | None = None,
+    max_vec_distance: float | None = MAX_VECTOR_L2_DISTANCE,
 ) -> HybridOutcome:
     """混合检索主入口：keyword 三通道（P3-2）+ 向量 KNN（P3-3）融合。
 
@@ -592,6 +668,8 @@ def search_hybrid(
         **候选生成之前**过滤；向量通道走受控补候选（继续取→过滤→直到
         预算或耗尽，禁止取前 N 后过滤返回空）。与 filters/include_history
         互斥（同时给出 ValueError）。
+    :param max_vec_distance: 向量 L2 距离相关度阈值（默认
+        :data:`MAX_VECTOR_L2_DISTANCE`；None 表示不设阈值）。
     :return: :class:`HybridOutcome`（hits 已按融合序 + 限额裁剪；
         total = 截断前 distinct 命中总数 = max(keyword 截断前计数,
         融合合并列表长度)，不因通道重入双计）
@@ -606,6 +684,7 @@ def search_hybrid(
         vec_top_k=vec_top_k,
         include_history=include_history,
         scope=scope,
+        max_vec_distance=max_vec_distance,
     )
     hits = tuple(_hydrate_hybrid_candidate(conn, cand) for cand in outcome.hits)
     return HybridOutcome(hits, outcome.total, outcome.mode, note=outcome.note)

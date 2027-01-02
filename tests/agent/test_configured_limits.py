@@ -101,7 +101,7 @@ def test_provider_rejects_oversized_configured_input_before_counting_or_http(tmp
         permission_scope(PermissionSnapshot(asr=False, vision=False, cloud_processing=True)),
         pytest.raises(LlmError) as raised,
     ):
-        chosen.agent_complete([{"role": "user", "content": "汉" * 2000}], tools=[],
+        chosen.agent_complete([{"role": "user", "content": "汉" * 6000}], tools=[],
                               max_tokens=1024, on_request=lambda: costs.append(1))
     assert raised.value.category == "input_limit" and costs == []
 

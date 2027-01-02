@@ -17,8 +17,8 @@ from siftark.application.capabilities import (
     build_registry,
     request_transcription_action,
 )
-from siftark.application.capabilities.resources import BV_RE, resolve_resource
-from siftark.service.resource_state import inspect_resource_state
+from siftark.application.capabilities.resources import resolve_resource
+from siftark.service.resource_state import _provider_readiness, inspect_resource_state
 
 __all__ = ["route_local_turn"]
 
@@ -29,7 +29,7 @@ _CAPABILITY_RE = re.compile(
     re.I,
 )
 _LIST_UNTRANSCRIBED_RE = re.compile(
-    r"(最近|哪些|列出|还有哪些|盘点).{0,12}(视频|b\s*站).{0,12}(没(有)?转写|未转写|没字幕|没整理|待转写|等待授权)",
+    r"(最近|哪些|列出|还有哪些|盘点).{0,12}(视频|音频|播客).{0,12}(没(有)?转写|未转写|没字幕|没整理|待转写|等待授权)",
     re.I,
 )
 _LIST_PENDING_RE = re.compile(
@@ -41,6 +41,13 @@ _TRANSCRIBE_STATUS_RE = re.compile(
     r"asr\s*(进度|状态)|有(没有)?字幕|没(有)?字幕|文字稿|已经转写)",
     re.I,
 )
+_TRANSCRIBE_NEGATION_RE = re.compile(
+    r"(?:不要|别|不用|不需要|无需|不必|先不|暂不|不想|切勿|取消|停止|暂停|不(?:要|去)?)\s*"
+    r"(?:帮我|给我|替我|把这条|把这|再|自动|本地)?\s*"
+    r"(?:转写|转成文字|转为文字|转文字|语音转文字|本地转写|提取文字稿|生成文字稿)",
+    re.I,
+)
+_TRANSCRIBE_QUESTION_TAIL_RE = re.compile(r"(?:吗|吧|呢|没|了没|了吗|么)\s*[?？。！!]*$")
 _TRANSCRIBE_REQUEST_RE = re.compile(
     r"(帮我|请|麻烦|给|把|替我)?.{0,14}"
     r"(转写|转成文字|转为文字|转文字|语音转文字|本地转写|提取文字稿|生成文字稿)"
@@ -333,13 +340,22 @@ def _untranscribed_list_reply(service: Any, ctx: InteractionContext) -> dict[str
                 "WHERE tm.topic_id=? AND tm.resource_id=r.resource_id)"
             )
             params.append(ctx.topic_id)
+        # Filter out videos that already have a complete subtitle/ASR transcript
+        # BEFORE applying LIMIT so older untranscribed videos are never hidden.
+        clauses.append(
+            "NOT (c.coverage_complete = 1 AND EXISTS ("
+            "  SELECT 1 FROM documents d WHERE d.capture_id=c.capture_id"
+            "  AND d.origin IN ('ai_subtitle','manual_subtitle','asr')"
+            "  AND TRIM(d.text) <> ''"
+            "))"
+        )
         rows = conn.execute(
             f"SELECT r.resource_id, ({SOURCE_TITLE_SQL}) AS safe_title, r.platform, r.native_id, "
             "c.capture_id, c.captured_at "
             "FROM resources r JOIN captures c ON c.capture_id=("
             "  SELECT capture_id FROM captures WHERE resource_id=r.resource_id "
             "  ORDER BY captured_at DESC, capture_id DESC LIMIT 1"
-            f") WHERE {' AND '.join(clauses)} ORDER BY c.captured_at DESC LIMIT 20",
+            f") WHERE {' AND '.join(clauses)} ORDER BY c.captured_at DESC LIMIT 200",
             params,
         ).fetchall()
         pending_items: list[dict[str, Any]] = []
@@ -363,6 +379,8 @@ def _untranscribed_list_reply(service: Any, ctx: InteractionContext) -> dict[str
                         "captured_at": st["captured_at"] or "",
                     }
                 )
+                if len(pending_items) >= 20:
+                    break
     if not pending_items:
         return {
             "text": "最近收藏的视频都已经具备字幕或转写内容，暂时没有等待转写的视频。",
@@ -422,6 +440,10 @@ def _pending_actions_reply(service: Any, ctx: InteractionContext) -> dict[str, A
             "candidates": [],
             "intent": "list_pending_actions",
         }
+    readiness = _provider_readiness(service.policy, probe_provider=False)
+    local_ready = (
+        readiness["endpoint_mode"] == "local" and readiness["status"] != "model_missing"
+    )
     cards = [
         {
             "action_id": r["action_id"],
@@ -431,7 +453,7 @@ def _pending_actions_reply(service: Any, ctx: InteractionContext) -> dict[str, A
             "state": r["state"],
             "summary_text": r["summary_text"] or "",
             "error_category": r["error_category"],
-            "local_ready": True,
+            "local_ready": local_ready,
         }
         for r in rows
     ]
@@ -577,8 +599,30 @@ def route_local_turn(
         return _pending_actions_reply(service, ctx)
 
     # 3. Video transcription status / explicit transcription request
+    is_negated = bool(_TRANSCRIBE_NEGATION_RE.search(text))
+    if is_negated:
+        # Negated transcription instructions ("不要转写", "别转写") must NEVER create
+        # action_requests. If the user also asks a content question, defer to Agent.
+        if _CONTENT_READ_HINT_RE.search(text):
+            return None
+        return {
+            "text": "好的，不会为你发起本地转写。",
+            "sources": [],
+            "action_cards": [],
+            "candidates": [],
+            "intent": "transcription_declined",
+        }
     wants_status = bool(_TRANSCRIBE_STATUS_RE.search(text))
-    wants_request = bool(_TRANSCRIBE_REQUEST_RE.search(text)) and not wants_status
+    is_status_question = wants_status or bool(
+        re.search(r"转写", text) and _TRANSCRIBE_QUESTION_TAIL_RE.search(text)
+    )
+    wants_request = (
+        bool(_TRANSCRIBE_REQUEST_RE.search(text))
+        and not wants_status
+        and not is_status_question
+    )
+    if is_status_question and not wants_status:
+        wants_status = True
     ask_summary_chain = bool(_SUMMARY_CHAIN_RE.search(text))
     # Never let a content question on a legacy browser-scraped video treat UI chrome as transcript.
     if not (wants_status or wants_request) and _CONTENT_READ_HINT_RE.search(text):
@@ -636,16 +680,6 @@ def route_local_turn(
         return None
     if not (wants_status or wants_request):
         return None
-    # If the user asks about content rather than status/action, defer to the cloud Agent
-    # unless they explicitly asked about transcription, status, or chained summary.
-    if (
-        _CONTENT_READ_HINT_RE.search(text)
-        and not wants_status
-        and not wants_request
-        and not ask_summary_chain
-        and not BV_RE.search(text)
-    ):
-        return None
 
     with service.catalog_connection() as conn:
         resolved = resolve_resource(conn, ctx, query=text, video_only=True)
@@ -661,7 +695,7 @@ def route_local_turn(
         return {
             "text": (
                 "我在当前收藏里没有找到对应的视频。"
-                "你可以打开那条视频，或直接告诉我它的标题 / BV 号。"
+                "你可以打开那条视频，或直接告诉我它的标题或链接。"
             ),
             "sources": [],
             "action_cards": [],
@@ -697,7 +731,9 @@ def route_local_turn(
         )
     t_info = state["transcription"]
     action_cards: list[dict[str, Any]] = []
-    if t_info["can_request_local"] and t_info["state"] in (
+    # Only explicit affirmative transcription requests may create a new
+    # pending_confirmation action_request; status questions are strictly read-only.
+    if wants_request and t_info["can_request_local"] and t_info["state"] in (
         "awaiting_authorization",
         "failed",
         "other_capture_transcribed",

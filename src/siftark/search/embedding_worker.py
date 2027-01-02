@@ -19,6 +19,46 @@ from siftark.search.embeddings import MAX_TEXT_CHARS, FastembedProvider
 MAX_REQUEST_BYTES = 512 * 1024
 
 
+_DIRECT_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "weights_changed",
+        "invalid_input",
+        "invalid_operation",
+        "wrong_dim",
+        "invalid_revision",
+        "missing_revision",
+        "model_not_found",
+        "cache_missing",
+        "runtime_unavailable",
+        "oom",
+    }
+)
+
+
+def _classify_worker_error(exc: Exception) -> tuple[str, str]:
+    """Map worker exceptions to sanitized (error_code, error_type) without leaking paths/text."""
+    exc_type = type(exc).__name__
+    msg = str(exc).strip()
+    if isinstance(exc, json.JSONDecodeError):
+        return "bad_json", exc_type
+    if isinstance(exc, MemoryError):
+        return "oom", exc_type
+    if isinstance(exc, FileNotFoundError):
+        return "cache_missing", exc_type
+    if isinstance(exc, (ModuleNotFoundError, ImportError)):
+        return "runtime_unavailable", exc_type
+    if msg in _DIRECT_ERROR_CODES:
+        return msg, exc_type
+    lowered = msg.lower()
+    if "not found" in lowered or "no such file" in lowered or "localentrynotfound" in lowered:
+        return "model_not_found", exc_type
+    if "out of memory" in lowered or ("alloc" in lowered and "memory" in lowered):
+        return "oom", exc_type
+    if "dimension" in lowered:
+        return "wrong_dim", exc_type
+    return "inference_failed", exc_type
+
+
 def watch_parent(parent_pid: int) -> threading.Event:
     """Reap an orphan even while native loading/inference cannot read pipe EOF."""
     stopped = threading.Event()
@@ -82,8 +122,14 @@ def main() -> None:
                     raise ValueError("invalid_operation")
             reply = {"id": request["id"], "ok": True,
                      "loaded": provider.model_loaded, **data}
-        except Exception:
-            reply = {"id": request.get("id") if isinstance(request, dict) else None, "ok": False}
+        except Exception as exc:  # noqa: BLE001 —— 归一为脱敏结构化错误码，不泄露正文/路径
+            code, err_type = _classify_worker_error(exc)
+            reply = {
+                "id": request.get("id") if isinstance(request, dict) else None,
+                "ok": False,
+                "error": code,
+                "error_type": err_type,
+            }
         sys.stdout.write(json.dumps(reply, allow_nan=False, separators=(",", ":")) + "\n")
         sys.stdout.flush()
 

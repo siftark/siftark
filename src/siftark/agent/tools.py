@@ -74,6 +74,9 @@ class AgentTools:
         x_vault: bool = False,
         check_access: Callable[[], None] | None = None,
         effort: str = "off",
+        embedder: Any = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
     ) -> None:
         self.conn = conn
         self.policy = policy
@@ -89,6 +92,9 @@ class AgentTools:
         self.x_vault = x_vault
         self.check_access = check_access
         self.effort = effort
+        self.embedder = embedder
+        self.session_id = session_id
+        self.run_id = run_id
         self.workdir = workdir
         self.on_progress = on_progress
         self.cancel_event = cancel_event
@@ -466,7 +472,13 @@ class AgentTools:
             from dataclasses import replace
 
             search_scope = replace(search_scope, capture_id=row["capture_id"])
-        outcome = search_scoped(self.conn, query.strip()[:64], scope=search_scope, limit=12)
+        outcome = search_scoped(
+            self.conn,
+            query.strip()[:64],
+            scope=search_scope,
+            limit=12,
+            embedder=self.embedder,
+        )
         return sanitize_urls_in_object(
             {
                 "hits": [
@@ -769,8 +781,9 @@ class AgentTools:
     async def x_vault_query(
         self, kind: str, text: str = "", resource_id: str = "", cursor: str = ""
     ) -> dict[str, Any]:
-        """按当前范围查外部归档插件。kind 为 transcript/storyboard/repos/dossiers/thread/images。
+        """按当前范围查外部归档插件。
 
+        kind 为 all/transcript/storyboard/repos/dossiers/thread/images；
         可选关键词、收藏 ID、下一页游标。
         """
         from siftark.plugins import get_vault_provider
@@ -778,7 +791,7 @@ class AgentTools:
         provider = get_vault_provider()
         if provider is None or provider.query is None:
             return {"error": "未安装外部归档插件"}
-        if not self.x_vault or not self.check_access:
+        if not self.x_vault:
             return {"error": "本轮未授权深度归档资料"}
         self._enter("查阅本机深度归档资料")
         rows = self.conn.execute(
@@ -788,6 +801,48 @@ class AgentTools:
             self.params + self.resource_params,
         )
         allowed = {(r[0], r[1]) for r in rows if not resource_id or r[0] == resource_id}
+        # Include image-only / metadata-only X captures in scope so visual or
+        # unextracted X bookmarks remain queryable through X-Vault.
+        x_cond = (
+            " AND (LOWER(COALESCE(r.platform,'')) IN ('x','twitter')"
+            " OR LOWER(COALESCE(r.native_id,'')) LIKE '%x.com/%'"
+            " OR LOWER(COALESCE(r.native_id,'')) LIKE '%twitter.com/%'"
+            " OR c.adapter = 'x_vault')"
+        )
+        if self.scope.capture_id:
+            extra_rows = self.conn.execute(
+                "SELECT r.resource_id, c.capture_id FROM captures c "
+                "JOIN resources r ON r.resource_id=c.resource_id WHERE 1=1"
+                + self.resources_where
+                + self.resource_where
+                + x_cond
+                + " AND c.capture_id=?",
+                self.params + self.resource_params + [self.scope.capture_id],
+            ).fetchall()
+        elif self.scope.history:
+            extra_rows = self.conn.execute(
+                "SELECT r.resource_id, c.capture_id FROM captures c "
+                "JOIN resources r ON r.resource_id=c.resource_id WHERE 1=1"
+                + self.resources_where
+                + self.resource_where
+                + x_cond,
+                self.params + self.resource_params,
+            ).fetchall()
+        else:
+            extra_rows = self.conn.execute(
+                "SELECT r.resource_id, c.capture_id FROM resources r "
+                "JOIN captures c ON c.capture_id=("
+                "  SELECT c2.capture_id FROM captures c2 WHERE c2.resource_id=r.resource_id"
+                "  ORDER BY c2.captured_at DESC, c2.capture_id DESC LIMIT 1"
+                ") WHERE 1=1"
+                + self.resources_where
+                + self.resource_where
+                + x_cond,
+                self.params + self.resource_params,
+            ).fetchall()
+        for r in extra_rows:
+            if not resource_id or r[0] == resource_id:
+                allowed.add((r[0], r[1]))
         try:
             page = provider.query(
                 None,

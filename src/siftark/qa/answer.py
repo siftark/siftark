@@ -36,6 +36,7 @@ OmlxLlmProvider 是本地回环模型），llm 调用失败也只降级为证据
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -44,7 +45,7 @@ from siftark.catalog.evidence import SOURCE_TITLE_SQL, safe_document_text
 from siftark.contracts import effective_content_origin
 from siftark.search.embeddings import EmbeddingProvider
 from siftark.search.hybrid import HybridHit
-from siftark.search.retrieval import DEFAULT_SEARCH_LIMIT, search_scoped
+from siftark.search.retrieval import DEFAULT_SEARCH_LIMIT, ScopedOutcome, search_scoped
 from siftark.search.scope import SearchScope
 from siftark.summarize.citations import format_citation_timecode
 from siftark.summarize.evidence import answer_evidence_failures
@@ -136,6 +137,8 @@ class EvidenceSpan:
     score: float | None
     channels: tuple[str, ...]
     origin: str = "source"
+    capture_id: str | None = None
+    section: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -213,13 +216,26 @@ def _llm_failed_action(category: str) -> str:
 #: 来源标注——旧行 NULL=source）
 _SPAN_SQL = f"""
 SELECT d.doc_id, d.capture_id, d.text, d.ord, d.start_ms, d.end_ms, d.origin,
-       d.meta, d.kind, d.derivation_id,
+       d.meta, d.kind, d.derivation_id, d.section,
        r.resource_id, {SOURCE_TITLE_SQL} AS title, r.platform, r.content_type
 FROM documents d
 JOIN captures c ON c.capture_id = d.capture_id
 JOIN resources r ON r.resource_id = c.resource_id
 WHERE d.doc_id IN ({{placeholders}})
 """
+
+
+def _parse_section(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(p) for p in raw if isinstance(p, str) and p)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+        except ValueError:
+            return ()
+        if isinstance(loaded, list):
+            return tuple(str(p) for p in loaded if isinstance(p, str) and p)
+    return ()
 
 #: 个人元数据证据的全文回读（R03-T09）：user_note 命中按 note_id 取笔记
 #: 全文（限定 active 用户行——agent 建议/已拒绝行不作证据）；user_title
@@ -272,6 +288,7 @@ def _user_evidence_span(conn: sqlite3.Connection, hit: HybridHit) -> EvidenceSpa
             score=hit.score,
             channels=tuple(hit.channels),
             origin="user_note",
+            capture_id=hit.capture_id,
         )
     row = conn.execute(_TITLE_OVERRIDE_SQL, (hit.resource_id,)).fetchone()
     if row is None or row["title_override"] is None:
@@ -289,6 +306,7 @@ def _user_evidence_span(conn: sqlite3.Connection, hit: HybridHit) -> EvidenceSpa
         score=hit.score,
         channels=tuple(hit.channels),
         origin="user_title",
+        capture_id=hit.capture_id,
     )
 
 
@@ -352,6 +370,8 @@ def _collect_evidence(
                 score=hit.score,
                 channels=tuple(hit.channels),
                 origin=effective_content_origin(row["origin"]),
+                capture_id=row["capture_id"],
+                section=_parse_section(row["section"]),
             )
         )
     return tuple(evidence)
@@ -415,6 +435,139 @@ def _citations_in_range(answer_md: str, evidence_count: int) -> bool:
     return all(1 <= int(marker) <= evidence_count for marker in _CITATION_RE.findall(answer_md))
 
 
+_SALIENT_ZH_STOP_PHRASES = (
+    "请问一下", "请问", "告诉我", "说明一下", "介绍一下", "查一下", "找一下", "帮我",
+    "什么是", "是什么", "是不是", "怎么会", "怎么样", "怎么做", "怎么", "如何",
+    "为什么", "为何", "到底", "究竟", "之前", "以前", "刚才", "最近",
+    "有没有", "有哪些", "哪些", "哪个", "哪里", "是否", "能否", "可以",
+    "具体", "关于", "相关", "里面", "其中", "以及", "或者", "还是", "但是",
+    "收藏的", "记录的", "提到的", "说过", "说的", "写了", "写的",
+    "资料", "文章", "视频", "笔记", "内容", "问题", "意思",
+)
+_SALIENT_EN_STOPWORDS = frozenset(
+    {
+        "what", "how", "why", "when", "where", "who", "which", "whose",
+        "is", "are", "was", "were", "be", "been", "being",
+        "do", "does", "did", "can", "could", "would", "should", "will", "may", "might",
+        "the", "a", "an", "of", "in", "on", "for", "to", "with", "about", "from", "by", "at",
+        "and", "or", "but", "not", "if", "so", "as", "than", "that", "this", "these", "those",
+        "my", "me", "i", "you", "your", "it", "its", "we", "our", "they", "their",
+        "tell", "find", "explain", "describe", "please", "say", "says", "said",
+        "article", "video", "note", "notes", "library", "saved",
+    }
+)
+_SALIENT_ZH_SPLIT_RE = re.compile(
+    r"[的是了呢吗啊吧呀嘛么在里中和与对把被给向从到就也都还再很最这那我你他她它]+"
+)
+_SALIENT_PUNCT_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_SALIENT_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._+-]*|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
+)
+
+
+def _extract_salient_keywords(question: str) -> list[str]:
+    """Extract salient content keywords from a long conversational question (purely local)."""
+    cleaned = question.strip()
+    if not cleaned:
+        return []
+    for phrase in _SALIENT_ZH_STOP_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    cleaned = _SALIENT_PUNCT_RE.sub(" ", cleaned)
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            candidates.append(tok)
+
+    for raw in _SALIENT_TOKEN_RE.findall(cleaned):
+        if raw.isascii():
+            if len(raw) >= 2 and raw.lower() not in _SALIENT_EN_STOPWORDS:
+                _add(raw)
+        else:
+            for piece in _SALIENT_ZH_SPLIT_RE.split(raw):
+                piece = piece.strip()
+                if len(piece) >= 2:
+                    _add(piece)
+    # Prefer longer, more specific terms first (stable tie-break by original order).
+    ranked = sorted(candidates, key=lambda t: (-len(t), candidates.index(t)))
+    return ranked[:6]
+
+
+def _is_long_or_conversational_question(question: str) -> bool:
+    """Return True when ``question`` looks like a long or natural-language question
+    where literal FTS AND-matching degrades, rather than a short exact-term query."""
+    stripped = question.strip()
+    if len(stripped) >= 24:
+        return True
+    if len(stripped) < 12:
+        return False
+    if any(ch in stripped for ch in ("?", "？", "，", ",", "。", "：", ":")):
+        return True
+    if any(phrase in stripped for phrase in _SALIENT_ZH_STOP_PHRASES):
+        return True
+    return len(stripped.split()) >= 4
+
+
+def _search_with_keyword_fallback(
+    conn: sqlite3.Connection,
+    question: str,
+    scope: SearchScope,
+    *,
+    limit: int,
+    embedder: EmbeddingProvider | None,
+) -> ScopedOutcome:
+    """Run ``search_scoped`` and fall back to salient keywords on long questions."""
+    primary = search_scoped(conn, question, scope, limit=limit, embedder=embedder)
+    if primary.hits or not _is_long_or_conversational_question(question):
+        return primary
+    keywords = _extract_salient_keywords(question)
+    if not keywords:
+        return primary
+
+    # First try combining the top 2-3 salient keywords together (high precision).
+    if len(keywords) >= 2:
+        combined = " ".join(keywords[:3])
+        if combined != question.strip():
+            combined_res = search_scoped(conn, combined, scope, limit=limit, embedder=embedder)
+            if combined_res.hits:
+                return combined_res
+
+    # Otherwise probe individual salient keywords and merge by multi-keyword overlap + score.
+    hit_by_key: dict[tuple[str | None, str, str, str | None], HybridHit] = {}
+    hit_counts: dict[tuple[str | None, str, str, str | None], int] = {}
+    best_outcome = primary
+    for kw in keywords[:4]:
+        if kw == question.strip():
+            continue
+        res = search_scoped(conn, kw, scope, limit=limit, embedder=embedder)
+        if not res.hits:
+            continue
+        if best_outcome is primary:
+            best_outcome = res
+        for hit in res.hits:
+            hkey = (hit.doc_id, hit.resource_id, hit.channel, hit.locator)
+            hit_counts[hkey] = hit_counts.get(hkey, 0) + 1
+            prev = hit_by_key.get(hkey)
+            if prev is None or (hit.score or 0.0) > (prev.score or 0.0):
+                hit_by_key[hkey] = hit
+    if not hit_by_key:
+        return primary
+    merged = sorted(
+        hit_by_key.items(),
+        key=lambda item: (-hit_counts[item[0]], -(item[1].score or 0.0)),
+    )
+    merged_hits = tuple(hit for _k, hit in merged[:limit])
+    return ScopedOutcome(
+        hits=merged_hits,
+        total=len(merged),
+        mode=best_outcome.mode,
+        note=best_outcome.note,
+    )
+
+
 def ask_library(
     conn: sqlite3.Connection,
     question: str,
@@ -440,7 +593,7 @@ def ask_library(
     零命中 / 纯元数据命中 / LLM 失败 → answer_md=None + 对应 next_action，
     **绝不联网补答**（本函数没有任何网络路径）。
     """
-    retrieval = search_scoped(
+    retrieval = _search_with_keyword_fallback(
         conn,
         question,
         SearchScope() if scope is None else scope,
