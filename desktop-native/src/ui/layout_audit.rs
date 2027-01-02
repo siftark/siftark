@@ -615,6 +615,7 @@ mod tests {
                 library_root: "/Users/example/Documents/Siftark Library".into(),
                 sample: false,
                 vault_label: String::new(),
+                ..Default::default()
             },
             model: "deepseek-flash".into(),
             ai_ready,
@@ -650,6 +651,7 @@ mod tests {
                 }],
             }),
             imports: ImportFormats::default(),
+            ..Default::default()
         }
     }
 

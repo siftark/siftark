@@ -96,9 +96,11 @@ impl Desk {
             self.go(Route::Read(target, None), window, cx);
             return;
         }
+        self.card_step_debounce = None;
         self.reset_note_for_target(window, cx);
         self.epoch += 1;
         self.notice = None;
+        self.translation_notice_active = false;
         self.exported = None;
         self.export_target = None;
         self.editing_note_id = None;
@@ -123,15 +125,30 @@ impl Desk {
         self.resume_detail_scroll = None;
         let scope_key = Self::article_scope(&target.id, target.capture.as_deref().unwrap_or(""));
         self.set_draft_scope(scope_key, window, cx);
-        self.load_split_article(target, None, false, false);
+        self.open_split_article(target, None, false, window, cx);
         cx.notify();
     }
     pub(super) fn show(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.debounce = None;
+        self.card_step_debounce = None;
         // Leaving a digest never starts another source after the in-flight response.
         self.collect.updates.pending.clear();
         if matches!(route, Route::Updates(_)) && matches!(self.route, Route::Updates(_)) {
             self.collect.updates.page = 0;
+        }
+        // Clear leaked Shelf combo filters when switching primary Shelf routes
+        // (different Filter, re-entering Shelf from a non-article route, or re-clicking the same primary Shelf route).
+        if let Route::Shelf(new_filter, _, _) = &route {
+            let should_reset_shelf_filters = match &self.route {
+                Route::Shelf(old_filter, _, _) => old_filter != new_filter || self.route == route,
+                Route::Read(..) | Route::Beside(..) | Route::Surrounding(..) => false,
+                _ => true,
+            };
+            if should_reset_shelf_filters {
+                self.shelf_unread = false;
+                self.shelf_pinned = false;
+                self.shelf_tag = None;
+            }
         }
         self.resume_scroll = None;
         if let Route::Review(id) = &self.route {
@@ -164,6 +181,7 @@ impl Desk {
         self.epoch += 1;
         self.panel = None;
         self.notice = None;
+        self.translation_notice_active = false;
         self.note_at = None;
         self.hit_note = None;
         self.steps = false;
@@ -175,7 +193,7 @@ impl Desk {
             self.video_desc_expanded_for = None;
         }
         // Search, bookmarks and citations always open on the actual source.
-        // Following "接着读" keeps the selected language within this capture.
+        // Following "Read next" keeps the selected language within this capture.
         self.original = match &route {
             Route::Read(target, Some(_)) | Route::Beside(target, Some(_), _)
                 if self
@@ -237,14 +255,8 @@ impl Desk {
         self.set_draft_scope(key, window, cx);
         self.focus.focus(window, cx);
         if let Route::Search(q, ..) | Route::History(q, _) | Route::Notebook(q, ..) = &route {
+            let hint = Self::search_placeholder(self.locale, &route);
             self.search.update(cx, |input, cx| {
-                let hint = if matches!(route, Route::History(..)) {
-                    "搜索问题、回答和资料范围"
-                } else if matches!(route, Route::Notebook(..)) {
-                    "搜索摘录、笔记或文章标题"
-                } else {
-                    "搜索标题、正文和笔记"
-                };
                 input.set_placeholder(hint, window, cx);
                 input.set_value(q.clone(), window, cx);
                 input.focus(window, cx);
@@ -270,8 +282,28 @@ impl Desk {
             self.composer
                 .update(cx, |input, cx| input.focus(window, cx));
         }
+        // Stale-while-revalidate: hydrate primary routes immediately from the 5-entry cache
+        // so Cmd+1..Cmd+5 switches without flashing Page::Loading, while revalidating in background.
+        let cached = self.lookup_swr_page(&route);
         self.route = route;
-        self.page = Page::Loading;
+        if let Some(cached_page) = cached {
+            self.page = cached_page;
+            if let Page::Shelf(list) = &self.page
+                && let Some(first) = list.items.first()
+            {
+                let target = Target {
+                    id: first.id.clone(),
+                    capture: first.capture.clone(),
+                    doc: None,
+                };
+                if let Some(cached_article) = self.lookup_split_article(&target, &None) {
+                    self.split_selected = Some(target);
+                    let _ = self.apply_split_article_ready(cached_article, window, cx);
+                }
+            }
+        } else {
+            self.page = Page::Loading;
+        }
         self.load();
         cx.notify();
     }

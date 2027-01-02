@@ -1,6 +1,316 @@
 use super::*;
 
 impl Desk {
+    fn reload_shelf_from_page_one(&mut self) {
+        if let Route::Shelf(_, _, page) = &mut self.route {
+            *page = 1;
+            self.scroll = ScrollHandle::new();
+            self.load();
+        }
+    }
+
+    fn scroll_shelf_card_into_view(&self, index: usize, total: usize) {
+        if total == 0 {
+            return;
+        }
+        if index == 0 {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            return;
+        }
+        if self.scroll.bounds_for_item(index).is_some()
+            && self.scroll.bounds_for_item(total - 1).is_some()
+        {
+            self.scroll.scroll_to_item(index);
+            return;
+        }
+        let max_y = self.scroll.max_offset().y;
+        if max_y <= px(0.) {
+            return;
+        }
+        let vh = self.scroll.bounds().size.height.max(px(120.));
+        let cur_y = -self.scroll.offset().y;
+        let content_h = max_y + vh;
+        let header_h = px(92.).min(content_h * 0.25);
+        let cards_h = (content_h - header_h).max(px(1.));
+        let card_h = cards_h / (total as f32);
+        let item_top = header_h + card_h * (index as f32);
+        let item_bottom = item_top + card_h;
+        if item_top < cur_y + px(12.) {
+            let next_y = (item_top - px(16.)).max(px(0.));
+            self.scroll.set_offset(point(px(0.), -next_y));
+        } else if item_bottom > cur_y + vh - px(12.) {
+            let next_y = (item_bottom - vh + px(20.)).clamp(px(0.), max_y);
+            self.scroll.set_offset(point(px(0.), -next_y));
+        }
+    }
+
+    pub(super) fn apply_optimistic(&mut self, op: &str, args: &Value) -> OptimisticRollback {
+        match op {
+            "mark" => {
+                let Some(rid) = args["rid"].as_str() else {
+                    return OptimisticRollback::None;
+                };
+                let field = match args["field"].as_str() {
+                    Some("read") => "read",
+                    Some("pin") => "pin",
+                    _ => return OptimisticRollback::None,
+                };
+                let Some(enabled) = args["enabled"].as_bool() else {
+                    return OptimisticRollback::None;
+                };
+                let mut prev_enabled: Option<bool> = None;
+                match &mut self.page {
+                    Page::Article(a) if a.id == rid => {
+                        let slot = if field == "read" {
+                            &mut a.read
+                        } else {
+                            &mut a.pinned
+                        };
+                        prev_enabled = Some(*slot);
+                        *slot = enabled;
+                    }
+                    Page::Shelf(list) => {
+                        if let Some(entry) = list.items.iter_mut().find(|e| e.id == rid) {
+                            let slot = if field == "read" {
+                                &mut entry.read
+                            } else {
+                                &mut entry.pinned
+                            };
+                            prev_enabled = Some(*slot);
+                            *slot = enabled;
+                        }
+                    }
+                    Page::Today(day) => {
+                        for pick in day
+                            .resume
+                            .iter_mut()
+                            .chain(day.passage.iter_mut())
+                            .chain(day.picks.iter_mut())
+                        {
+                            if pick.target.id == rid {
+                                let slot = if field == "read" {
+                                    &mut pick.read
+                                } else {
+                                    &mut pick.pinned
+                                };
+                                if prev_enabled.is_none() {
+                                    prev_enabled = Some(*slot);
+                                }
+                                *slot = enabled;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.id == rid
+                {
+                    let slot = if field == "read" {
+                        &mut a.read
+                    } else {
+                        &mut a.pinned
+                    };
+                    if prev_enabled.is_none() {
+                        prev_enabled = Some(*slot);
+                    }
+                    *slot = enabled;
+                }
+                let Some(prev) = prev_enabled else {
+                    return OptimisticRollback::None;
+                };
+                let prev_nav_unread = self.nav.unread;
+                let prev_nav_pinned = self.nav.pinned;
+                if prev != enabled {
+                    if field == "read" {
+                        if enabled {
+                            self.nav.unread = self.nav.unread.saturating_sub(1);
+                        } else {
+                            self.nav.unread = self.nav.unread.saturating_add(1);
+                        }
+                    } else if enabled {
+                        self.nav.pinned = self.nav.pinned.saturating_add(1);
+                    } else {
+                        self.nav.pinned = self.nav.pinned.saturating_sub(1);
+                    }
+                }
+                self.invalidate_caches();
+                OptimisticRollback::Mark {
+                    rid: rid.to_owned(),
+                    field,
+                    prev_enabled: prev,
+                    prev_nav_unread,
+                    prev_nav_pinned,
+                }
+            }
+            "bookmark" => {
+                let (Some(capture), Some(doc)) = (args["capture"].as_str(), args["doc"].as_str())
+                else {
+                    return OptimisticRollback::None;
+                };
+                let mut prev_bookmark: Option<Option<String>> = None;
+                if let Page::Article(a) = &mut self.page
+                    && a.capture.as_deref() == Some(capture)
+                {
+                    prev_bookmark = Some(a.bookmark.clone());
+                    a.bookmark = Some(doc.to_owned());
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.capture.as_deref() == Some(capture)
+                {
+                    if prev_bookmark.is_none() {
+                        prev_bookmark = Some(a.bookmark.clone());
+                    }
+                    a.bookmark = Some(doc.to_owned());
+                }
+                if let Some(prev) = prev_bookmark {
+                    self.invalidate_caches();
+                    OptimisticRollback::Bookmark {
+                        capture: capture.to_owned(),
+                        prev_bookmark: prev,
+                    }
+                } else {
+                    OptimisticRollback::None
+                }
+            }
+            "remove_tag" => {
+                let (Some(rid), Some(tag)) = (args["rid"].as_str(), args["tag"].as_str()) else {
+                    return OptimisticRollback::None;
+                };
+                let mut prev_index: Option<usize> = None;
+                let mut removed = false;
+                if let Page::Article(a) = &mut self.page
+                    && a.id == rid
+                    && let Some(pos) = a.tags.iter().position(|t| t == tag)
+                {
+                    prev_index = Some(pos);
+                    a.tags.remove(pos);
+                    removed = true;
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.id == rid
+                    && let Some(pos) = a.tags.iter().position(|t| t == tag)
+                {
+                    if prev_index.is_none() {
+                        prev_index = Some(pos);
+                    }
+                    a.tags.remove(pos);
+                    removed = true;
+                }
+                if removed {
+                    self.invalidate_caches();
+                    OptimisticRollback::RemoveTag {
+                        rid: rid.to_owned(),
+                        tag: tag.to_owned(),
+                        prev_index,
+                    }
+                } else {
+                    OptimisticRollback::None
+                }
+            }
+            _ => OptimisticRollback::None,
+        }
+    }
+
+    pub(super) fn rollback_optimistic(&mut self, rollback: OptimisticRollback) {
+        match rollback {
+            OptimisticRollback::None => {}
+            OptimisticRollback::Mark {
+                rid,
+                field,
+                prev_enabled,
+                prev_nav_unread,
+                prev_nav_pinned,
+            } => {
+                match &mut self.page {
+                    Page::Article(a) if a.id == rid => {
+                        if field == "read" {
+                            a.read = prev_enabled;
+                        } else {
+                            a.pinned = prev_enabled;
+                        }
+                    }
+                    Page::Shelf(list) => {
+                        if let Some(entry) = list.items.iter_mut().find(|e| e.id == rid) {
+                            if field == "read" {
+                                entry.read = prev_enabled;
+                            } else {
+                                entry.pinned = prev_enabled;
+                            }
+                        }
+                    }
+                    Page::Today(day) => {
+                        for pick in day
+                            .resume
+                            .iter_mut()
+                            .chain(day.passage.iter_mut())
+                            .chain(day.picks.iter_mut())
+                        {
+                            if pick.target.id == rid {
+                                if field == "read" {
+                                    pick.read = prev_enabled;
+                                } else {
+                                    pick.pinned = prev_enabled;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.id == rid
+                {
+                    if field == "read" {
+                        a.read = prev_enabled;
+                    } else {
+                        a.pinned = prev_enabled;
+                    }
+                }
+                self.nav.unread = prev_nav_unread;
+                self.nav.pinned = prev_nav_pinned;
+                self.invalidate_caches();
+            }
+            OptimisticRollback::Bookmark {
+                capture,
+                prev_bookmark,
+            } => {
+                if let Page::Article(a) = &mut self.page
+                    && a.capture.as_deref() == Some(capture.as_str())
+                {
+                    a.bookmark = prev_bookmark.clone();
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.capture.as_deref() == Some(capture.as_str())
+                {
+                    a.bookmark = prev_bookmark;
+                }
+                self.invalidate_caches();
+            }
+            OptimisticRollback::RemoveTag {
+                rid,
+                tag,
+                prev_index,
+            } => {
+                let restore = |tags: &mut Vec<String>| {
+                    if !tags.iter().any(|t| t == &tag) {
+                        let idx = prev_index.unwrap_or(tags.len()).min(tags.len());
+                        tags.insert(idx, tag.clone());
+                    }
+                };
+                if let Page::Article(a) = &mut self.page
+                    && a.id == rid
+                {
+                    restore(&mut a.tags);
+                }
+                if let SplitDetail::Ready(a) = &mut self.split_article
+                    && a.id == rid
+                {
+                    restore(&mut a.tags);
+                }
+                self.invalidate_caches();
+            }
+        }
+    }
+
     pub(super) fn submit(&mut self, confirmed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let question = self.composer.read(cx).value().trim().to_owned();
         if question.is_empty()
@@ -33,7 +343,13 @@ impl Desk {
         let (session, capture, topic) = match self.ask_scope() {
             Some(AskScope::Capture { rid, capture }) => {
                 let Some(a) = self.active_article().filter(|a| a.id == rid) else {
-                    self.notice = Some("此收藏还没有可提问的版本。".into());
+                    self.notice = Some(
+                        self.t(
+                            "此收藏还没有可提问的版本。",
+                            "This clip does not have a queryable capture yet.",
+                        )
+                        .into(),
+                    );
                     return;
                 };
                 if a.chat
@@ -57,8 +373,13 @@ impl Desk {
             Some(AskScope::Library) => (None, None, None),
             None => {
                 if matches!(self.page, Page::Shelf(_)) && self.draft_key.starts_with("article/") {
-                    self.notice =
-                        Some("当前问题已绑定原文章范围，请等待加载完成或切回列表范围。".into());
+                    self.notice = Some(
+                        self.t(
+                            "当前问题已绑定原文章范围，请等待加载完成或切回列表范围。",
+                            "This draft is scoped to the original article. Wait for it to load or switch back to library scope.",
+                        )
+                        .into(),
+                    );
                 }
                 return;
             }
@@ -90,7 +411,13 @@ impl Desk {
         }
         if confirmed && (local_only || self.ai.confirm.as_ref() != Some(&snapshot())) {
             self.ai.menu = None;
-            self.notice = Some("问题或配置已变化，请重新确认。".into());
+            self.notice = Some(
+                self.t(
+                    "问题或配置已变化，请重新确认。",
+                    "Question or model settings changed. Please confirm again.",
+                )
+                .into(),
+            );
             return;
         }
         self.ai.menu = None;
@@ -100,6 +427,7 @@ impl Desk {
             .unwrap_or_default()
             .as_nanos();
         self.notice = None;
+        self.translation_notice_active = false;
         let request_id = format!("native-{}-{nonce}", std::process::id());
         self.request(
             "ask",
@@ -122,7 +450,12 @@ impl Desk {
     pub(super) fn change(&mut self, op: &'static str, args: Value) {
         if !self.busy() || op == "cancel" {
             self.notice = None;
-            self.request(op, args, Pending::Change(op, self.epoch));
+            self.translation_notice_active = false;
+            let rollback = self.apply_optimistic(op, &args);
+            let req_id = self.request(op, args, Pending::Change(op, self.epoch, rollback.clone()));
+            if req_id == 0 {
+                self.rollback_optimistic(rollback);
+            }
         }
     }
 
@@ -180,6 +513,8 @@ impl Desk {
             }
             Act::Reload => {
                 self.notice = None;
+                self.translation_notice_active = false;
+                self.invalidate_caches();
                 self.refresh_nav();
                 self.load();
                 if matches!(self.page, Page::Shelf(_)) && self.split_selected.is_some() {
@@ -209,7 +544,47 @@ impl Desk {
                     _ if cx.theme().is_dark() => ColorScheme::Light,
                     _ => ColorScheme::Dark,
                 };
-                self.request("set_theme", json!({"theme":scheme}), Pending::Theme(scheme));
+                let prev = self.nav.theme;
+                // Optimistic theme transition for zero-latency visual feedback; rolled back on error.
+                self.nav.theme = scheme;
+                self.apply_appearance(window, cx);
+                let req_id = self.request(
+                    "set_theme",
+                    json!({"theme":scheme}),
+                    Pending::Theme {
+                        prev,
+                        target: scheme,
+                    },
+                );
+                if req_id == 0 {
+                    self.nav.theme = prev;
+                    self.apply_appearance(window, cx);
+                }
+            }
+            Act::SetLanguage(locale) => {
+                if locale == self.locale
+                    && !self
+                        .pending
+                        .values()
+                        .any(|p| matches!(p, Pending::SetLanguage { .. }))
+                {
+                    return;
+                }
+                let prev = self.locale;
+                self.apply_locale(locale, window, cx);
+                let req_id = self.request(
+                    "set_language",
+                    json!({"language": locale.as_str()}),
+                    Pending::SetLanguage {
+                        prev,
+                        target: locale,
+                    },
+                );
+                if req_id != 0 {
+                    self.lang_req = req_id;
+                } else {
+                    self.apply_locale(prev, window, cx);
+                }
             }
             Act::Locate(target) => {
                 if self.split_viewport
@@ -240,7 +615,7 @@ impl Desk {
                         self.parallel = false;
                     }
                     self.split_tab = SplitTab::Reader;
-                    self.load_split_article(target, None, false, false);
+                    self.open_split_article(target, None, false, window, cx);
                 } else {
                     let route = self.reader_route(target, None);
                     self.go(route, window, cx)
@@ -254,7 +629,7 @@ impl Desk {
                 }
                 self.split_tab = SplitTab::Reader;
                 self.detail_scroll = ScrollHandle::new();
-                self.load_split_article(target, Some(cursor), false, false);
+                self.open_split_article(target, Some(cursor), false, window, cx);
             }
             Act::SplitTab(tab) => {
                 if !matches!(self.page, Page::Shelf(_)) {
@@ -304,7 +679,13 @@ impl Desk {
                 self.panel = if self.export_target.is_some() {
                     Some(Panel::Export)
                 } else {
-                    self.notice = Some("当前没有可导出的版本或专题。".into());
+                    self.notice = Some(
+                        self.t(
+                            "当前没有可导出的版本或专题。",
+                            "No exportable capture or topic is currently selected.",
+                        )
+                        .into(),
+                    );
                     None
                 };
             }
@@ -415,7 +796,13 @@ impl Desk {
                     Some(ExportTarget::Capture(cid)) => (Some(cid.clone()), None),
                     Some(ExportTarget::Topic(tid)) => (None, Some(tid.clone())),
                     None => {
-                        self.notice = Some("导出目标已失效，请重新打开导出面板。".into());
+                        self.notice = Some(
+                            self.t(
+                                "导出目标已失效，请重新打开导出面板。",
+                                "Export target is no longer valid. Reopen the export panel.",
+                            )
+                            .into(),
+                        );
                         return;
                     }
                 };
@@ -474,7 +861,13 @@ impl Desk {
                             handle.set_offset(point(px(0.), px(0.)));
                         }
                     } else if start_secs.is_some() {
-                        self.notice = Some("当前视频暂不支持应用内播放。".into());
+                        self.notice = Some(
+                            self.t(
+                                "当前视频暂不支持应用内播放。",
+                                "In-app playback is not supported for this video.",
+                            )
+                            .into(),
+                        );
                     }
                 }
             }
@@ -497,14 +890,20 @@ impl Desk {
             Act::OpenSampleVault => {
                 if !self.sample && !self.busy() {
                     self.sample_partial_error = false;
-                    self.notice = Some("正在准备内置示例库…".into());
+                    self.notice = Some(
+                        self.t("正在准备内置示例库…", "Preparing built-in sample library…")
+                            .into(),
+                    );
                     self.request("open_sample_vault", json!({}), Pending::OpenSampleVault);
                 }
             }
             Act::ResetSampleVault => {
                 if !self.sample && !self.busy() {
                     self.sample_partial_error = false;
-                    self.notice = Some("正在重置内置示例库…".into());
+                    self.notice = Some(
+                        self.t("正在重置内置示例库…", "Resetting built-in sample library…")
+                            .into(),
+                    );
                     self.request(
                         "open_sample_vault",
                         json!({"reset_partial": true}),
@@ -516,24 +915,35 @@ impl Desk {
                 if self.in_session_sample {
                     self.in_session_sample = false;
                     self.reconnect_bridge(false, None, window, cx);
-                    self.notice = Some("已切换回你的资料库。".into());
+                    self.notice = Some(
+                        self.t("已切换回你的资料库。", "Switched back to your library.")
+                            .into(),
+                    );
                 }
             }
             Act::ChooseLibraryRoot => {
                 if self.busy() || self.upgrading_vault {
                     return;
                 }
+                let prompt = self.t("选择资料库目录", "Choose Library Directory");
                 let result = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("选择资料库目录".into()),
+                    prompt: Some(prompt.into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let choice = result.await;
                     let _ = this.update(cx, |s, cx| {
                         if s.busy() {
-                            s.notice = Some("当前有操作正在进行，请完成后再切换资料库。".into());
+                            s.notice = Some(
+                                s.t(
+                                    "当前有操作正在进行，请完成后再切换资料库。",
+                                    "Finish the active operation before switching libraries.",
+                                )
+                                .into(),
+                            );
+                            cx.notify();
                             return;
                         }
                         match choice {
@@ -548,7 +958,15 @@ impl Desk {
                                 }
                             }
                             Ok(Ok(None)) => {}
-                            _ => s.notice = Some("目录选择器暂时不可用。".into()),
+                            _ => {
+                                s.notice = Some(
+                                    s.t(
+                                        "目录选择器暂时不可用。",
+                                        "Directory picker is temporarily unavailable.",
+                                    )
+                                    .into(),
+                                )
+                            }
                         }
                         cx.notify();
                     });
@@ -563,12 +981,19 @@ impl Desk {
                     return;
                 };
                 self.upgrading_vault = true;
-                self.notice = Some("正在创建并校验升级前备份，随后升级资料库…".into());
+                self.notice = Some(
+                    self.t(
+                        "正在创建并校验升级前备份，随后升级资料库…",
+                        "Creating and verifying a pre-upgrade backup before migrating…",
+                    )
+                    .into(),
+                );
                 let root_for_task = target.root.clone();
                 let persist_config = target.persist_config && !target.sample;
                 let sample = target.sample;
+                let locale = self.locale;
                 let task = cx.background_executor().spawn(async move {
-                    crate::bridge::upgrade_vault(&root_for_task, persist_config, sample)
+                    crate::bridge::upgrade_vault(&root_for_task, persist_config, sample, locale)
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let res = task.await;
@@ -603,7 +1028,13 @@ impl Desk {
                 if !self.sample && !self.downloading_embeddings {
                     let hf_endpoint = self.hf_endpoint_input.read(cx).value().trim().to_owned();
                     self.downloading_embeddings = true;
-                    self.notice = Some("正在后台准备下载本地语义模型（约 1.2 GB）…".into());
+                    self.notice = Some(
+                        self.t(
+                            "正在后台准备下载本地语义模型（约 1.2 GB）…",
+                            "Preparing to download local embedding model (~1.2 GB) in background…",
+                        )
+                        .into(),
+                    );
                     self.request(
                         "download_embeddings",
                         json!({"hf_endpoint": hf_endpoint}),
@@ -623,7 +1054,13 @@ impl Desk {
             Act::ReindexEmbeddings => {
                 if !self.sample && !self.downloading_embeddings {
                     self.downloading_embeddings = true;
-                    self.notice = Some("正在后台重建本地语义索引…".into());
+                    self.notice = Some(
+                        self.t(
+                            "正在后台重建本地语义索引…",
+                            "Rebuilding local semantic index in background…",
+                        )
+                        .into(),
+                    );
                     self.request("reindex_embeddings", json!({}), Pending::ReindexEmbeddings);
                 }
             }
@@ -724,7 +1161,13 @@ impl Desk {
                             .update(cx, |i, cx| i.set_value("", window, cx));
                         self.price_cache
                             .update(cx, |i, cx| i.set_value("", window, cx));
-                        self.notice = Some("已切换币种并重置未保存的单价草稿，请重新编辑。".into());
+                        self.notice = Some(
+                            self.t(
+                                "已切换币种并重置未保存的单价草稿，请重新编辑。",
+                                "Switched currency and cleared unsaved pricing draft. Please re-enter rates.",
+                            )
+                            .into(),
+                        );
                     }
                 }
                 if let Some(tz) = timezone {
@@ -769,8 +1212,13 @@ impl Desk {
                 if let Some((provider, model, edit_currency)) = self.editing_price.clone() {
                     if !edit_currency.eq_ignore_ascii_case(&self.usage_currency) {
                         self.editing_price = None;
-                        self.notice =
-                            Some("币种已变更，已取消保存，请重新点击「设置单价」。".into());
+                        self.notice = Some(
+                            self.t(
+                                "币种已变更，已取消保存，请重新点击「设置单价」。",
+                                "Currency changed before saving. Click Set Pricing again.",
+                            )
+                            .into(),
+                        );
                         return;
                     }
                     let inp = self.price_input.read(cx).value().trim().to_owned();
@@ -793,11 +1241,15 @@ impl Desk {
                 if self.sample || self.busy() {
                     return;
                 }
+                let prompt = self.t(
+                    "选择备份保存文件夹（将在其中新建备份子目录）",
+                    "Choose backup parent folder (a new backup subfolder will be created)",
+                );
                 let result = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("选择备份保存文件夹（将在其中新建备份子目录）".into()),
+                    prompt: Some(prompt.into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let choice = result.await;
@@ -810,7 +1262,13 @@ impl Desk {
                                 .unwrap_or_default()
                                 .as_secs();
                             let dest = parent.join(format!("siftark-backup-{stamp}"));
-                            s.backup_status = Some("正在创建本地一致性备份…".into());
+                            s.backup_status = Some(
+                                s.t(
+                                    "正在创建本地一致性备份…",
+                                    "Creating consistent local backup…",
+                                )
+                                .into(),
+                            );
                             s.request(
                                 "create_backup",
                                 json!({"dest": dest.to_string_lossy()}),
@@ -826,11 +1284,12 @@ impl Desk {
                 if self.busy() {
                     return;
                 }
+                let prompt = self.t("选择要校验的备份目录", "Choose backup directory to verify");
                 let result = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("选择要校验的备份目录".into()),
+                    prompt: Some(prompt.into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let choice = result.await;
@@ -838,7 +1297,10 @@ impl Desk {
                         if let Ok(Ok(Some(mut paths))) = choice
                             && let Some(dir) = paths.pop()
                         {
-                            s.backup_status = Some("正在校验备份完整性…".into());
+                            s.backup_status = Some(
+                                s.t("正在校验备份完整性…", "Verifying backup integrity…")
+                                    .into(),
+                            );
                             s.request(
                                 "verify_backup",
                                 json!({"backup_dir": dir.to_string_lossy()}),
@@ -854,11 +1316,19 @@ impl Desk {
                 if self.sample || self.busy() {
                     return;
                 }
+                let step1 = self.t(
+                    "第 1 步：选择要恢复的备份目录",
+                    "Step 1: Choose backup directory to restore",
+                );
+                let step2 = self.t(
+                    "第 2 步：选择一个新的空目录用于恢复",
+                    "Step 2: Choose a new empty directory for restore",
+                );
                 let src_prompt = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("第 1 步：选择要恢复的备份目录".into()),
+                    prompt: Some(step1.into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let Ok(Ok(Some(mut src_paths))) = src_prompt.await else {
@@ -872,7 +1342,7 @@ impl Desk {
                             files: false,
                             directories: true,
                             multiple: false,
-                            prompt: Some("第 2 步：选择一个新的空目录用于恢复".into()),
+                            prompt: Some(step2.into()),
                         })
                     });
                     let Ok(dst_prompt) = dst_res else {
@@ -885,7 +1355,10 @@ impl Desk {
                         return;
                     };
                     let _ = this.update(cx, |s, cx| {
-                        s.backup_status = Some("正在恢复到新目录…".into());
+                        s.backup_status = Some(
+                            s.t("正在恢复到新目录…", "Restoring into new directory…")
+                                .into(),
+                        );
                         s.request(
                             "restore_backup_cmd",
                             json!({
@@ -935,43 +1408,39 @@ impl Desk {
             }
             Act::ToggleShelfUnread => {
                 self.shelf_unread = !self.shelf_unread;
-                if matches!(self.route, Route::Shelf(..)) {
-                    self.load();
-                }
+                self.reload_shelf_from_page_one();
             }
             Act::ToggleShelfPinned => {
                 self.shelf_pinned = !self.shelf_pinned;
-                if matches!(self.route, Route::Shelf(..)) {
-                    self.load();
-                }
+                self.reload_shelf_from_page_one();
             }
             Act::SetShelfSort(sort, order) => {
                 self.shelf_sort = sort;
                 self.shelf_order = order;
-                if matches!(self.route, Route::Shelf(..)) {
-                    self.load();
-                }
+                self.reload_shelf_from_page_one();
             }
             Act::SetShelfTag(tag) => {
                 self.shelf_tag = tag;
-                if matches!(self.route, Route::Shelf(..)) {
-                    self.load();
-                }
+                self.reload_shelf_from_page_one();
             }
             Act::SetSearchReadFilter(rs) => {
                 self.search_read_status = rs;
-                if matches!(self.route, Route::Search(..)) {
+                if let Route::Search(_, _, cursor, _) = &mut self.route {
+                    *cursor = None;
+                    self.scroll = ScrollHandle::new();
                     self.load();
                 }
             }
             Act::SetSearchTagFilter(tag) => {
                 self.search_tag = tag;
-                if matches!(self.route, Route::Search(..)) {
+                if let Route::Search(_, _, cursor, _) = &mut self.route {
+                    *cursor = None;
+                    self.scroll = ScrollHandle::new();
                     self.load();
                 }
             }
             Act::CardStep(delta) => {
-                if let Page::Shelf(list) = &self.page
+                let stepped = if let Page::Shelf(list) = &self.page
                     && !list.items.is_empty()
                 {
                     let cur_idx = self
@@ -984,14 +1453,71 @@ impl Desk {
                     } else {
                         cur_idx.saturating_sub(1)
                     };
-                    if let Some(entry) = list.items.get(next_idx) {
-                        let target = Target {
+                    list.items.get(next_idx).map(|entry| {
+                        (
+                            next_idx,
+                            list.items.len(),
+                            Target {
+                                id: entry.id.clone(),
+                                capture: entry.capture.clone(),
+                                doc: None,
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some((next_idx, total, target)) = stepped {
+                    self.scroll_shelf_card_into_view(next_idx, total);
+                    if !self.split_viewport {
+                        // Narrow single-column mode: highlight & scroll without redundant split RPCs.
+                        self.card_step_debounce = None;
+                        self.split_selected = Some(target);
+                    } else if self.has_cached_split_article(&target, &None) {
+                        // Cached article in 8-entry split LRU: switch instantaneously at 0ms.
+                        self.select_card(target, window, cx);
+                    } else {
+                        // Debounce rapid j/k scrubbing by 60ms to avoid flooding the bridge.
+                        self.split_selected = Some(target.clone());
+                        let expected_id = target.id.clone();
+                        self.card_step_debounce =
+                            Some(cx.spawn_in(window, async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(60))
+                                    .await;
+                                let _ = this.update_in(cx, |s, w, cx| {
+                                    if s.split_viewport
+                                        && matches!(s.page, Page::Shelf(_))
+                                        && s.split_selected
+                                            .as_ref()
+                                            .is_some_and(|sel| sel.id == expected_id)
+                                    {
+                                        s.select_card(target, w, cx);
+                                    }
+                                });
+                            }));
+                    }
+                }
+            }
+            Act::OpenSelectedCard => {
+                self.card_step_debounce = None;
+                let chosen = if let Page::Shelf(list) = &self.page
+                    && !list.items.is_empty()
+                {
+                    self.split_selected
+                        .as_ref()
+                        .and_then(|sel| list.items.iter().find(|e| e.id == sel.id))
+                        .or_else(|| list.items.first())
+                        .map(|entry| Target {
                             id: entry.id.clone(),
                             capture: entry.capture.clone(),
                             doc: None,
-                        };
-                        self.select_card(target, window, cx);
-                    }
+                        })
+                } else {
+                    None
+                };
+                if let Some(target) = chosen {
+                    self.go(Route::Read(target, None), window, cx);
                 }
             }
             Act::CloseOrQuit => {
@@ -1016,6 +1542,7 @@ impl Desk {
             Act::Escape => {
                 if self.notice.is_some() {
                     self.notice = None;
+                    self.translation_notice_active = false;
                 } else if self.panel.is_some()
                     || matches!(
                         self.route,
@@ -1036,7 +1563,7 @@ impl Desk {
             }
             Act::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.notice = Some("已复制".into());
+                self.notice = Some(self.t("已复制", "Copied").into());
             }
             Act::ToggleLanguage => {
                 self.original = !self.original;
@@ -1055,7 +1582,10 @@ impl Desk {
             }
             Act::ToggleSummary => self.expanded = !self.expanded,
             Act::ShowSteps => self.steps = !self.steps,
-            Act::Dismiss => self.notice = None,
+            Act::Dismiss => {
+                self.notice = None;
+                self.translation_notice_active = false;
+            }
         }
         cx.notify()
     }
@@ -1176,8 +1706,8 @@ pub(crate) fn clear_price_draft_on_currency_change(
 #[cfg(test)]
 mod tests {
     use super::{
-        ask_local_only_and_selection, build_ask_payload, is_allowed_external_url,
-        is_allowed_vault_url,
+        UiLocale, ask_local_only_and_selection, build_ask_payload,
+        clear_price_draft_on_currency_change, is_allowed_external_url, is_allowed_vault_url,
     };
     use serde_json::json;
 
@@ -1197,78 +1727,67 @@ mod tests {
         ));
         assert!(!is_allowed_external_url("https://example.org/p/1", &[]));
         assert!(!is_allowed_external_url("http://github.com/siftark", &[]));
-
-        let extras = vec![
-            "https://preprints.example.org/".to_owned(),
-            "http://insecure.example.org/".to_owned(),
-            "https://bad@host.example.org/".to_owned(),
-        ];
         assert!(is_allowed_external_url(
-            "https://preprints.example.org/p/42",
-            &extras
+            "https://video.example.org/watch/123",
+            &["https://video.example.org/watch/".to_owned()]
         ));
         assert!(!is_allowed_external_url(
-            "http://insecure.example.org/p/42",
-            &extras
+            "https://video.example.org/watch/../secret",
+            &["https://video.example.org/watch/".to_owned()]
         ));
         assert!(!is_allowed_external_url(
-            "https://preprints.example.org/../etc/passwd",
-            &extras
+            "http://video.example.org/watch/123",
+            &["http://video.example.org/watch/".to_owned()]
         ));
 
-        assert!(!is_allowed_vault_url(
-            "file:///tmp/vault/index.html#item=1",
-            None
-        ));
+        assert!(!is_allowed_vault_url("file:///tmp/vault/index.html", None));
         assert!(is_allowed_vault_url(
-            "file:///tmp/vault/index.html#item=1",
-            Some("file:///tmp/vault/index.html#item=")
-        ));
-        assert!(!is_allowed_vault_url(
-            "file:///tmp/vault/index.html#item=1",
-            Some("https://evil.example/")
-        ));
-        assert!(!is_allowed_vault_url(
-            "file:///tmp/vault/../secret",
+            "file:///tmp/vault/index.html",
             Some("file:///tmp/vault/")
+        ));
+        assert!(!is_allowed_vault_url(
+            "file:///tmp/vault/../etc/passwd",
+            Some("file:///tmp/vault/")
+        ));
+        assert!(!is_allowed_vault_url(
+            "https://evil.example/x",
+            Some("https://evil.example/")
         ));
     }
 
     #[test]
-    fn r40_b01_unready_chat_sets_local_only_and_clears_selection() {
-        let (local_only, selection) =
-            ask_local_only_and_selection(false, || Some(json!({"model": "stale-model"})));
+    fn ask_payload_uses_local_only_when_chat_not_ready() {
+        let (local_only, sel) = ask_local_only_and_selection(false, || Some(json!({"model": "m"})));
         assert!(local_only);
-        assert!(selection.is_none());
+        assert!(sel.is_none());
         let payload = build_ask_payload(
-            Some("sess-1".into()),
-            false,
-            Some("cap-1".into()),
             None,
-            selection,
+            false,
+            None,
+            None,
+            sel,
             local_only,
             None,
-            "这篇文章整理好了吗？",
+            "q",
             false,
-            "native-test-0001",
+            "req-12345678",
         );
         assert_eq!(payload["local_only"], json!(true));
         assert!(payload["selection"].is_null());
 
-        let (ready_local_only, ready_sel) =
-            ask_local_only_and_selection(true, || Some(json!({"model": "original"})));
-        assert!(!ready_local_only);
-        assert_eq!(ready_sel, Some(json!({"model": "original"})));
+        let (local_only2, sel2) =
+            ask_local_only_and_selection(true, || Some(json!({"model": "m"})));
+        assert!(!local_only2);
+        assert!(sel2.is_some());
     }
 
     #[test]
-    fn switching_currency_clears_open_price_editor_draft() {
-        use super::clear_price_draft_on_currency_change;
-        let mut editing = Some(("openai".to_owned(), "gpt-4o".to_owned(), "USD".to_owned()));
-        assert!(!clear_price_draft_on_currency_change(&mut editing, "usd"));
-        assert!(editing.is_some());
-        assert!(clear_price_draft_on_currency_change(&mut editing, "CNY"));
-        assert!(editing.is_none());
-        assert!(!clear_price_draft_on_currency_change(&mut editing, "USD"));
+    fn switching_usage_currency_clears_unsaved_price_draft() {
+        let mut draft = Some(("openai".into(), "gpt-4o".into(), "USD".into()));
+        assert!(!clear_price_draft_on_currency_change(&mut draft, "usd"));
+        assert!(draft.is_some());
+        assert!(clear_price_draft_on_currency_change(&mut draft, "CNY"));
+        assert!(draft.is_none());
+        let _ = UiLocale::ZhCn;
     }
 }

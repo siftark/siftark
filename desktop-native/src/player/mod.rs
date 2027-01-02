@@ -67,7 +67,7 @@ pub fn build_embed_url(
 ) -> Option<String> {
     let url = if pb.provider == "youtube" && is_valid_youtube_id(&pb.video_id) {
         let mut u = format!(
-            "{YT_EMBED_PREFIX}{}?rel=0&modestbranding=1&autoplay=1",
+            "{YT_EMBED_PREFIX}{}?rel=0&modestbranding=1&autoplay=1&enablejsapi=1",
             pb.video_id
         );
         if let Some(secs) = start_secs.filter(|&s| s > 0) {
@@ -247,18 +247,18 @@ impl PlayerController {
     }
 
     pub fn render_slot(&mut self, window: &mut Window, cx: &mut App) -> AnyElement {
-        let Some((embed_url, seek_nonce)) = self
-            .active
-            .as_ref()
-            .map(|a| (a.embed_url.clone(), a.seek_nonce))
-        else {
+        let Some((embed_url, seek_nonce, seek_secs)) = self.active.as_ref().map(|a| {
+            let in_place = if a.seek_nonce > 0 { a.start_secs } else { None };
+            (a.embed_url.clone(), a.seek_nonce, in_place)
+        }) else {
             return div().size_full().into_any_element();
         };
         if !is_allowed_embed_navigation(&embed_url, &self.embed_rules) {
             self.stop();
             return div().size_full().into_any_element();
         }
-        self.backend.render_slot(window, cx, &embed_url, seek_nonce)
+        self.backend
+            .render_slot(window, cx, &embed_url, seek_nonce, seek_secs)
     }
 }
 
@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(
             build_embed_url(&yt_pb("dQw4w9WgXcQ"), Some(42), &[]).as_deref(),
             Some(
-                "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0&modestbranding=1&autoplay=1&start=42"
+                "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0&modestbranding=1&autoplay=1&enablejsapi=1&start=42"
             )
         );
 
@@ -480,6 +480,21 @@ mod ui_tests {
             player.borrow_mut().sync_overlay_hidden(false);
             let _ = PlayerSlot::new(player.clone()).render(window, cx);
             assert!(player.borrow().backend.visible);
+            assert_eq!(player.borrow().backend.load_count, 1);
+            assert_eq!(player.borrow().backend.seek_count, 0);
+
+            // Seeking on the same already-loaded video uses in-place seek without full reload.
+            assert!(player.borrow_mut().start(
+                "r1".into(),
+                Some("c1".into()),
+                &pb,
+                Some(95),
+                false
+            ));
+            let _ = PlayerSlot::new(player.clone()).render(window, cx);
+            assert_eq!(player.borrow().backend.load_count, 1);
+            assert_eq!(player.borrow().backend.seek_count, 1);
+            assert_eq!(player.borrow().backend.last_seek_secs, Some(95));
 
             player.borrow_mut().sync_overlay_hidden(true);
             let _ = PlayerSlot::new(player.clone()).render(window, cx);

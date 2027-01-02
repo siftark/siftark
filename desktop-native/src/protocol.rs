@@ -1,6 +1,38 @@
 //! Only presentation data crosses this boundary. No handles to SQLite or provider configuration.
+use crate::i18n::UiLocale;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+const MAX_INTERNED_PATHS: usize = 1024;
+type ArcPathCache = RwLock<HashMap<String, Arc<Path>>>;
+static ARC_PATH_CACHE: OnceLock<ArcPathCache> = OnceLock::new();
+
+/// Intern a non-empty filesystem path into a shared `Arc<Path>` so render-loop
+/// image sources avoid allocating a fresh `PathBuf` on every frame.
+pub fn intern_arc_path(raw: &str) -> Option<Arc<Path>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let cache = ARC_PATH_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(hit) = guard.get(raw)
+    {
+        return Some(Arc::clone(hit));
+    }
+    let arc: Arc<Path> = Arc::from(PathBuf::from(raw));
+    if let Ok(mut guard) = cache.write() {
+        if let Some(hit) = guard.get(raw) {
+            return Some(Arc::clone(hit));
+        }
+        if guard.len() >= MAX_INTERNED_PATHS {
+            guard.clear();
+        }
+        guard.insert(raw.to_owned(), Arc::clone(&arc));
+    }
+    Some(arc)
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +67,26 @@ pub struct EmbedRule {
     pub path: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct WorkbenchAction {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub bridge_op: String,
+    #[serde(default)]
+    pub placement: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub icon_key: Option<String>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub requires_confirmation: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Features {
     #[serde(default)]
@@ -54,6 +106,18 @@ pub struct Features {
     #[allow(dead_code)]
     #[serde(default)]
     pub sample: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub sync_enabled: bool,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub sync_label: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub edition_badge: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub workbench_actions: Vec<WorkbenchAction>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -100,6 +164,8 @@ pub struct UpdateCheck {
 #[derive(Default, Deserialize)]
 pub struct Nav {
     pub theme: ColorScheme,
+    #[serde(default)]
+    pub ui_language: UiLocale,
     pub total: usize,
     pub pinned: usize,
     pub unread: usize,
@@ -195,6 +261,18 @@ pub struct Entry {
     pub progress: Option<f32>,
 }
 
+impl Entry {
+    #[allow(dead_code)]
+    pub fn avatar_arc(&self) -> Option<Arc<Path>> {
+        self.avatar.as_deref().and_then(intern_arc_path)
+    }
+
+    #[allow(dead_code)]
+    pub fn thumbnail_arc(&self) -> Option<Arc<Path>> {
+        self.thumbnail.as_deref().and_then(intern_arc_path)
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ReadingPick {
     pub target: Target,
@@ -286,7 +364,7 @@ pub struct Activity {
     pub capture_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
 pub struct Target {
     pub id: String,
     pub capture: Option<String>,
@@ -346,6 +424,13 @@ pub struct Figure {
     pub path: Option<String>,
     pub caption: String,
     pub status: Option<String>,
+}
+
+impl Figure {
+    #[allow(dead_code)]
+    pub fn path_arc(&self) -> Option<Arc<Path>> {
+        self.path.as_deref().and_then(intern_arc_path)
+    }
 }
 
 #[derive(Deserialize)]
@@ -695,6 +780,11 @@ pub struct Article {
     pub chat: Option<Chat>,
 }
 impl Article {
+    #[allow(dead_code)]
+    pub fn avatar_arc(&self) -> Option<Arc<Path>> {
+        self.avatar.as_deref().and_then(intern_arc_path)
+    }
+
     pub fn target(&self, doc: Option<String>) -> Target {
         Target {
             id: self.id.clone(),
@@ -954,6 +1044,13 @@ pub struct BrowserItem {
     pub date: String,
 }
 
+impl BrowserItem {
+    #[allow(dead_code)]
+    pub fn avatar_arc(&self) -> Option<Arc<Path>> {
+        self.avatar.as_deref().and_then(intern_arc_path)
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub struct Connections {
     pub providers: Vec<Supplier>,
@@ -1179,9 +1276,54 @@ mod tests {
         )
         .expect("nav deserializes without optional plugin fields");
         assert!(!nav.features.vault_enabled);
+        assert_eq!(nav.ui_language, crate::i18n::UiLocale::ZhCn);
+        assert!(!nav.features.sync_enabled);
+        assert!(nav.features.sync_label.is_none());
+        assert!(nav.features.edition_badge.is_none());
+        assert!(nav.features.workbench_actions.is_empty());
         assert!(nav.source_meta.is_empty());
         assert_eq!(nav.active_tasks_count, 0);
         assert_eq!(nav.pending_actions_count, 0);
+
+        let v2_nav: Nav = serde_json::from_str(
+            r#"{
+                "theme": "dark",
+                "ui_language": "en-US",
+                "total": 1,
+                "pinned": 0,
+                "unread": 1,
+                "notebook_count": 0,
+                "sources": [],
+                "features": {
+                    "sync_enabled": true,
+                    "sync_label": "Cloud Sync",
+                    "edition_badge": "Pro",
+                    "workbench_actions": [{
+                        "id": "sync-now",
+                        "bridge_op": "sync_now",
+                        "placement": "toolbar",
+                        "label": "Sync Now",
+                        "icon_key": "refresh",
+                        "readonly": false,
+                        "requires_confirmation": false,
+                        "platforms": ["x"]
+                    }]
+                },
+                "topics": [],
+                "chats": [],
+                "model": "",
+                "ai_ready": false,
+                "connections": null,
+                "imports": {"file": [], "image": [], "video": []}
+            }"#,
+        )
+        .expect("v2 nav");
+        assert_eq!(v2_nav.ui_language, crate::i18n::UiLocale::EnUs);
+        assert!(v2_nav.features.sync_enabled);
+        assert_eq!(v2_nav.features.sync_label.as_deref(), Some("Cloud Sync"));
+        assert_eq!(v2_nav.features.edition_badge.as_deref(), Some("Pro"));
+        assert_eq!(v2_nav.features.workbench_actions.len(), 1);
+        assert_eq!(v2_nav.features.workbench_actions[0].id, "sync-now");
 
         let inbox: BrowserInbox = serde_json::from_str(
             r#"{

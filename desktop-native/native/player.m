@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 #include <arpa/inet.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -155,6 +156,7 @@ static BOOL ClipIsAllowedURL(NSURL *url, BOOL isMainFrame, NSArray<NSArray<NSStr
 @property(nonatomic, assign) BOOL userSuspended;
 @property(nonatomic, assign) BOOL viewHidden;
 @property(nonatomic, assign) BOOL effectivelySuspended;
+@property(nonatomic, assign) NSUInteger loadGeneration;
 - (void)setViewHidden:(BOOL)hidden;
 - (void)applySuspension;
 @end
@@ -244,7 +246,7 @@ void *clip_player_create(void) {
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAll;
+    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     config.allowsAirPlayForMediaPlayback = YES;
 
     WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
@@ -258,6 +260,7 @@ void *clip_player_create(void) {
     holder.userSuspended = NO;
     holder.viewHidden = NO;
     holder.effectivelySuspended = NO;
+    holder.loadGeneration = 0;
 
     view.holder = holder;
     view.embeddedWebView = webView;
@@ -318,7 +321,84 @@ void clip_player_load(void *handle, const char *url_utf8) {
     if (!ClipIsAllowedURL(url, YES, holder.extraEmbedRules)) {
         return;
     }
+    holder.loadGeneration += 1;
     [holder.webView loadRequest:[NSURLRequest requestWithURL:url]];
+}
+
+void clip_player_seek_or_load(void *handle, double seconds, const char *fallback_url_utf8) {
+    if (![NSThread isMainThread] || handle == NULL || fallback_url_utf8 == NULL) {
+        return;
+    }
+    ClipPlayerHolder *holder = (__bridge ClipPlayerHolder *)handle;
+    NSString *urlString = [NSString stringWithUTF8String:fallback_url_utf8];
+    if (!urlString) {
+        return;
+    }
+    NSURL *fallbackURL = [NSURL URLWithString:urlString];
+    if (!ClipIsAllowedURL(fallbackURL, YES, holder.extraEmbedRules)) {
+        return;
+    }
+    NSURL *currentURL = holder.webView.URL;
+    BOOL sameEndpoint = (currentURL != nil &&
+                         [currentURL.host.lowercaseString isEqualToString:fallbackURL.host.lowercaseString] &&
+                         [(currentURL.path ?: @"") isEqualToString:(fallbackURL.path ?: @"")]);
+    if (!isfinite(seconds) || seconds < 0.0 || holder.webView.isLoading || !sameEndpoint) {
+        holder.loadGeneration += 1;
+        [holder.webView loadRequest:[NSURLRequest requestWithURL:fallbackURL]];
+        return;
+    }
+    NSString *js = [NSString stringWithFormat:
+        @"(function(t){"
+         "try{"
+          "var mp=document.getElementById('movie_player');"
+          "if(mp&&typeof mp.seekTo==='function'){"
+           "mp.seekTo(t,true);"
+           "if(typeof mp.playVideo==='function'){mp.playVideo();}"
+           "return true;"
+          "}"
+          "if(window.player&&typeof window.player.seek==='function'){"
+           "window.player.seek(t);"
+           "if(typeof window.player.play==='function'){window.player.play();}"
+           "return true;"
+          "}"
+          "var v=document.querySelector('video');"
+          "if(!v){"
+           "var frames=document.querySelectorAll('iframe');"
+           "for(var i=0;i<frames.length;i++){"
+            "try{"
+             "var fv=frames[i].contentDocument&&frames[i].contentDocument.querySelector('video');"
+             "if(fv){v=fv;break;}"
+            "}catch(_){}"
+           "}"
+          "}"
+          "if(v&&v.readyState>=1){"
+           "v.currentTime=t;"
+           "if(v.paused){var p=v.play();if(p&&p.catch){p.catch(function(){});}}"
+           "return true;"
+          "}"
+          "var ytFrame=document.querySelector('iframe[src*=\"youtube\"]');"
+          "if(ytFrame&&ytFrame.contentWindow){"
+           "ytFrame.contentWindow.postMessage(JSON.stringify({event:'command',func:'seekTo',args:[t,true]}),'*');"
+           "ytFrame.contentWindow.postMessage(JSON.stringify({event:'command',func:'playVideo',args:[]}),'*');"
+           "return true;"
+          "}"
+         "}catch(_){}"
+         "return false;"
+        "})(%.3f);",
+        seconds];
+    __weak ClipPlayerHolder *weakHolder = holder;
+    holder.loadGeneration += 1;
+    NSUInteger gen = holder.loadGeneration;
+    [holder.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        ClipPlayerHolder *strong = weakHolder;
+        if (!strong || strong.loadGeneration != gen) {
+            return;
+        }
+        BOOL ok = (!error && [result isKindOfClass:[NSNumber class]] && [(NSNumber *)result boolValue]);
+        if (!ok) {
+            [strong.webView loadRequest:[NSURLRequest requestWithURL:fallbackURL]];
+        }
+    }];
 }
 
 void clip_player_set_suspended(void *handle, bool suspended) {
@@ -335,6 +415,7 @@ void clip_player_destroy(void *handle) {
         return;
     }
     ClipPlayerHolder *holder = CFBridgingRelease(handle);
+    holder.loadGeneration += 1;
     holder.view.holder = nil;
     holder.view.embeddedWebView = nil;
     if (@available(macOS 12.0, *)) {

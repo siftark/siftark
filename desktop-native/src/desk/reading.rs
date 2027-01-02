@@ -63,7 +63,13 @@ impl Desk {
             if left.id == note {
                 self.first_passage = None;
             } else if left.target == entry.target {
-                self.notice = Some("两条笔记指向同一段原文，请再选另一段。".into());
+                self.notice = Some(
+                    self.t(
+                        "两条笔记指向同一段原文，请再选另一段。",
+                        "Both notes point to the same passage. Pick a different one.",
+                    )
+                    .into(),
+                );
             } else {
                 let route = Route::Compare(left.id.clone(), note);
                 self.first_passage = None;
@@ -130,14 +136,26 @@ impl Desk {
         };
         let text = self.response.read(cx).value();
         if text.trim().is_empty() {
-            self.notice = Some("先写下你的理解，再保存为原段批注。".into());
+            self.notice = Some(
+                self.t(
+                    "先写下你的理解，再保存为原段批注。",
+                    "Write your reflection before saving it as a passage note.",
+                )
+                .into(),
+            );
         } else if text.trim().chars().count() > 8000 {
-            self.notice = Some("单条批注最多 8,000 字。".into());
+            self.notice = Some(
+                self.t(
+                    "单条批注最多 8,000 字。",
+                    "A single note cannot exceed 8,000 characters.",
+                )
+                .into(),
+            );
         } else if !self.busy() {
             self.request(
                 "save_reflection",
                 json!({"note":review.card.id,"text":text.trim()}),
-                Pending::Change("save_reflection", self.epoch),
+                Pending::Change("save_reflection", self.epoch, OptimisticRollback::None),
             );
         }
     }

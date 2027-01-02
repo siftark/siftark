@@ -13,6 +13,11 @@ unsafe extern "C" {
         count: usize,
     );
     fn clip_player_load(handle: *mut c_void, url_utf8: *const c_char);
+    fn clip_player_seek_or_load(
+        handle: *mut c_void,
+        seconds: f64,
+        fallback_url_utf8: *const c_char,
+    );
     fn clip_player_set_suspended(handle: *mut c_void, suspended: bool);
     fn clip_player_destroy(handle: *mut c_void);
 }
@@ -87,8 +92,26 @@ impl NativePlayer {
         match unsafe { NativeView::new(ns_view, window, cx) } {
             Ok(nv) => {
                 nv.set_background(rgb(0x0b0d11), cx);
-                nv.reserve_action::<crate::Escape>();
+                // Reserve every global app shortcut so focusing WKWebView never swallows them.
                 nv.reserve_action::<crate::Quit>();
+                nv.reserve_action::<crate::CloseOrQuit>();
+                nv.reserve_action::<crate::FindClips>();
+                nv.reserve_action::<crate::ChatHistory>();
+                nv.reserve_action::<crate::AddClip>();
+                nv.reserve_action::<crate::Back>();
+                nv.reserve_action::<crate::Forward>();
+                nv.reserve_action::<crate::Refresh>();
+                nv.reserve_action::<crate::Escape>();
+                nv.reserve_action::<crate::Library>();
+                nv.reserve_action::<crate::Today>();
+                nv.reserve_action::<crate::Notebook>();
+                nv.reserve_action::<crate::FeedInbox>();
+                nv.reserve_action::<crate::BrowserClips>();
+                nv.reserve_action::<crate::OpenActivity>();
+                nv.reserve_action::<crate::OpenSettings>();
+                nv.reserve_action::<crate::AddBatch>();
+                nv.reserve_action::<crate::ToggleSidebar>();
+                nv.reserve_action::<crate::NewChat>();
                 self.handle = ptr;
                 self.push_rules_to_native();
                 self.native_view = Some(nv.clone());
@@ -109,6 +132,7 @@ impl NativePlayer {
         cx: &mut App,
         url: &str,
         seek_nonce: u64,
+        seek_secs: Option<u32>,
     ) -> AnyElement {
         if self.overlay_hidden {
             if !self.handle.is_null() {
@@ -124,15 +148,22 @@ impl NativePlayer {
         unsafe {
             clip_player_set_suspended(self.handle, false);
         }
-        let needs_load = self
+        let already_loaded = self.loaded_key.is_some();
+        let needs_action = self
             .loaded_key
             .as_ref()
             .is_none_or(|(loaded_url, loaded_nonce)| {
                 loaded_url != url || *loaded_nonce != seek_nonce
             });
-        if needs_load && let Ok(c_url) = CString::new(url) {
-            unsafe {
-                clip_player_load(self.handle, c_url.as_ptr());
+        if needs_action && let Ok(c_url) = CString::new(url) {
+            if already_loaded && let Some(secs) = seek_secs {
+                unsafe {
+                    clip_player_seek_or_load(self.handle, secs as f64, c_url.as_ptr());
+                }
+            } else {
+                unsafe {
+                    clip_player_load(self.handle, c_url.as_ptr());
+                }
             }
             self.loaded_key = Some((url.to_owned(), seek_nonce));
         }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::UiLocale;
 use std::path::Path;
 
 fn single_link(text: &str) -> bool {
@@ -50,7 +51,13 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         if self.busy() || self.unsaved_clip(cx) {
-            self.notice = Some("已有未保存的收藏，请先处理后再导入。".into());
+            self.notice = Some(
+                self.t(
+                    "已有未保存的收藏，请先处理后再导入。",
+                    "Finish or clear the unsaved clip before importing another.",
+                )
+                .into(),
+            );
             return;
         }
         if !pick {
@@ -77,7 +84,13 @@ impl Desk {
             && !matches_suffix(&path, &formats.file)
             && !matches_suffix(&path, &formats.video)
         {
-            self.notice = Some("暂不支持此格式。请选择 Markdown、HTML、图片或音视频文件。".into());
+            self.notice = Some(
+                self.t(
+                    "暂不支持此格式。请选择 Markdown、HTML、图片或音视频文件。",
+                    "Unsupported file format. Choose Markdown, HTML, image, or audio/video files.",
+                )
+                .into(),
+            );
             return false;
         }
         self.file = Some(path);
@@ -95,7 +108,13 @@ impl Desk {
             return;
         }
         if self.busy() || self.collecting() {
-            self.notice = Some("正在保存，请稍后再拖入文件。".into());
+            self.notice = Some(
+                self.t(
+                    "正在保存，请稍后再拖入文件。",
+                    "Saving in progress. Drop files again once it finishes.",
+                )
+                .into(),
+            );
         } else if paths.paths().is_empty() {
             return;
         } else if paths.paths().len() == 1
@@ -107,7 +126,13 @@ impl Desk {
             self.go(Route::Inbox(None), window, cx);
             self.import_list(paths.paths()[0].clone());
         } else if self.file.is_some() || (self.route != Route::Capture && self.unsaved_clip(cx)) {
-            self.notice = Some("已有未保存的收藏，请先处理，或在新建收藏中更换文件。".into());
+            self.notice = Some(
+                self.t(
+                    "已有未保存的收藏，请先处理，或在新建收藏中更换文件。",
+                    "An unsaved clip is already staged. Save it first or replace the file in New Clip.",
+                )
+                .into(),
+            );
         } else {
             let formats = &self.nav.imports;
             let supported: Vec<PathBuf> = paths
@@ -121,8 +146,13 @@ impl Desk {
                 .cloned()
                 .collect();
             if supported.is_empty() {
-                self.notice =
-                    Some("暂不支持此格式。请选择 Markdown、HTML、图片或音视频文件。".into());
+                self.notice = Some(
+                    self.t(
+                        "暂不支持此格式。请选择 Markdown、HTML、图片或音视频文件。",
+                        "Unsupported file format. Choose Markdown, HTML, image, or audio/video files.",
+                    )
+                    .into(),
+                );
             } else {
                 let mut iter = supported.into_iter();
                 if let Some(first) = iter.next() {
@@ -133,9 +163,14 @@ impl Desk {
                             self.go(Route::Capture, window, cx);
                         }
                         if remaining > 0 {
-                            self.notice = Some(format!(
-                                "已载入第 1 个文件，队列中另有 {remaining} 个待保存。"
-                            ));
+                            self.notice = Some(match self.locale {
+                                UiLocale::ZhCn => {
+                                    format!("已载入第 1 个文件，队列中另有 {remaining} 个待保存。")
+                                }
+                                UiLocale::EnUs => {
+                                    format!("Loaded file 1; {remaining} more queued to save.")
+                                }
+                            });
                         }
                     }
                 }
@@ -145,11 +180,12 @@ impl Desk {
     }
 
     pub(super) fn pick_file(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.t("选择文件", "Choose File");
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择文件".into()),
+            prompt: Some(prompt.into()),
         });
         let epoch = self.epoch;
         cx.spawn(async move |this, cx| {
@@ -169,7 +205,15 @@ impl Desk {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    _ => s.notice = Some("文件选择器暂时不可用。".into()),
+                    _ => {
+                        s.notice = Some(
+                            s.t(
+                                "文件选择器暂时不可用。",
+                                "File picker is temporarily unavailable.",
+                            )
+                            .into(),
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -184,14 +228,27 @@ impl Desk {
         let url = self.address.read(cx).value().trim().to_owned();
         let note = self.purpose.read(cx).value().trim().to_owned();
         if Self::multiple_links(&url).is_some() {
-            self.notice = Some("识别到多条链接，请切换到批量收藏。".into());
+            self.notice = Some(
+                self.t(
+                    "识别到多条链接，请切换到批量收藏。",
+                    "Multiple links detected. Switch to Batch Collect instead.",
+                )
+                .into(),
+            );
             return;
         }
         if url.is_empty() && self.file.is_none() {
-            self.notice = Some("先粘贴链接或选择文件。".into());
+            self.notice = Some(
+                self.t(
+                    "先粘贴链接或选择文件。",
+                    "Paste a link or choose a file first.",
+                )
+                .into(),
+            );
             return;
         }
         self.notice = None;
+        self.translation_notice_active = false;
         self.request(
             "capture",
             json!({"url":url,"note":note,"file":self.file,"intent":self.intent}),

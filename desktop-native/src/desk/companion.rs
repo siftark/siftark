@@ -1,16 +1,27 @@
 //! Keep the reader and its conversation on the same immutable capture.
 //! The chat refresh only loads messages. It must not move the reading viewport.
 use super::*;
+use crate::i18n::UiLocale;
 
-fn passage_question(text: &str, position: Option<usize>) -> String {
+fn passage_question(locale: UiLocale, text: &str, position: Option<usize>) -> String {
     let mut quote = text.chars().take(360).collect::<String>();
     if quote.len() < text.len() {
         quote.push('…');
     }
-    let label = position
-        .map(|n| format!("第 {n} 段"))
-        .unwrap_or_else(|| "这段原文".into());
-    format!("请结合前后文解释{label}的意思，并指出依据。\n「{quote}」")
+    match locale {
+        UiLocale::ZhCn => {
+            let label = position
+                .map(|n| format!("第 {n} 段"))
+                .unwrap_or_else(|| "这段原文".into());
+            format!("请结合前后文解释{label}的意思，并指出依据。\n「{quote}」")
+        }
+        UiLocale::EnUs => {
+            let label = position
+                .map(|n| format!("paragraph {n}"))
+                .unwrap_or_else(|| "this passage".into());
+            format!("Explain {label} in context and cite the supporting evidence.\n\"{quote}\"")
+        }
+    }
 }
 
 fn passage_draft_key(
@@ -51,15 +62,22 @@ impl Desk {
         let (Some(capture), Some(original)) = (&target.capture, &card.quote) else {
             return;
         };
+        let locale = self.locale;
         let key = Self::article_scope(&target.id, capture);
         // Never copy the reader's answer, a translation or a personal note.
         let preserved = self.drafts.contains_key(&key);
         self.drafts
             .entry(key)
-            .or_insert_with(|| passage_question(original, card.position));
+            .or_insert_with(|| passage_question(locale, original, card.position));
         self.go(Route::Beside(target, None, None), window, cx);
         if preserved {
-            self.notice = Some("已保留这篇文章的问题草稿。清空后再选段落。".into());
+            self.notice = Some(
+                self.t(
+                    "已保留这篇文章的问题草稿。清空后再选段落。",
+                    "Kept your existing draft for this article. Clear it before picking another passage.",
+                )
+                .into(),
+            );
         }
     }
 
@@ -141,7 +159,7 @@ impl Desk {
             self.resume_scroll = Some(stream_offset);
             self.resume_detail_scroll = Some(detail_offset);
             (self.original, self.parallel, self.expanded) = (original, parallel, expanded);
-            self.load_split_article(target, cursor, true, false);
+            self.open_split_article(target, cursor, true, window, cx);
             return;
         }
         if let Route::Beside(t, cursor, _) = self.route.clone() {
@@ -168,7 +186,13 @@ impl Desk {
             self.composer
                 .update(cx, |f, cx| f.set_value(text, window, cx));
         } else {
-            self.notice = Some("已保留输入框里的草稿。清空后再选问题。".into());
+            self.notice = Some(
+                self.t(
+                    "已保留输入框里的草稿。清空后再选问题。",
+                    "Kept the draft in the input box. Clear it before choosing a suggested question.",
+                )
+                .into(),
+            );
         }
         self.composer.update(cx, |f, cx| f.focus(window, cx));
     }
@@ -185,7 +209,7 @@ impl Desk {
             a.capture.clone(),
             a.chat.as_ref().map(|c| c.id.clone()),
         );
-        let question = passage_question(&block.text, block.pos.map(|n| n + 1));
+        let question = passage_question(self.locale, &block.text, block.pos.map(|n| n + 1));
         if !self.sample {
             if let Some(target_key) = passage_draft_key(chat_id.as_deref(), &aid, cid.as_deref())
                 && (self.ask_list_scope || !self.draft_scope_matches(&target_key))
@@ -197,7 +221,13 @@ impl Desk {
                 self.composer
                     .update(cx, |f, cx| f.set_value(question, window, cx));
             } else {
-                self.notice = Some("已保留输入框里的问题。清空后再选段落。".into());
+                self.notice = Some(
+                    self.t(
+                        "已保留输入框里的问题。清空后再选段落。",
+                        "Kept the question in the input box. Clear it before selecting another passage.",
+                    )
+                    .into(),
+                );
                 return;
             }
         }
@@ -205,18 +235,31 @@ impl Desk {
             self.open_companion(None, window, cx);
         }
         if self.sample {
-            self.notice = Some("体验库可查看已有伴读对话。新问题请在完整版中提问。".into());
+            self.notice = Some(
+                self.t(
+                    "体验库可查看已有伴读对话。新问题请在完整版中提问。",
+                    "The sample library lets you inspect existing companion chats. Ask new questions in your own library.",
+                )
+                .into(),
+            );
         } else {
             self.composer.update(cx, |i, cx| i.focus(window, cx));
         }
     }
 
     pub(super) fn poll_companion(&mut self, cx: &mut Context<Self>) {
+        if !self.window_active {
+            self.poll = None;
+            return;
+        }
         self.poll = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(720))
                 .await;
             let _ = this.update(cx, |s, _| {
+                if !s.window_active {
+                    return;
+                }
                 if let Route::Beside(t, _, Some(id)) = &s.route {
                     s.current = s.request(
                         "conversation",
@@ -229,6 +272,7 @@ impl Desk {
     }
 
     pub(super) fn receive_companion(&mut self, reply: Reply, cx: &mut Context<Self>) {
+        let locale = self.locale;
         let (Route::Beside(_, _, Some(session)), Page::Article(article)) =
             (&self.route, &mut self.page)
         else {
@@ -239,11 +283,14 @@ impl Desk {
             .and_then(|data| serde_json::from_value::<Chat>(data).ok())
             .filter(|c| &c.id == session);
         let Some(chat) = result else {
-            self.notice = Some(
-                reply
-                    .error
-                    .unwrap_or_else(|| "伴读更新失败，请刷新后继续。".into()),
-            );
+            self.notice = Some(reply.error.unwrap_or_else(|| {
+                crate::i18n::t(
+                    locale,
+                    "伴读更新失败，请刷新后继续。",
+                    "Companion update failed. Refresh to continue.",
+                )
+                .into()
+            }));
             return;
         };
         let busy = Self::chat_needs_poll(&chat);
