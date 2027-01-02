@@ -311,7 +311,7 @@ class PinnedMediaTransport(PinnedHttpTransport):
             verify=True,
             deadline=deadline,
             max_connections=4,
-            max_keepalive_connections=0,
+            max_keepalive_connections=4,
             host_check=backend._host_check,
         )
 

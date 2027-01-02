@@ -11,17 +11,20 @@ dedicated concurrency-1 capture lane in ``DesktopStages``.
 
 from __future__ import annotations
 
+import inspect
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
 from contextlib import closing
 from typing import Any
 
+from siftark.adapters.capture import CaptureOutcome
 from siftark.catalog import MIGRATIONS, current_version
-from siftark.identity import CanonicalIdentity, UrlIdentity, parse, strip_tracking_params
+from siftark.identity import CanonicalIdentity, UrlIdentity, parse
 from siftark.identity.public import public_link
 from siftark.jobs import JobQueue, JobRow, JobState, new_ulid
-from siftark.jobs.queue import utc_now_iso
+from siftark.jobs.queue import LeaseLostError, utc_now_iso
 from siftark.jobs.states import RUNNING_STATES, is_duplicate_marker
 from siftark.plugins import get_platform_plugin
 from siftark.policy import PolicyEngine, load_policy
@@ -32,7 +35,11 @@ from siftark.service.browser_records import CLIP_TAG, VideoIngestClip, canonical
 from siftark.service.config import LibraryConfig
 from siftark.service.resource_state import is_video_resource
 from siftark.service.stages import finalize_content_ready
-from siftark.service.video_metadata import clean_video_title, is_dirty_video_title
+from siftark.service.video_metadata import (
+    canonical_source_url,
+    clean_video_title,
+    is_dirty_video_title,
+)
 
 __all__ = [
     "BG_CAPTURE_JOB_PREFIX",
@@ -55,19 +62,17 @@ _TRANSCRIPT_ORIGINS = ("manual_subtitle", "ai_subtitle", "asr")
 
 
 def _canonical_source_url(raw_url: str, key: CanonicalIdentity) -> str:
-    if key.platform == "web":
-        return key.native_id
-    if key.platform == "youtube":
-        from siftark.adapters.youtube.extract import is_video_id, watch_url
+    return canonical_source_url(raw_url, key)
 
-        if is_video_id(key.native_id):
-            return watch_url(key.native_id)
-    plugin = get_platform_plugin(key.platform)
-    if plugin is not None and plugin.build_playback is not None:
-        pb = plugin.build_playback(key.native_id, key.part_id, extra=key.extra)
-        if isinstance(pb, dict) and isinstance(pb.get("watch_url"), str) and pb["watch_url"]:
-            return pb["watch_url"]
-    return strip_tracking_params(raw_url)
+
+def _capture_accepts_expected_owner(fn: Callable[..., Any]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "expected_owner" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def _has_standard_video_transcript(db: sqlite3.Connection, resource_id: str) -> bool:
@@ -651,28 +656,90 @@ def run_bg_capture_job(
                 "state": "needs_client",
                 "error_category": "needs_client",
             }
-        # Network/yt-dlp runs strictly outside DB/publish locks; adapter publish locks
-        # handle browser_write_window -> capture_publish_lock -> BEGIN IMMEDIATE.
-        with service._session() as (conn, queue):  # noqa: SLF001 — coordinated session
-            # Verify lease ownership strictly before entering the pipeline.
+        # Preflight lease ownership in a short session, then release WriteCoordinator
+        # BEFORE invoking external yt-dlp / plugin capture I/O.
+        with service._session() as (_conn, queue):  # noqa: SLF001 — short preflight session
             cur_job = queue.get(job_id)
-            if cur_job is None or cur_job.state is not JobState.QUEUED or cur_job.owner != owner:
-                superseded = True
-                return {"job_id": job_id, "resource_id": resource_id, "state": "superseded"}
+        if cur_job is None or cur_job.state is not JobState.QUEUED or cur_job.owner != owner:
+            superseded = True
+            return {"job_id": job_id, "resource_id": resource_id, "state": "superseded"}
+
+        # Heartbeat lease renewal while long external video capture I/O runs.
+        stop_renew = threading.Event()
+        renew_interval = max(min(float(lease_seconds) / 3.0, 60.0), 0.05)
+
+        def _renew_loop() -> None:
+            while not stop_renew.wait(renew_interval):
+                try:
+                    with service.catalog_connection() as rc:
+                        ok = JobQueue(rc, PolicyEngine(service.policy)).renew_lease(
+                            job_id,
+                            owner,
+                            lease_seconds=lease_seconds,
+                            require_state=None,
+                        )
+                    if not ok:
+                        return
+                except Exception:  # noqa: BLE001 — best-effort lease heartbeat
+                    continue
+
+        renewer = threading.Thread(
+            target=_renew_loop,
+            name=f"cap-lease-{job_id[-6:]}",
+            daemon=True,
+        )
+        renewer.start()
+        try:
             if platform == "youtube":
                 outcome = service._run_youtube_capture(  # noqa: SLF001
                     job_id, identity, expected_owner=owner
                 )
             else:
-                executor = service._fetch_executor()  # noqa: SLF001
-                outcome = executor(conn, queue, job_id, resource_id)
-            if outcome.next_action == "lease_lost":
-                superseded = True
-                return {"job_id": job_id, "resource_id": resource_id, "state": "superseded"}
-            outcome_state = outcome.state
-            capture_id = outcome.capture_id
-            error_category = outcome.error_category
-            if outcome_state is JobState.COMPLETED and capture_id:
+                plugin = get_platform_plugin(platform)
+                if plugin is not None and plugin.capture is not None:
+                    if _capture_accepts_expected_owner(plugin.capture):
+                        outcome = plugin.capture(
+                            service, job_id, identity, expected_owner=owner
+                        )
+                    else:
+                        outcome = plugin.capture(service, job_id, identity)
+                else:
+                    try:
+                        with service._session() as (_conn, queue):  # noqa: SLF001
+                            queue.transition(
+                                job_id,
+                                JobState.NEEDS_CLIENT,
+                                error_category="needs_client",
+                                expected_owner=owner,
+                            )
+                    except LeaseLostError:
+                        superseded = True
+                        return {
+                            "job_id": job_id,
+                            "resource_id": resource_id,
+                            "state": "superseded",
+                        }
+                    outcome = CaptureOutcome(
+                        job_id=job_id,
+                        resource_id=resource_id,
+                        capture_id=None,
+                        state=JobState.NEEDS_CLIENT,
+                        coverage_mode=None,
+                        capture_dir=None,
+                        error_category="needs_client",
+                    )
+        finally:
+            stop_renew.set()
+            renewer.join(timeout=2.0)
+
+        if getattr(outcome, "next_action", None) == "lease_lost":
+            superseded = True
+            return {"job_id": job_id, "resource_id": resource_id, "state": "superseded"}
+        outcome_state = outcome.state
+        capture_id = outcome.capture_id
+        error_category = outcome.error_category
+        if outcome_state is JobState.COMPLETED and capture_id:
+            with service._session() as (conn, _queue):  # noqa: SLF001
                 finalize_content_ready(
                     conn,
                     service.cfg.library_root,

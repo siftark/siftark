@@ -12,6 +12,8 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
+import weakref
 from collections.abc import Callable
 from contextlib import closing, suppress
 from typing import Any
@@ -677,6 +679,7 @@ def _finalize_recovered_asr_tx(
     event_type: str,
     detail: dict[str, object],
     allowed_from: tuple[str, ...],
+    policy: Any = None,
 ) -> bool:
     stamp = utc_now_iso()
     marks = ",".join("?" for _ in allowed_from)
@@ -701,12 +704,13 @@ def _finalize_recovered_asr_tx(
         if changed:
             _append_event(conn, action_id, event_type, "asr_worker", detail)
             if resource_id and capture_id:
-                include_summary, summary_perms = _asr_summary_scope(conn, job_id, None)
+                include_summary, summary_perms = _asr_summary_scope(conn, job_id, policy)
                 finalize_content_ready(
                     conn,
                     None,
                     resource_id,
                     capture_id,
+                    policy=policy,
                     include_summary=include_summary,
                     summary_permissions_json=summary_perms,
                     require_content=False,
@@ -798,6 +802,9 @@ class AsrWorker:
         self.lease_seconds = lease_seconds
         self._stop = threading.Event()
         self._settled_actions: set[str] = set()
+        self._idle_ro_dv: weakref.WeakKeyDictionary[sqlite3.Connection, int] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def stop(self) -> None:
         self._stop.set()
@@ -887,6 +894,7 @@ class AsrWorker:
                                 "final_state": final_state,
                             },
                             allowed_from=active_action_states,
+                            policy=self.service.policy,
                         )
                         _cleanup_temp_asr_dir(self.service.cfg.library_root, resource_id, job_id)
                     else:
@@ -1033,6 +1041,7 @@ class AsrWorker:
                     event_type="recovered_completed",
                     detail={"recovered_retention": need_keep_audio, "final_state": final_state},
                     allowed_from=("confirmed", "queued", "running", "partial", "failed"),
+                    policy=self.service.policy,
                 )
                 _cleanup_temp_asr_dir(self.service.cfg.library_root, resource_id, job_id)
                 _cleanup_capture_tmp_files(self.service.cfg.library_root, resource_id, capture_id)
@@ -1083,6 +1092,7 @@ class AsrWorker:
                         event_type="recovered_completed",
                         detail={"job_state": "completed", "final_state": final_state},
                         allowed_from=active_action_states,
+                        policy=self.service.policy,
                     )
                 elif job_state == "cancelled":
                     grant_rows = conn.execute(
@@ -1138,8 +1148,44 @@ class AsrWorker:
             _sweep_orphan_asr_media(conn, self.service.cfg.library_root)
         return recovered
 
+    def _has_queued_asr_job(self) -> bool:
+        """Lightweight RO check so idle polls execute 0 ``BEGIN IMMEDIATE`` write locks."""
+        if hasattr(self.service, "search_connection"):
+            try:
+                with self.service.search_connection() as ro_conn:
+                    persistent = bool(getattr(ro_conn, "_siftark_persistent_ro", False))
+                    dv: int | None = None
+                    if persistent:
+                        dv = int(ro_conn.execute("PRAGMA data_version").fetchone()[0])
+                        if self._idle_ro_dv.get(ro_conn) == dv:
+                            return False
+                    has_queued = (
+                        ro_conn.execute(
+                            "SELECT 1 FROM jobs WHERE kind='asr' AND state='queued' LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
+                    if not has_queued:
+                        if persistent and dv is not None:
+                            self._idle_ro_dv[ro_conn] = dv
+                        return False
+                    if persistent:
+                        self._idle_ro_dv.pop(ro_conn, None)
+                    return True
+            except sqlite3.Error:
+                return True
+        with self.service.catalog_connection() as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM jobs WHERE kind='asr' AND state='queued' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+
     def run_once(self) -> dict[str, Any] | None:
         if self._stop.is_set():
+            return None
+        if not self._has_queued_asr_job():
             return None
         with self.service.catalog_connection() as conn:
             queue = JobQueue(conn, PolicyEngine(self.service.policy))
@@ -1224,6 +1270,7 @@ class AsrWorker:
                 except Exception as exc:  # noqa: BLE001 — fail closed on corrupt policy
                     raise AsrAborted("policy_invalid", terminal_state="cancelled") from exc
                 self.service.policy = reloaded
+                self.service.engine = PolicyEngine(reloaded)
                 self.service._policy_disk_sig = disk_sig
                 return reloaded
             return self.service.policy
@@ -1636,12 +1683,37 @@ class DesktopAsrLoop:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._paused = False
         self._busy = False
         self._thread: threading.Thread | None = None
 
     def busy(self) -> bool:
         with self._lock:
             return self._busy
+
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused or bool(self._is_paused is not None and self._is_paused())
+
+    def pause_and_drain(self, timeout: float = 30.0) -> bool:
+        """Pause new ASR iterations and wait for any active ASR iteration to drain."""
+        with self._cond:
+            self._paused = True
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while self._busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+            return True
+
+    def resume(self) -> None:
+        """Resume ASR loop iterations after ``pause_and_drain``."""
+        with self._cond:
+            self._paused = False
+            self._cond.notify_all()
+        self._wake.set()
 
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())
@@ -1662,6 +1734,8 @@ class DesktopAsrLoop:
     def stop(self) -> None:
         self._stop.set()
         self.worker.stop()
+        with self._cond:
+            self._cond.notify_all()
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=3.0)
@@ -1674,11 +1748,11 @@ class DesktopAsrLoop:
             self._wake.clear()
             if self._stop.is_set():
                 break
-            if self._is_paused is not None and self._is_paused():
-                continue
+            with self._cond:
+                if self._paused or (self._is_paused is not None and self._is_paused()):
+                    continue
+                self._busy = True
             try:
-                with self._lock:
-                    self._busy = True
                 with suppress(Exception):
                     self.worker.recover_interrupted()
                 ran = self.worker.run_once()
@@ -1687,5 +1761,6 @@ class DesktopAsrLoop:
             except Exception as exc:
                 log.warning("desktop asr loop failed (%s)", type(exc).__name__)
             finally:
-                with self._lock:
+                with self._cond:
                     self._busy = False
+                    self._cond.notify_all()

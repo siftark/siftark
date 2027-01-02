@@ -531,6 +531,16 @@ class TestR303StartupIsolation:
             service, cfg, tmp_path, (239, 241, 251), "a.png"
         )
         manifest_path.write_text("[]", encoding="utf-8")
+        # Simulate an interrupted capture pending startup recovery.
+        conn = catalog_connect(cfg.catalog_path)
+        try:
+            conn.execute(
+                "UPDATE jobs SET state='retryable_failure' WHERE resource_id=? AND kind='capture'",
+                (rid,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         ClipService(cfg)  # 顶层非对象不再把构造器炸掉
         manifest = json.loads(manifest_path.read_text("utf-8"))
         assert isinstance(manifest, dict)
@@ -550,6 +560,16 @@ class TestR303StartupIsolation:
         assert rid_a != rid_b
         manifest_a.unlink()
         manifest_b.unlink()
+        conn = catalog_connect(cfg.catalog_path)
+        try:
+            conn.execute(
+                "UPDATE jobs SET state='retryable_failure' "
+                "WHERE resource_id IN (?, ?) AND kind='capture'",
+                (rid_a, rid_b),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         original_repair = ClipService.repair_image_manifest
         calls: list[str] = []
 

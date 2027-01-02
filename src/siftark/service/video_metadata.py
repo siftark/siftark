@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from siftark.export.public_text import safe_text, sanitize_urls_in_text
+from siftark.identity import CanonicalIdentity, strip_tracking_params
 from siftark.objects.writer import ArtifactRecord, CaptureWriter
 from siftark.plugins import get_platform_plugin, iter_platform_plugins
 from siftark.service.capture_select import resolve_artifact_path
@@ -30,6 +31,7 @@ __all__ = [
     "VIDEO_METADATA_FILENAME",
     "VIDEO_METADATA_SCHEMA",
     "VIDEO_META_SUPPLEMENT_PREFIX",
+    "canonical_source_url",
     "clean_video_title",
     "is_dirty_video_title",
     "normalize_video_metadata",
@@ -366,6 +368,56 @@ def clean_video_title(
     return cleaned or None
 
 
+_GENERIC_VIDEO_TITLES: frozenset[str] = frozenset(
+    {
+        "youtube",
+        "youtu.be",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtube.com",
+        "video",
+        "untitled",
+    }
+)
+
+
+def canonical_source_url(raw_url: str, key: CanonicalIdentity) -> str:
+    """Resolve canonical watch/source URL from a ``CanonicalIdentity`` (never bare IDs)."""
+    if key.platform == "web":
+        return key.native_id
+    if key.platform == "youtube":
+        from siftark.adapters.youtube.extract import is_video_id, watch_url
+
+        if is_video_id(key.native_id):
+            return watch_url(key.native_id)
+    plugin = get_platform_plugin(key.platform)
+    if plugin is not None and plugin.build_playback is not None:
+        pb = plugin.build_playback(key.native_id, key.part_id, extra=key.extra)
+        if isinstance(pb, dict) and isinstance(pb.get("watch_url"), str) and pb["watch_url"]:
+            return pb["watch_url"]
+    return strip_tracking_params(raw_url)
+
+
+def _looks_like_raw_url_title(text: str, url: str | None = None) -> bool:
+    lower = text.casefold()
+    if lower.startswith(("http://", "https://")):
+        return True
+    if url:
+        clean_url = url.strip().casefold()
+        if lower == clean_url:
+            return True
+        stripped_scheme = re.sub(r"^https?://", "", clean_url).rstrip("/")
+        if stripped_scheme and lower.rstrip("/") == stripped_scheme:
+            return True
+        try:
+            host = (urlsplit(url).hostname or "").casefold()
+        except ValueError:
+            host = ""
+        if host and lower in (host, host.removeprefix("www.")):
+            return True
+    return False
+
+
 def is_dirty_video_title(
     existing_title: str | None,
     incoming_clean_title: str | None,
@@ -374,12 +426,30 @@ def is_dirty_video_title(
     url: str | None = None,
 ) -> bool:
     """Return True when a standard video adapter should replace ``resources.title``."""
-    if not incoming_clean_title:
+    if not incoming_clean_title or not incoming_clean_title.strip():
         return False
+    incoming = " ".join(incoming_clean_title.split())
     if existing_title is None or not existing_title.strip():
         return True
     existing = existing_title.strip()
+    normalized_existing = " ".join(existing_title.split())
+    if normalized_existing == incoming:
+        return existing_title != incoming
     cleaned_existing = clean_video_title(existing, platform=platform, url=url)
     if cleaned_existing is not None and cleaned_existing != existing:
         return True
-    return existing == incoming_clean_title.strip() and existing != incoming_clean_title
+    lower = existing.casefold()
+    if lower in _GENERIC_VIDEO_TITLES:
+        return incoming.casefold() != lower
+    if _looks_like_raw_url_title(existing, url=url):
+        return not _looks_like_raw_url_title(incoming, url=url)
+    if platform:
+        plat_lower = platform.strip().casefold()
+        placeholders = {plat_lower, f"{plat_lower}书签", f"{plat_lower} 书签"}
+        plugin = get_platform_plugin(platform)
+        if plugin is not None and plugin.label:
+            label_lower = plugin.label.strip().casefold()
+            placeholders.update({label_lower, f"{label_lower}书签", f"{label_lower} 书签"})
+        if lower in placeholders:
+            return incoming.casefold() not in placeholders
+    return False

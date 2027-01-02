@@ -682,6 +682,7 @@ def _run_authorized(
             )
 
         # ------------------------------------------------------------ 音频提取
+        probed_duration_s: float | None = None
         if temp_dir is None and (temporary_audio or commit_guard is not None):
             temp_dir = library_root / "cache" / "media" / resource_id / f"tmp-asr-{job_id}"
         if media.suffix.lower() in VIDEO_SUFFIXES:
@@ -698,8 +699,8 @@ def _run_authorized(
                 )
             asr_input.parent.mkdir(parents=True, exist_ok=True)
             try:
-                duration_s = probe_duration(media)
-                extract_segment(media, 0.0, duration_s, asr_input)
+                probed_duration_s = probe_duration(media)
+                extract_segment(media, 0.0, probed_duration_s, asr_input)
             except SegmentationError:
                 return DeepReadOutcome(
                     state=_land(queue, job_id, JobState.RETRYABLE_FAILURE, ASR_FAILED_CATEGORY),
@@ -715,11 +716,12 @@ def _run_authorized(
 
         try:
             if max_duration_s is not None or duration_check is not None:
-                actual_duration = probe_duration(asr_input)
-                if max_duration_s is not None and actual_duration > max_duration_s:
+                if probed_duration_s is None:
+                    probed_duration_s = probe_duration(asr_input)
+                if max_duration_s is not None and probed_duration_s > max_duration_s:
                     raise AsrAborted("duration_exceeded", terminal_state="cancelled")
                 if duration_check is not None:
-                    duration_check(actual_duration)
+                    duration_check(probed_duration_s)
             audio_sha, audio_bytes = sha256_and_size(asr_input)
             # 模型 ID 提前解析（缓存键成分）：OmlxAsrProvider 的懒解析在此
             # 触发，避免 'unknown-model' 占位键与真实模型键分裂成两份缓存。
@@ -766,6 +768,8 @@ def _run_authorized(
                 ),
                 preflight_check=preflight_check,
                 work_dir=temp_dir,
+                audio_sha256=audio_sha,
+                duration_s=probed_duration_s,
             )
             if preflight_check is not None:
                 preflight_check()

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from siftark.catalog import connect, current_version, init_db, migrate
+from siftark.catalog.indexes import ensure_perf_indexes
 from siftark.policy.default import write_default_policy
 from siftark.service.config import LibraryConfig
 
@@ -74,7 +75,10 @@ def init_library(cfg: LibraryConfig) -> InitReport:
     catalog_migrated = False
     if not cfg.catalog_path.exists():
         conn = init_db(cfg.catalog_path)
-        conn.close()
+        try:
+            ensure_perf_indexes(conn)
+        finally:
+            conn.close()
         catalog_created = True
     else:
         # P3-1：既有库也要拿到 v2 触发器；P3-3：再升 v3 vec_docs（幂等升级；
@@ -83,6 +87,7 @@ def init_library(cfg: LibraryConfig) -> InitReport:
         try:
             before = current_version(conn)
             migrate(conn)
+            ensure_perf_indexes(conn)
             catalog_migrated = current_version(conn) > before
         finally:
             conn.close()

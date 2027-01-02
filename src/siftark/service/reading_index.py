@@ -49,6 +49,45 @@ ORDER BY pinned DESC, r.created_at DESC, r.resource_id
 """
 
 
+_SIGNATURE_SQL = """
+SELECT
+  (SELECT COUNT(*) FROM resources),
+  (SELECT COALESCE(MAX(rowid), 0) FROM resources),
+  (SELECT COALESCE(MAX(created_at), '') FROM resources),
+  (SELECT COALESCE(SUM(
+      COALESCE(LENGTH(title), -1) + LENGTH(content_type) + COALESCE(LENGTH(save_intent), 0)
+  ), 0) FROM resources),
+  (SELECT COALESCE(MAX(title), '') FROM resources),
+  (SELECT COUNT(*) FROM captures),
+  (SELECT COALESCE(MAX(rowid), 0) FROM captures),
+  (SELECT COALESCE(MAX(captured_at), '') FROM captures),
+  (SELECT COALESCE(MAX(capture_id), '') FROM captures),
+  (SELECT COALESCE(SUM(CASE WHEN coverage_mode IS NOT 'image_content' THEN 1 ELSE 0 END), 0)
+   FROM captures),
+  (SELECT COUNT(*) FROM documents),
+  (SELECT COALESCE(MAX(rowid), 0) FROM documents),
+  (SELECT COUNT(*) FROM derived_sets),
+  (SELECT COALESCE(MAX(rowid), 0) FROM derived_sets),
+  (SELECT COALESCE(SUM(is_current), 0) FROM derived_sets),
+  (SELECT COUNT(*) FROM resource_user_state),
+  (SELECT COALESCE(MAX(updated_at), '') FROM resource_user_state),
+  (SELECT COALESCE(SUM(pinned), 0) FROM resource_user_state),
+  (SELECT COALESCE(SUM(CASE WHEN read_status = 'read' THEN 1 ELSE 0 END), 0)
+   FROM resource_user_state),
+  (SELECT COALESCE(SUM(CASE WHEN removed_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+   FROM resource_user_state),
+  (SELECT COALESCE(MAX(title_override), '') FROM resource_user_state),
+  (SELECT COALESCE(SUM(COALESCE(LENGTH(title_override), -1)), 0) FROM resource_user_state),
+  (SELECT COUNT(*) FROM topic_members),
+  (SELECT COALESCE(MAX(rowid), 0) FROM topic_members),
+  (SELECT COALESCE(MAX(added_at), '') FROM topic_members),
+  (SELECT COUNT(*) FROM user_notes),
+  (SELECT COALESCE(MAX(rowid), 0) FROM user_notes),
+  (SELECT COALESCE(MAX(created_at), '') FROM user_notes),
+  (SELECT COALESCE(MAX(updated_at), '') FROM user_notes)
+"""
+
+
 class ReadingIndex:
     """One connection for version comparisons. No transaction is held between requests."""
 
@@ -59,6 +98,7 @@ class ReadingIndex:
         self._db: _CatalogConnection | None = None
         self._file: tuple[int, int] | None = None
         self._version: int | None = None
+        self._sig: tuple[object, ...] | None = None
         self._pool: list[sqlite3.Row] = []
 
     def close(self) -> None:
@@ -68,6 +108,7 @@ class ReadingIndex:
                 self._db = None
             self._pool = []
             self._version = None
+            self._sig = None
 
     @contextmanager
     def snapshot(self) -> Iterator[tuple[sqlite3.Connection, list[sqlite3.Row]]]:
@@ -93,11 +134,15 @@ class ReadingIndex:
                 db.execute("PRAGMA mmap_size=134217728")
                 self._db = db
                 self._version = None
+                self._sig = None
                 self._file = identity
             with self._db as db:
                 db.execute("BEGIN")
                 version = db.execute("PRAGMA data_version").fetchone()[0]
                 if self._version != version:
-                    self._pool = db.execute(_PICKS, {"excluded": _EXCLUDED}).fetchall()
+                    sig = tuple(db.execute(_SIGNATURE_SQL).fetchone())
+                    if sig != self._sig:
+                        self._pool = db.execute(_PICKS, {"excluded": _EXCLUDED}).fetchall()
+                        self._sig = sig
                     self._version = version
                 yield db, self._pool

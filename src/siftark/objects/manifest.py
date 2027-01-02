@@ -28,14 +28,13 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Iterator, Mapping
 from datetime import datetime
+from typing import Any
 from urllib.parse import unquote
 
-import jsonschema
-
 from siftark.objects.layout import SAFE_FILENAME_RE, SAFE_ID_RE
-from siftark.policy.engine import PermissionSnapshot
 
 MAX_UNQUOTE_PASSES = 5
 
@@ -304,7 +303,22 @@ MANIFEST_SCHEMA: dict = {
     },
 }
 
-_VALIDATOR = jsonschema.Draft202012Validator(MANIFEST_SCHEMA)
+_VALIDATOR_LOCK = threading.Lock()
+_VALIDATOR: Any = None
+
+
+def _get_validator() -> Any:
+    """Lazy-compile Draft202012Validator on first manifest validation."""
+    global _VALIDATOR
+    validator = _VALIDATOR
+    if validator is not None:
+        return validator
+    with _VALIDATOR_LOCK:
+        if _VALIDATOR is None:
+            import jsonschema
+
+            _VALIDATOR = jsonschema.Draft202012Validator(MANIFEST_SCHEMA)
+        return _VALIDATOR
 
 
 class ManifestInvalid(Exception):
@@ -322,7 +336,8 @@ def validate_manifest(obj: Mapping) -> None:
     """
     if not isinstance(obj, Mapping):
         raise ManifestInvalid("manifest must be a JSON object (mapping)")
-    errors = sorted(_VALIDATOR.iter_errors(obj), key=lambda e: (e.json_path, str(e.validator)))
+    validator = _get_validator()
+    errors = sorted(validator.iter_errors(obj), key=lambda e: (e.json_path, str(e.validator)))
     if errors:
         shown = "; ".join(f"{e.json_path} ({e.validator})" for e in errors[:5])
         more = f"; (+{len(errors) - 5} more)" if len(errors) > 5 else ""
@@ -432,6 +447,8 @@ def check_forbidden_patterns(obj: object) -> None:
 
 def manifest_permissions(permissions_json: str) -> dict[str, bool]:
     """jobs.permissions 快照 → manifest.permissions（坏数据回退全 False）。"""
+    from siftark.policy.engine import PermissionSnapshot
+
     try:
         return PermissionSnapshot.from_json(json.loads(permissions_json)).to_json()
     except (ValueError, TypeError):

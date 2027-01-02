@@ -81,7 +81,11 @@ def _read_bounded_feed_body(res: httpx.Response, encoding: str, deadline: float)
 
 
 def _request(url: str, guard: NetworkGuard, transport) -> tuple[bytes, str]:
-    headers = {"User-Agent": USER_AGENT, "Accept": ", ".join(_TYPES), "Accept-Encoding": "identity"}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": ", ".join(_TYPES),
+        "Accept-Encoding": "gzip, identity",
+    }
     deadline = time.monotonic() + 24
     client = (
         make_pinned_client(guard, timeout=10.0, headers=headers, follow_redirects=False)
