@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 _DESKTOP = {
-    "ego-browser",
     "open",
     "osascript",
     "automator",

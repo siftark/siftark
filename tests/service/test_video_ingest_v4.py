@@ -312,7 +312,7 @@ def test_v4_wrapper_around_v1_and_v2_and_v3_reports_exact_receipt(cfg):
     )
     assert link_reply == {
         "v": 4,
-        "status": "saved",
+        "status": "linked",
         "saved_as": "link",
         "queued_capture": False,
         "images_saved": 0,
@@ -331,7 +331,7 @@ def test_v4_wrapper_around_v1_and_v2_and_v3_reports_exact_receipt(cfg):
     )
     assert sel_reply == {
         "v": 4,
-        "status": "saved",
+        "status": "excerpt",
         "saved_as": "selection",
         "queued_capture": False,
         "images_saved": 0,

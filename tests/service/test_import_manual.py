@@ -1,6 +1,6 @@
-"""P2-G2：人工路线产物导入（ego-browser 兜底接线）测试。
+"""P2-G2：人工路线产物导入（浏览器剪藏兜底接线）测试。
 
-全部离线：tmp 假库根 + 真实本地文件（无网络、无真实 ego-browser）。
+全部离线：tmp 假库根 + 真实本地文件（无网络、无真实浏览器进程）。
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def service(tmp_path: Path) -> ClipService:
 _VALID_HTML = """<!DOCTYPE html>
 <html><head><title>登录墙后的文章</title></head>
 <body><article><h1>登录墙后的文章</h1>
-<p>这是用户经 ego-browser 登录态取得的文章正文第一段，足够长以便
+<p>这是用户经浏览器剪藏登录态取得的文章正文第一段，足够长以便
 可读性算法定位到这里而不是页脚导航。</p>
 <p>第二段正文，包含足够信息量：版本号 v2.3.1 与型号 X-100 都应进入全文归档。</p>
 </article></body></html>

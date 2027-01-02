@@ -465,9 +465,16 @@ _SALIENT_TOKEN_RE = re.compile(
 )
 
 
+_SALIENT_URL_RE = re.compile(r"https?://\S+", re.I)
+
+
+def _strip_urls_for_salient(question: str) -> str:
+    return _SALIENT_URL_RE.sub(" ", question).strip()
+
+
 def _extract_salient_keywords(question: str) -> list[str]:
     """Extract salient content keywords from a long conversational question (purely local)."""
-    cleaned = question.strip()
+    cleaned = _strip_urls_for_salient(question)
     if not cleaned:
         return []
     for phrase in _SALIENT_ZH_STOP_PHRASES:
@@ -499,7 +506,7 @@ def _extract_salient_keywords(question: str) -> list[str]:
 def _is_long_or_conversational_question(question: str) -> bool:
     """Return True when ``question`` looks like a long or natural-language question
     where literal FTS AND-matching degrades, rather than a short exact-term query."""
-    stripped = question.strip()
+    stripped = _strip_urls_for_salient(question)
     if len(stripped) >= 24:
         return True
     if len(stripped) < 12:

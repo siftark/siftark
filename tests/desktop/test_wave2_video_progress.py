@@ -28,9 +28,17 @@ def _make_ws(tmp_path: Path, *, asr_endpoint: str = "") -> Workspace:
     root.mkdir(parents=True, exist_ok=True)
     ws = Workspace(ClipService(LibraryConfig(root)))
     if asr_endpoint:
+        from urllib.parse import urlsplit
+
         pol_path = ws.service.cfg.policy_path
         data = json.loads(pol_path.read_text(encoding="utf-8"))
         data.setdefault("asr", {})["endpoint"] = asr_endpoint
+        parts = urlsplit(asr_endpoint)
+        if parts.scheme and parts.netloc:
+            allow = data.setdefault("network", {}).setdefault("local_service_allowlist", [])
+            origin = f"{parts.scheme}://{parts.netloc}"
+            if origin not in allow:
+                allow.append(origin)
         pol_path.write_text(json.dumps(data), encoding="utf-8")
         ws.close()
         ws = Workspace(ClipService(LibraryConfig(root)))

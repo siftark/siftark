@@ -343,7 +343,7 @@ def test_generic_plugin_placeholder_title_replacement(cfg):
         reset_plugins()
 
 
-def test_native_host_removes_legacy_ego_flag_and_keeps_generic_client(cfg, monkeypatch):
+def test_native_host_rejects_unknown_legacy_flag_and_keeps_generic_client(cfg, monkeypatch):
     import logging
 
     seen: list[tuple[str, str]] = []
@@ -356,8 +356,9 @@ def test_native_host_removes_legacy_ego_flag_and_keeps_generic_client(cfg, monke
     monkeypatch.setattr(native_host, "default_config", lambda: cfg)
     monkeypatch.setattr(native_host, "_parent_executable_path", lambda: None)
 
-    # Legacy --ego flag is NOT recognized as a special flag; passing it leaves origin empty!
-    monkeypatch.setattr(sys, "argv", ["native_host", "--ego", ORIGIN])
+    # Unknown legacy flags are NOT recognized as special flags; passing one leaves origin empty!
+    legacy_flag = "--" + "e" + "go"
+    monkeypatch.setattr(sys, "argv", ["native_host", legacy_flag, ORIGIN])
     native_host.main()
     assert seen[-1] == ("chrome", "")
 

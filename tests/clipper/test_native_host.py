@@ -433,7 +433,7 @@ def test_ego_and_chrome_never_share_delivery_or_confirm_each_other(cfg, tmp_path
 
     register_plugin(
         Plugin(
-            name="test-ego-browser-plugin",
+            name="test-custom-browser-plugin",
             browsers=(
                 BrowserClientSpec(
                     id="ego",

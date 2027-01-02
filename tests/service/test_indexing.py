@@ -500,7 +500,7 @@ class TestMarkdownParagraphs:
 _VALID_HTML = """<!DOCTYPE html>
 <html><head><title>登录墙后的文章</title></head>
 <body><article><h1>登录墙后的文章</h1>
-<p>这是用户经 ego-browser 登录态取得的文章正文第一段，包含独有词玄圃芝田，
+<p>这是用户经浏览器剪藏登录态取得的文章正文第一段，包含独有词玄圃芝田，
 足够长以便可读性算法定位到这里而不是页脚导航。</p>
 <p>第二段正文，包含足够信息量：版本号 v2.3.1 与型号 X-100 都应进入全文归档。</p>
 </article></body></html>

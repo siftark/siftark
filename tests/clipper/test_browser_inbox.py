@@ -293,7 +293,7 @@ def test_ego_registration_selects_its_own_launcher_and_rejects_foreign_targets(
 
     register_plugin(
         Plugin(
-            name="test-ego-browser",
+            name="test-custom-browser",
             browsers=(
                 BrowserClientSpec(
                     id="ego",

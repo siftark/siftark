@@ -383,23 +383,44 @@ def test_local_router_answers_without_cloud_llm_and_preserves_history(tmp_path: 
         assert reply["data"]["local"] is True
         sid = reply["data"]["session_id"]
 
+        # Read-only status question answers without mutating action_requests.
         conv = views.conversation(work, sid)
         assistant = conv["messages"][-1]
         assert "还没有转写" in assistant["text"]
-        assert len(assistant["actions"]) == 1
-        card = assistant["actions"][0]
-        assert card["state"] == "pending_confirmation"
-        assert card["capture_id"] == "01CAP000000000000000000001"
+        assert assistant["actions"] == []
 
-        # Repeated status request reuses the exact same action card (idempotent).
-        reply2 = bridge.respond(
+        # Explicit affirmative request opens a pending_confirmation card,
+        # and a repeated explicit request reuses the exact same card (idempotent).
+        reply_req = bridge.respond(
             work,
             bridge.Request(
                 id=2,
                 op="ask",
                 args={
-                    "question": "这个视频转写了吗",
+                    "question": "帮我转写这条视频",
                     "request_id": "local-test-0002",
+                    "web": False,
+                    "session": sid,
+                    "capture": None,
+                    "topic": None,
+                },
+            ),
+        )
+        assert "data" in reply_req
+        conv_req = views.conversation(work, sid)
+        assert len(conv_req["messages"][-1]["actions"]) == 1
+        card = conv_req["messages"][-1]["actions"][0]
+        assert card["state"] == "pending_confirmation"
+        assert card["capture_id"] == "01CAP000000000000000000001"
+
+        reply2 = bridge.respond(
+            work,
+            bridge.Request(
+                id=3,
+                op="ask",
+                args={
+                    "question": "这个视频转写了吗",
+                    "request_id": "local-test-0003",
                     "web": False,
                     "session": sid,
                     "capture": None,
@@ -450,7 +471,7 @@ def test_local_router_disambiguates_multiple_videos(tmp_path: Path) -> None:
     assert len(res["candidates"]) == 2
     assert res["action_cards"] == []
 
-    # Providing focus resolves unambiguously.
+    # Providing focus resolves unambiguously (status stays read-only; explicit request makes card).
     res_focused = route_local_turn(
         service,
         question="这个视频还没有转写吧？",
@@ -463,7 +484,21 @@ def test_local_router_disambiguates_multiple_videos(tmp_path: Path) -> None:
     )
     assert res_focused is not None
     assert res_focused["intent"] == "transcription_status"
-    assert res_focused["action_cards"][0]["capture_id"] == "01CAP000000000000000000002"
+    assert res_focused["resource_state"]["capture_id"] == "01CAP000000000000000000002"
+    assert res_focused["action_cards"] == []
+
+    res_focused_req = route_local_turn(
+        service,
+        question="帮我转写这条视频",
+        scope={},
+        focus={
+            "resource_id": "01RES000000000000000000002",
+            "capture_id": "01CAP000000000000000000002",
+            "source": "recent_capture",
+        },
+    )
+    assert res_focused_req is not None
+    assert res_focused_req["action_cards"][0]["capture_id"] == "01CAP000000000000000000002"
 
 
 def test_action_trust_boundary_and_capture_scoping(tmp_path: Path) -> None:
@@ -1474,7 +1509,17 @@ def test_r2_b04_and_s01_scope_isolation_and_subtitle_phrase(tmp_path: Path) -> N
     )
     assert res_in is not None
     assert res_in["intent"] == "transcription_status"
-    assert res_in["action_cards"][0]["resource_id"] == rid_in
+    assert res_in["resource_state"]["resource_id"] == rid_in
+    assert res_in["action_cards"] == []
+
+    res_in_req = route_local_turn(
+        service,
+        question="帮我转写这条视频",
+        scope={"topic": "t1"},
+        focus={"resource_id": rid_out, "capture_id": cid_out, "source": "last_focus"},
+    )
+    assert res_in_req is not None
+    assert res_in_req["action_cards"][0]["resource_id"] == rid_in
 
     # List queries respect topic scope.
     list_un = route_local_turn(service, question="还有哪些视频没转写", scope={"topic": "t1"})

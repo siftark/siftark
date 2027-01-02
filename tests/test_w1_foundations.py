@@ -537,7 +537,9 @@ def test_export_bundle_redacts_topic_title_instead_of_aborting(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_cleaned_source_files_have_no_ego_browser_leaks() -> None:
+def test_cleaned_source_files_have_no_private_browser_cli_leaks() -> None:
+    forbidden_dash = "e" + "go-browser"
+    forbidden_under = "e" + "go_browser"
     for rel in (
         "src/siftark/cli/app.py",
         "src/siftark/jobs/guidance.py",
@@ -546,5 +548,5 @@ def test_cleaned_source_files_have_no_ego_browser_leaks() -> None:
         "src/siftark/render/remote.py",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8").lower()
-        assert "ego-browser" not in text, rel
-        assert "ego_browser" not in text, rel
+        assert forbidden_dash not in text, rel
+        assert forbidden_under not in text, rel

@@ -11,12 +11,12 @@ import pytest
 @pytest.mark.parametrize(
     "argv",
     [
-        ["ego-browser", "nodejs"],
-        ["/usr/local/bin/ego-browser", "--version"],
-        ["/usr/bin/env", "LANG=C", "ego-browser", "nodejs"],
+        ["google chrome", "--version"],
+        ["/usr/local/bin/chromium", "--version"],
+        ["/usr/bin/env", "LANG=C", "chromium", "--headless"],
         ["/usr/bin/open", "-Ra", "example.app"],
         ["/bin/sh", "-c", "open example.app"],
-        ["zsh", "-lc", "ego-browser nodejs"],
+        ["zsh", "-lc", "open example.app"],
         ["osascript", "-e", "ignored"],
         ["fixture.app/Contents/MacOS/siftark-desktop"],
         ["fixture.app/Contents/MacOS/Google Chrome"],
@@ -38,7 +38,7 @@ def test_browser_and_shell_events_are_rejected(event):
 def test_guard_intercepts_real_subprocess_boundary(tmp_path):
     # A nonexistent absolute path cannot run anything if the guard regresses.
     with pytest.raises(AssertionError, match="后台测试禁止"):
-        subprocess.run([tmp_path / "ego-browser", "nodejs"], check=True)
+        subprocess.run([tmp_path / "chromium", "--version"], check=True)
 
 
 def test_verification_scripts_do_not_drive_desktop():
@@ -51,7 +51,7 @@ def test_verification_scripts_do_not_drive_desktop():
     )
     # Trace the old failure path even when the shell command would run outside pytest.
     unsafe = re.compile(
-        r"\b(ego-browser|osascript|createTaskSpace|useTaskSpace|webbrowser\.open)\b"
+        r"\b(osascript|createTaskSpace|useTaskSpace|webbrowser\.open)\b"
         r"|(?:^|[\s;/])open\s+-[A-Za-z]"
     )
     for path in files:

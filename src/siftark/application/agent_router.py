@@ -468,7 +468,7 @@ def _pending_actions_reply(service: Any, ctx: InteractionContext) -> dict[str, A
 
 def _session_candidate_pick(
     service: Any, session_id: str | None, text: str
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any], bool] | None:
     if not session_id:
         return None
     m = _ORDINAL_RE.match(text)
@@ -495,9 +495,10 @@ def _session_candidate_pick(
         return None
     for ev in events:
         if isinstance(ev, dict) and isinstance(ev.get("local_turn"), dict):
-            cands = ev["local_turn"].get("candidates") or []
+            turn = ev["local_turn"]
+            cands = turn.get("candidates") or []
             if 1 <= idx <= len(cands) and isinstance(cands[idx - 1], dict):
-                return cands[idx - 1]
+                return cands[idx - 1], bool(turn.get("disambiguate_request", True))
     return None
 
 
@@ -517,15 +518,18 @@ def route_local_turn(
         return None
 
     # 0. Follow-up ordinal reply to a previous disambiguation list
-    picked = _session_candidate_pick(service, session_id, text)
-    if picked is not None and picked.get("resource_id"):
-        focus = {
-            "resource_id": picked["resource_id"],
-            "capture_id": picked.get("capture_id"),
-            "source": "session_disambiguation",
-        }
-        # Route directly to status/action inspection for the chosen candidate.
-        text = "这个视频还没有转写吧？"
+    picked_pair = _session_candidate_pick(service, session_id, text)
+    if picked_pair is not None:
+        picked, prior_wants_request = picked_pair
+        if picked.get("resource_id"):
+            focus = {
+                "resource_id": picked["resource_id"],
+                "capture_id": picked.get("capture_id"),
+                "source": "session_disambiguation",
+            }
+            # Preserve whether the prior disambiguation came from an explicit
+            # transcription request vs a read-only status check.
+            text = "帮我转写这条视频" if prior_wants_request else "这个视频还没有转写吧？"
 
     # 1. Capability self-awareness
     if _CAPABILITY_RE.search(text):
@@ -717,6 +721,7 @@ def route_local_turn(
             "action_cards": [],
             "candidates": cands,
             "intent": "transcription_disambiguate",
+            "disambiguate_request": wants_request,
         }
 
     match = resolved["match"]

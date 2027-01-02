@@ -224,10 +224,20 @@ async def test_cross_surface_parity_and_mcp_note_isolation(tmp_path: Path, capsy
     assert tx["transcription"]["state"] == cli_state
     assert tx["available_actions"] == cli_actions
 
-    # 3. In-app Agent router (matches pre-action state, then opens pending confirmation card)
-    local = route_local_turn(
+    # 3. In-app Agent router (status check is read-only; explicit request opens confirmation card)
+    local_status = route_local_turn(
         service,
         question="BV1P2TEST0001 还没转写吧？",
+        scope={},
+    )
+    assert local_status is not None
+    assert local_status["resource_state"]["transcription"]["state"] == cli_state
+    assert local_status["resource_state"]["available_actions"] == cli_actions
+    assert local_status["action_cards"] == []
+
+    local = route_local_turn(
+        service,
+        question="帮我转写 BV1P2TEST0001",
         scope={},
     )
     assert local is not None
