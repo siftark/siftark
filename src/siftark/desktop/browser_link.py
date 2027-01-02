@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import re
 import shutil
 import sys
 import tempfile
@@ -32,10 +33,34 @@ CLIENT_DIRS: dict[str, str] = {spec.id: spec.app_support_relpath for spec in COR
 LAUNCHERS: dict[str, str] = {spec.id: spec.launcher_name for spec in CORE_BROWSERS}
 
 BUNDLE_ID = "app.siftark.desktop"
+_EXT_ORIGIN_RE = re.compile(r"^chrome-extension://[a-p]{32}/$")
+
+#: Standard Linux Chromium per-user config directories under ``$XDG_CONFIG_HOME`` / ``~/.config``.
+_LINUX_BROWSER_CONFIG_RELPATHS: dict[str, str] = {
+    "chrome": "google-chrome",
+    "chromium": "chromium",
+    "brave": "BraveSoftware/Brave-Browser",
+    "edge": "microsoft-edge",
+    "vivaldi": "vivaldi",
+}
 
 
 def _app_support_root() -> Path:
     return Path.home() / "Library/Application Support"
+
+
+def _linux_config_root() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(xdg).expanduser() if xdg else Path.home() / ".config"
+
+
+def _browser_data_dir(spec: BrowserClientSpec) -> Path | None:
+    if sys.platform == "darwin":
+        return _app_support_root() / spec.app_support_relpath
+    rel = _LINUX_BROWSER_CONFIG_RELPATHS.get(spec.id)
+    if rel is None:
+        return None
+    return _linux_config_root() / rel
 
 
 def _client_spec(client: Client) -> BrowserClientSpec:
@@ -130,6 +155,71 @@ class BrowserLink:
             return False
         return True
 
+    def _is_stale_siftark_manifest(self, current: object) -> bool:
+        """Return True iff ``current`` is a Siftark-owned manifest for this launcher."""
+        if not isinstance(current, dict) or set(current) != set(self.expected):
+            return False
+        if (
+            current.get("name") != self.host_name
+            or current.get("type") != "stdio"
+            or current.get("description") != "Siftark Native Messaging Host"
+        ):
+            return False
+        path = current.get("path")
+        if not isinstance(path, str) or not (
+            path.endswith(f".app/Contents/Resources/browser/{self.launcher_name}")
+            or path.endswith(f"/browser/{self.launcher_name}")
+        ):
+            return False
+        origins = current.get("allowed_origins")
+        return (
+            isinstance(origins, list)
+            and len(origins) == 1
+            and isinstance(origins[0], str)
+            and bool(_EXT_ORIGIN_RE.fullmatch(origins[0]))
+        )
+
+    def _is_managed_extension_dir(self) -> bool:
+        if self.extension.is_symlink() or self.extension.parent.is_symlink():
+            return False
+        if self.extension.name == "Siftark Clipper":
+            return True
+        try:
+            return self.extension.resolve(strict=False).is_relative_to(
+                _app_support_root().resolve(strict=False)
+            )
+        except OSError:
+            return False
+
+    def _sync_extension_atomically(self) -> None:
+        source = self.host.parent / "extension"
+        if not source.is_dir() or source.is_symlink():
+            raise RegistrationError("安装包内缺少扩展目录，无法更新。")
+        if self.extension.is_symlink() or self.extension.parent.is_symlink():
+            raise RegistrationError("现有扩展目录为符号链接，未覆盖。")
+        src_resolved = source.resolve()
+        dst_resolved = self.extension.resolve(strict=False)
+        if dst_resolved == src_resolved or src_resolved.is_relative_to(dst_resolved):
+            raise RegistrationError("扩展目录路径冲突，未覆盖。")
+        self.extension.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(dir=self.extension.parent, prefix=".siftark-ext-"))
+        try:
+            staged_ext = staging / "ext"
+            shutil.copytree(source, staged_ext)
+            if self.extension.exists():
+                backup = staging / "old"
+                self.extension.rename(backup)
+                try:
+                    staged_ext.rename(self.extension)
+                except BaseException:
+                    if not self.extension.exists() and backup.exists():
+                        backup.rename(self.extension)
+                    raise
+            else:
+                staged_ext.rename(self.extension)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
     def state(self) -> str:
         if self.manifest.is_symlink() or self.manifest.parent.is_symlink():
             return "conflict"
@@ -142,15 +232,13 @@ class BrowserLink:
         except (OSError, ValueError):
             return "conflict"
         if current == self.expected:
-            return "registered" if self.same_extension() else "available"
-        if isinstance(current, dict):
-            path = current.get("path")
-            if (
-                isinstance(path, str)
-                and path.endswith(f".app/Contents/Resources/browser/{self.launcher_name}")
-                and current == {**self.expected, "path": path}
-            ):
-                return "moved"
+            if self.same_extension():
+                return "registered"
+            if self.extension.is_symlink():
+                return "conflict"
+            return "moved" if self.extension.exists() else "available"
+        if self._is_stale_siftark_manifest(current):
+            return "moved"
         return "conflict"
 
     def register(self, *, reconnect: bool = False) -> None:
@@ -160,7 +248,10 @@ class BrowserLink:
         if state != "available" and not (state == "moved" and reconnect):
             raise RegistrationError("已存在其他接收程序配置，未覆盖。")
         if not self.extension.exists() and not self.extension.is_symlink():
+            self.extension.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(self.host.parent / "extension", self.extension)
+        elif reconnect and not self.same_extension() and self._is_managed_extension_dir():
+            self._sync_extension_atomically()
         if not self.same_extension():
             raise RegistrationError("现有扩展目录与安装包不一致，未覆盖。请使用新版随附的扩展。")
         if self.state() == "registered":
@@ -173,7 +264,9 @@ class BrowserLink:
             scratch = Path(output.name)
             json.dump(self.expected, output, ensure_ascii=False, indent=2)
         try:
-            if state == "moved" and self.state() == state:
+            if self.manifest.exists() or self.manifest.is_symlink():
+                if not (state == "moved" and reconnect) or self.manifest.is_symlink():
+                    raise RegistrationError("已存在其他接收程序配置，未覆盖。")
                 os.replace(scratch, self.manifest)
             else:
                 # The first installation is always create-only, including racing installers.
@@ -285,6 +378,9 @@ def _manifest_looks_registered(manifest: Path, host_name: str, launcher_name: st
     path = data.get("path")
     if not isinstance(path, str) or not path or not path.endswith(f"/{launcher_name}"):
         return False
+    host_path = Path(path)
+    if not host_path.is_file() or not os.access(host_path, os.X_OK):
+        return False
     origins = data.get("allowed_origins")
     return isinstance(origins, list) and active_origin() in origins
 
@@ -294,19 +390,20 @@ def browser_host_status(host_name: str | None = None) -> dict[str, str]:
     resolved_host = (
         host_name if (host_name and is_valid_host_name(host_name)) else active_host_name()
     )
-    support = _app_support_root()
     statuses: dict[str, str] = {}
     for spec in browser_clients().values():
-        manifest = (
-            support / spec.app_support_relpath / "NativeMessagingHosts" / f"{resolved_host}.json"
-        )
+        data_dir = _browser_data_dir(spec)
+        if data_dir is None:
+            statuses[spec.id] = "not_installed"
+            continue
+        manifest = data_dir / "NativeMessagingHosts" / f"{resolved_host}.json"
         if manifest.is_symlink() or manifest.exists():
             statuses[spec.id] = (
                 "registered"
                 if _manifest_looks_registered(manifest, resolved_host, spec.launcher_name)
                 else "conflict"
             )
-        elif (support / spec.app_support_relpath).is_dir():
+        elif data_dir.is_dir():
             statuses[spec.id] = "detected"
         else:
             statuses[spec.id] = "not_installed"
@@ -337,7 +434,7 @@ if __name__ == "__main__":
         if not link or link.state() != "registered":
             raise SystemExit(f"请先登记正式版 Siftark 的 {spec.display_name} 接收程序。")
         try:
-            prepare(target)
+            prepare(target, host_name=link.host_name)
         except (ValueError, OSError, BackupWindowTimeout):
             raise SystemExit("未更改本机已有设置，请直接在扩展中检查开关。") from None
         print("等待首次加载扩展。加载后将开启自动收录和补收，只保存链接和页面可见文字。")

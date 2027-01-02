@@ -1,4 +1,7 @@
 import localCollectors from "./collectors.local.js";
+import {DEFAULT_LOCALE, normalizeLocale} from "./i18n.js";
+
+export const CONTRACT_VERSION = 2;
 
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{4,24}$/;
 const YOUTUBE_WATCH_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com"]);
@@ -38,9 +41,12 @@ function hasUnsafeQueryParam(urlObj) {
 const builtInCollectors = [
   {
     id: "youtube-video",
+    hosts: ["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"],
     clipKind: "video_ingest",
     label: "YouTube 视频",
+    labelEn: "YouTube Video",
     hint: "仅保存视频链接、干净标题与封面预览，由纸燕在后台解析字幕与详情（不抓取网页评论）。",
+    hintEn: "Saves only the video link, clean title, and cover preview; Siftark fetches captions and details in the background.",
     match: url => Boolean(extractYouTubeVideoId(url)),
     canonicalize(input) {
       const id = extractYouTubeVideoId(input);
@@ -56,7 +62,10 @@ const builtInCollectors = [
     cleanTitle(title) {
       if (typeof title !== "string") return "";
       const trimmed = title.trim();
-      const cleaned = trimmed.replace(/\s+-\s+YouTube$/i, "").trim();
+      const cleaned = trimmed
+        .replace(/^\(\d{1,3}\+?\)\s+/, "")
+        .replace(/\s+-\s+YouTube$/i, "")
+        .trim();
       return cleaned || trimmed;
     },
   },
@@ -66,14 +75,57 @@ function defaultCollectors() {
   return [...(Array.isArray(localCollectors) ? localCollectors : []), ...builtInCollectors];
 }
 
-let activeCollectors = defaultCollectors();
+let activeCollectors = [];
+let exactHostIndex = new Map();
+let suffixIndex = [];
+let unindexedCollectors = [];
+
+function rebuildCollectorIndex(list) {
+  activeCollectors = list;
+  exactHostIndex = new Map();
+  suffixIndex = [];
+  unindexedCollectors = [];
+  for (let order = 0; order < list.length; order++) {
+    const col = list[order];
+    if (!col || typeof col !== "object") continue;
+    const hasHosts = Array.isArray(col.hosts) && col.hosts.length > 0;
+    const hasSuffixes = Array.isArray(col.hostSuffixes) && col.hostSuffixes.length > 0;
+    if (!hasHosts && !hasSuffixes) {
+      if (typeof col.match === "function") {
+        unindexedCollectors.push({order, col});
+      }
+      continue;
+    }
+    if (hasHosts) {
+      for (const h of col.hosts) {
+        if (typeof h !== "string" || !h.trim()) continue;
+        const key = h.trim().toLowerCase().replace(/\.$/, "");
+        let bucket = exactHostIndex.get(key);
+        if (!bucket) {
+          bucket = [];
+          exactHostIndex.set(key, bucket);
+        }
+        bucket.push({order, col});
+      }
+    }
+    if (hasSuffixes) {
+      for (const s of col.hostSuffixes) {
+        if (typeof s !== "string" || !s.trim()) continue;
+        const clean = s.trim().toLowerCase().replace(/^\./, "").replace(/\.$/, "");
+        if (clean) suffixIndex.push({order, suffix: clean, col});
+      }
+    }
+  }
+}
+
+rebuildCollectorIndex(defaultCollectors());
 
 export function getCollectors() {
   return activeCollectors;
 }
 
 export function setCollectorsForTest(list) {
-  activeCollectors = Array.isArray(list) ? [...list] : defaultCollectors();
+  rebuildCollectorIndex(Array.isArray(list) ? [...list] : defaultCollectors());
 }
 
 function normalizeHost(input) {
@@ -84,10 +136,10 @@ function normalizeHost(input) {
   }
 }
 
-function resolveField(field, url) {
+function resolveField(field, url, locale = DEFAULT_LOCALE) {
   if (typeof field === "function") {
     try {
-      return field(url);
+      return field(url, locale);
     } catch {
       return null;
     }
@@ -98,8 +150,29 @@ function resolveField(field, url) {
 export function matchCollector(url) {
   if (typeof url !== "string" || !url) return null;
   const host = normalizeHost(url);
-  for (const col of activeCollectors) {
-    if (!col || typeof col !== "object") continue;
+  const candidates = [];
+  if (host) {
+    const exact = exactHostIndex.get(host);
+    if (exact) {
+      for (const entry of exact) candidates.push(entry);
+    }
+    for (const entry of suffixIndex) {
+      if (host === entry.suffix || host.endsWith("." + entry.suffix)) {
+        candidates.push(entry);
+      }
+    }
+  }
+  for (const entry of unindexedCollectors) {
+    candidates.push(entry);
+  }
+  if (!candidates.length) return null;
+  if (candidates.length > 1) {
+    candidates.sort((a, b) => a.order - b.order);
+  }
+  let lastOrder = -1;
+  for (const {order, col} of candidates) {
+    if (order === lastOrder) continue;
+    lastOrder = order;
     if (typeof col.match === "function") {
       try {
         if (col.match(url)) return col;
@@ -108,17 +181,7 @@ export function matchCollector(url) {
       }
       continue;
     }
-    if (!host) continue;
-    if (Array.isArray(col.hosts) && col.hosts.some(h => typeof h === "string" && h.toLowerCase() === host)) {
-      return col;
-    }
-    if (Array.isArray(col.hostSuffixes) && col.hostSuffixes.some(s => {
-      if (typeof s !== "string" || !s) return false;
-      const clean = s.toLowerCase().replace(/^\./, "");
-      return host === clean || host.endsWith("." + clean);
-    })) {
-      return col;
-    }
+    if (host) return col;
   }
   return null;
 }
@@ -132,17 +195,33 @@ export function clipKindFor(url) {
   return null;
 }
 
-export function collectorLabelFor(url) {
+export function collectorLabelFor(url, locale = DEFAULT_LOCALE) {
   const col = matchCollector(url);
   if (!col) return "";
-  const raw = resolveField(col.label ?? col.modeLabel, url);
+  const loc = normalizeLocale(locale);
+  if (loc === "en-US") {
+    const enField = col.labelEn ?? col.modeLabelEn;
+    if (enField !== undefined && enField !== null) {
+      const enVal = resolveField(enField, url, loc);
+      if (typeof enVal === "string" && enVal.trim()) return enVal.trim();
+    }
+  }
+  const raw = resolveField(col.label ?? col.modeLabel, url, loc);
   return typeof raw === "string" ? raw.trim() : "";
 }
 
-export function collectorHintFor(url) {
+export function collectorHintFor(url, locale = DEFAULT_LOCALE) {
   const col = matchCollector(url);
   if (!col) return "";
-  const raw = resolveField(col.hint ?? col.modeHint, url);
+  const loc = normalizeLocale(locale);
+  if (loc === "en-US") {
+    const enField = col.hintEn ?? col.modeHintEn;
+    if (enField !== undefined && enField !== null) {
+      const enVal = resolveField(enField, url, loc);
+      if (typeof enVal === "string" && enVal.trim()) return enVal.trim();
+    }
+  }
+  const raw = resolveField(col.hint ?? col.modeHint, url, loc);
   return typeof raw === "string" ? raw.trim() : "";
 }
 
@@ -208,7 +287,34 @@ export function extraUnsafeKeys() {
   return keys;
 }
 
+export function stripQueryKeysFor(url) {
+  const col = matchCollector(url);
+  const raw = Array.isArray(col?.stripQueryKeys) ? col.stripQueryKeys : [];
+  const out = new Set();
+  for (const key of raw) {
+    if (typeof key !== "string") continue;
+    const trimmed = key.trim().toLowerCase();
+    if (trimmed && safeKeyRe.test(trimmed)) out.add(trimmed);
+  }
+  return out;
+}
+
 export function metaSelectorsFor(url) {
   const col = matchCollector(url);
   return col?.metaSelectors && typeof col.metaSelectors === "object" ? col.metaSelectors : null;
+}
+
+export function videoMetaConfigFor(url) {
+  const col = matchCollector(url);
+  if (!col) return null;
+  const sel = col.metaSelectors && typeof col.metaSelectors === "object" ? col.metaSelectors : null;
+  const coverPreview = sel?.coverPreview;
+  const coverUpgradeHosts = Array.isArray(col.coverUpgradeHosts)
+    ? col.coverUpgradeHosts
+    : (Array.isArray(sel?.coverUpgradeHosts) ? sel.coverUpgradeHosts : null);
+  if (!coverPreview && !coverUpgradeHosts) return null;
+  return {
+    ...(coverPreview ? {coverPreview} : {}),
+    ...(coverUpgradeHosts ? {coverUpgradeHosts} : {}),
+  };
 }

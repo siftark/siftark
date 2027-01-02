@@ -155,7 +155,12 @@
   document.addEventListener("visibilitychange", watchBookmarks);
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
-    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return;
+    const isExtensionOrigin = sender.id === chrome.runtime.id && !sender.tab && (
+      sender.url === chrome.runtime.getURL("popup.html") ||
+      sender.url === chrome.runtime.getURL("background.js") ||
+      sender.url === undefined
+    );
+    if (!isExtensionOrigin) return;
     if (message.kind === "refreshWatch") {
       watchBookmarks();
       reply(true);

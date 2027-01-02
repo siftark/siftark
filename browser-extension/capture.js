@@ -6,7 +6,7 @@ export function readTab(mode) {
   const base = {url, title};
   if (mode === "link") return base;
   const ignored = 'input,textarea,select,button,form,script,style,noscript,iframe,canvas,video,' +
-    'audio,nav,footer,aside,dialog,template,svg,[contenteditable]:not([contenteditable=false]),' +
+    'audio,nav,footer,aside,dialog,template,svg,.katex-mathml,[contenteditable]:not([contenteditable=false]),' +
     '[hidden],[inert],[aria-hidden=true],[role=navigation],[role=dialog],[role=textbox]';
   const selection = window.getSelection();
   if (mode === "selection" || mode === "inspect") {
@@ -40,8 +40,8 @@ export function readTab(mode) {
   // Walk rendered text nodes. Avoid form controls, navigation, deliberately
   // hidden descendants and unrendered nodes. Never copy markup or link targets.
   // Pages can include a hidden mobile copy or a short recommendation before the article.
-  function bestVisible(selector) {
-    let best, longest = -1;
+  function bestVisibleWithSize(selector) {
+    let best = null, longest = -1;
     for (const node of document.querySelectorAll(selector)) {
       if (node.closest(ignored) ||
           !node.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
@@ -51,9 +51,14 @@ export function readTab(mode) {
         longest = size;
       }
     }
-    return best;
+    return {node: best, size: longest};
   }
-  const container = bestVisible("article") || bestVisible('main, [role="main"]') || document.body;
+  const art = bestVisibleWithSize("article");
+  const main = bestVisibleWithSize('main, [role="main"]');
+  let container = art.node;
+  if (!container || (art.size < 200 && main.node && main.size > Math.max(art.size * 2, 100))) {
+    container = main.node || (art.size > 0 ? art.node : null) || document.body;
+  }
   const lines = [];
   let current = "";
   let length = 0;
@@ -71,6 +76,8 @@ export function readTab(mode) {
       return;
     }
     if (!(node instanceof HTMLElement) || node.matches(ignored)) return;
+    const cls = typeof node.getAttribute === "function" ? (node.getAttribute("class") || "") : "";
+    if (/(?:^|\s)katex-mathml(?:\s|$)/.test(cls)) return;
     const css = getComputedStyle(node);
     if (css.display === "none" || css.visibility !== "visible" || css.opacity === "0" ||
         css.contentVisibility === "hidden" || css.fontSize === "0px") return;
@@ -93,15 +100,46 @@ export function readTab(mode) {
 // Lightweight video page metadata reader for v4 video_ingest clips.
 // Never walks page body, comments, canvas, or SVG nodes.
 // Keep this function self-contained for chrome.scripting.executeScript.
-export function readVideoMeta() {
+export function readVideoMeta(metaConfig = null) {
   const url = location.href;
-  const rawTitle = (
+  let hostName = "";
+  try {
+    hostName = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    hostName = "";
+  }
+  let rawTitle = (
     document.title ||
     document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
     document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
     ""
   ).trim().slice(0, 300);
+  const isYouTube = ["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"].includes(hostName) ||
+    /\s+-\s+YouTube$/i.test(rawTitle);
+  if (isYouTube) {
+    rawTitle = rawTitle.replace(/^\(\d{1,3}\+?\)\s+/, "").trim();
+  }
+  const cfg = metaConfig && typeof metaConfig === "object" ? metaConfig : null;
+  const nestedSel = cfg?.metaSelectors && typeof cfg.metaSelectors === "object" ? cfg.metaSelectors : null;
+  const rawCustomCovers = cfg?.coverPreview ?? nestedSel?.coverPreview;
+  const customCovers = typeof rawCustomCovers === "string"
+    ? [rawCustomCovers]
+    : (Array.isArray(rawCustomCovers) ? rawCustomCovers.filter(s => typeof s === "string" && s.trim()) : []);
+  const rawUpgradeHosts = Array.isArray(cfg?.coverUpgradeHosts)
+    ? cfg.coverUpgradeHosts
+    : (Array.isArray(nestedSel?.coverUpgradeHosts) ? nestedSel.coverUpgradeHosts : []);
+  const upgradeRules = rawUpgradeHosts
+    .filter(h => typeof h === "string" && h.trim())
+    .map(h => h.trim().toLowerCase().replace(/\.$/, ""));
+  const shouldUpgradeHost = host => upgradeRules.some(rule => {
+    if (rule.startsWith(".")) {
+      const bare = rule.slice(1);
+      return bare && (host === bare || host.endsWith("." + bare));
+    }
+    return host === rule || host.endsWith("." + rule);
+  });
   const coverSelectors = [
+    ...customCovers,
     'meta[property="og:image:secure_url"]',
     'meta[property="og:image"]',
     'meta[name="twitter:image"]',
@@ -109,11 +147,22 @@ export function readVideoMeta() {
   ];
   let cover_preview_url = "";
   for (const sel of coverSelectors) {
-    const raw = (document.querySelector(sel)?.getAttribute("content") || "").trim();
+    const el = document.querySelector(sel);
+    const raw = (
+      el?.getAttribute?.("content") ||
+      el?.getAttribute?.("poster") ||
+      el?.getAttribute?.("src") ||
+      el?.getAttribute?.("href") ||
+      ""
+    ).trim();
     if (!raw || raw.length > 2048 || /[\s\x00-\x1f\x7f<>"]/.test(raw)) continue;
     try {
       const parsed = new URL(raw, url);
       const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+      if (parsed.protocol === "http:" && (!parsed.port || parsed.port === "80") && shouldUpgradeHost(host)) {
+        parsed.protocol = "https:";
+        parsed.port = "";
+      }
       const port = parsed.port || "";
       if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
           (port && port !== "443") || host.startsWith("[") ||
@@ -135,12 +184,14 @@ export function readVideoMeta() {
 export async function readRichPage(metaSelectors = null) {
   const url = location.href;
   const ignored = 'input,textarea,select,button,form,script,style,noscript,iframe,video,' +
-    'audio,nav,footer,aside,dialog,template,[contenteditable]:not([contenteditable=false]),' +
+    'audio,nav,footer,aside,dialog,template,.katex-mathml,[contenteditable]:not([contenteditable=false]),' +
     '[hidden],[inert],[aria-hidden=true],[role=navigation],[role=dialog],[role=textbox]';
 
   function isVisibleEl(node) {
     if (!node || node.nodeType !== 1) return false;
     if (node.matches?.(ignored)) return false;
+    const cls = typeof node.getAttribute === "function" ? (node.getAttribute("class") || "") : "";
+    if (/(?:^|\s)katex-mathml(?:\s|$)/.test(cls)) return false;
     if (typeof getComputedStyle === "function") {
       const css = getComputedStyle(node);
       if (css.display === "none" || css.visibility !== "visible" || css.opacity === "0" ||
@@ -213,17 +264,23 @@ export async function readRichPage(metaSelectors = null) {
   }
 
   function detectCodeLanguage(preNode) {
-    const re = /(?:^|\s)(?:language|lang)-([A-Za-z0-9_+#-]{1,24})(?:\s|$)/i;
+    const re = /(?:^|\s)(?:language|lang)-([A-Za-z0-9_+#.-]{1,24})(?:\s|$)/i;
     const candidates = [preNode];
+    let foundCode = false;
     for (const ch of childNodesOf(preNode)) {
       if (ch.nodeType === 1 && (ch.tagName || "").toLowerCase() === "code") {
         candidates.push(ch);
+        foundCode = true;
         break;
       }
     }
+    if (!foundCode && typeof preNode.querySelector === "function") {
+      const nestedCode = preNode.querySelector("code");
+      if (nestedCode) candidates.push(nestedCode);
+    }
     for (const el of candidates) {
       const attrLang = (el.getAttribute?.("data-language") || el.getAttribute?.("data-lang") || "").trim();
-      if (/^[A-Za-z0-9_+#-]{1,24}$/.test(attrLang)) return attrLang.toLowerCase();
+      if (/^[A-Za-z0-9_+#.-]{1,24}$/.test(attrLang)) return attrLang.toLowerCase();
       const cls = el.getAttribute?.("class") || "";
       const m = re.exec(cls);
       if (m) return m[1].toLowerCase();
@@ -294,8 +351,10 @@ export async function readRichPage(metaSelectors = null) {
   ).trim().slice(0, 64);
   const base = {url, title, author, published_at};
 
-  function bestVisible(selector) {
-    let best, longest = -1;
+  const mediaDescTags = new Set(["img", "canvas", "svg"]);
+
+  function bestVisibleWithSize(selector) {
+    let best = null, longest = -1;
     for (const node of document.querySelectorAll(selector)) {
       if (!visible(node)) continue;
       const size = visibleText(node).length;
@@ -304,23 +363,33 @@ export async function readRichPage(metaSelectors = null) {
         longest = size;
       }
     }
-    return best;
+    return {node: best, size: longest};
   }
 
   let container = null;
   if (Array.isArray(sel?.containers)) {
     for (const cSel of sel.containers) {
       if (typeof cSel === "string" && cSel) {
-        container = bestVisible(cSel);
-        if (container) break;
+        const picked = bestVisibleWithSize(cSel);
+        if (picked.node) {
+          container = picked.node;
+          break;
+        }
       }
     }
   }
-  container =
-    container ||
-    bestVisible("article") ||
-    bestVisible('main, [role="main"]') ||
-    document.body;
+  if (!container) {
+    const art = bestVisibleWithSize("article");
+    const main = bestVisibleWithSize('main, [role="main"]');
+    const artEmpty = !art.node || (art.size === 0 && !hasDescendantTag(art.node, mediaDescTags));
+    if (artEmpty) {
+      container = main.node || document.body;
+    } else if (art.size < 200 && main.node && main.size > Math.max(art.size * 2, 100)) {
+      container = main.node;
+    } else {
+      container = art.node;
+    }
+  }
 
   const blocks = [];
   const media = [];
@@ -339,7 +408,6 @@ export async function readRichPage(metaSelectors = null) {
     "section", "table", "tr", "ul",
   ]);
   const richInlineDescTags = new Set(["img", "canvas", "svg", "pre", "table", "ol", "ul"]);
-  const mediaDescTags = new Set(["img", "canvas", "svg"]);
 
   function pushText(type, text, extra = {}) {
     const clean = type === "code"
@@ -397,24 +465,20 @@ export async function readRichPage(metaSelectors = null) {
     } catch { return ""; }
   }
 
-  function pickImgUrl(img) {
-    const direct = [
+  function pickImgSource(img) {
+    const lazyDirect = [
       img.getAttribute("data-src"),
       img.getAttribute("data-original"),
       img.getAttribute("data-actualsrc"),
       img.getAttribute("data-lazy-src"),
-      img.currentSrc,
-      img.getAttribute("src"),
     ];
-    for (const raw of direct) {
+    for (const raw of lazyDirect) {
       const abs = toHttpUrl(raw);
-      if (abs) return abs;
+      if (abs) return {url: abs, fromLazy: true};
     }
-    for (const attr of ["data-srcset", "srcset"]) {
-      for (const cand of parseSrcset(img.getAttribute?.(attr))) {
-        const abs = toHttpUrl(cand);
-        if (abs) return abs;
-      }
+    for (const cand of parseSrcset(img.getAttribute?.("data-srcset"))) {
+      const abs = toHttpUrl(cand);
+      if (abs) return {url: abs, fromLazy: true};
     }
     const parent = parentOf(img);
     if (parent && (parent.tagName || "").toLowerCase() === "picture") {
@@ -432,12 +496,21 @@ export async function readRichPage(metaSelectors = null) {
         for (const attr of ["data-srcset", "srcset"]) {
           for (const cand of parseSrcset(source.getAttribute?.(attr))) {
             const abs = toHttpUrl(cand);
-            if (abs) return abs;
+            if (abs) return {url: abs, fromLazy: attr === "data-srcset"};
           }
         }
       }
     }
-    return "";
+    // Prefer highest-resolution srcset candidate over low-res/blurred placeholder src.
+    for (const cand of parseSrcset(img.getAttribute?.("srcset"))) {
+      const abs = toHttpUrl(cand);
+      if (abs) return {url: abs, fromLazy: false};
+    }
+    for (const raw of [img.currentSrc, img.getAttribute("src")]) {
+      const abs = toHttpUrl(raw);
+      if (abs) return {url: abs, fromLazy: false};
+    }
+    return {url: "", fromLazy: false};
   }
 
   function parseNumericPx(raw) {
@@ -453,7 +526,7 @@ export async function readRichPage(metaSelectors = null) {
     if (!(w > 0 && h > 0)) return false;
     const minEdge = Math.min(w, h);
     const ratio = Math.max(w / h, h / w);
-    if (minEdge < 48 || w * h < 10000 || ratio > 4.0) return true;
+    if (minEdge < 48 || w * h < 10000 || (ratio > 4.0 && minEdge < 180)) return true;
     return false;
   }
 
@@ -461,7 +534,7 @@ export async function readRichPage(metaSelectors = null) {
   const softNoiseHintRe = /(?:^|[-_\s])(?:avatar|badge|user[-_]?pic|profile[-_]?pic|icon[-_]?img|reaction)(?:$|[-_\s])/i;
   const noisePathRe = /\/(?:emoji|emojis|emoticon|emoticons|stickers?|badges?|avatars?|favicon)(?:\/|$)/i;
 
-  function isNoiseImage(img, src) {
+  function isNoiseImage(img, src, fromLazy = false) {
     const role = (img.getAttribute?.("role") || "").toLowerCase();
     if (role === "presentation" || role === "none") return true;
 
@@ -470,13 +543,28 @@ export async function readRichPage(metaSelectors = null) {
     const rh = rect && Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 0;
     const nw = Number.isFinite(img.naturalWidth) && img.naturalWidth > 0 ? img.naturalWidth : 0;
     const nh = Number.isFinite(img.naturalHeight) && img.naturalHeight > 0 ? img.naturalHeight : 0;
+    const dw = parseNumericPx(img.getAttribute?.("data-w") || img.getAttribute?.("data-width"));
+    const dh = parseNumericPx(img.getAttribute?.("data-h") || img.getAttribute?.("data-height"));
     const aw = parseNumericPx(img.getAttribute?.("width"));
     const ah = parseNumericPx(img.getAttribute?.("height"));
 
-    // Filter tiny emojis/icons/avatars/badges and extreme-aspect sticker strips (e.g. 576x96).
+    const curSrc = typeof img.currentSrc === "string" ? img.currentSrc.trim() : null;
+    const rawSrcAttr = (img.getAttribute?.("src") || "").trim();
+    const skipNatural = Boolean(
+      (fromLazy && src !== curSrc) ||
+      (curSrc !== null && (!curSrc || /^data:/i.test(curSrc) || src !== curSrc)) ||
+      /^data:/i.test(rawSrcAttr)
+    );
+
+    // Filter tiny emojis/icons/avatars/badges and thin sticker strips (e.g. 576x96).
+    // For un-scrolled lazy images whose placeholder is 1x1 data:, skip naturalWidth/Height
+    // and rely on layout rect (rw/rh) or declared data-w/data-h / width/height.
     if (rw > 0 && rh > 0 && isBadDim(rw, rh)) return true;
-    if (nw > 0 && nh > 0 && isBadDim(nw, nh)) return true;
-    if (!(rw > 0 && rh > 0) && !(nw > 0 && nh > 0) && aw > 0 && ah > 0 && isBadDim(aw, ah)) return true;
+    if (!skipNatural && nw > 0 && nh > 0 && isBadDim(nw, nh)) return true;
+    if (!(rw > 0 && rh > 0) && (skipNatural || !(nw > 0 && nh > 0))) {
+      if (dw > 0 && dh > 0 && isBadDim(dw, dh)) return true;
+      if (!(dw > 0 && dh > 0) && aw > 0 && ah > 0 && isBadDim(aw, ah)) return true;
+    }
 
     const metaTokens = [
       img.getAttribute?.("class") || "",
@@ -491,8 +579,8 @@ export async function readRichPage(metaSelectors = null) {
       return true;
     }
 
-    const effW = rw > 0 ? rw : (nw > 0 ? nw : aw);
-    const effH = rh > 0 ? rh : (nh > 0 ? nh : ah);
+    const effW = rw > 0 ? rw : (!skipNatural && nw > 0 ? nw : (dw > 0 ? dw : aw));
+    const effH = rh > 0 ? rh : (!skipNatural && nh > 0 ? nh : (dh > 0 ? dh : ah));
     const largeDiagram = effW >= 240 && effH >= 240 && Math.max(effW / effH, effH / effW) <= 3.0;
     if (!largeDiagram && (softNoiseHintRe.test(metaTokens) || noisePathRe.test(pathname))) {
       return true;
@@ -586,8 +674,8 @@ export async function readRichPage(metaSelectors = null) {
     if (!isVisibleEl(node)) return;
 
     if (tag === "img") {
-      const src = pickImgUrl(node);
-      if (!src || isNoiseImage(node, src)) return;
+      const {url: src, fromLazy} = pickImgSource(node);
+      if (!src || isNoiseImage(node, src, fromLazy)) return;
       if (remoteCount >= 48 || nextRef > 64) {
         truncated = true;
         return;
@@ -609,8 +697,11 @@ export async function readRichPage(metaSelectors = null) {
         return;
       }
       const ref = nextRef++;
-      const alt = (node.getAttribute("aria-label") || (tag === "canvas" ? "图表" : "矢量图"))
-        .trim().slice(0, 200);
+      const alt = (
+        typeof raster.chartAlt === "function"
+          ? raster.chartAlt(node)
+          : (node.getAttribute("aria-label") || (tag === "canvas" ? "图表" : "矢量图"))
+      ).trim().slice(0, 200);
       blocks.push({type: "figure", ref, ...(alt ? {alt} : {})});
       const remainingMs = chartDeadline - Date.now();
       if (remainingMs <= 0) {

@@ -47,8 +47,11 @@
     {
       "matches": [
         "https://x.com/*",
+        "https://www.x.com/*",
         "https://twitter.com/*",
+        "https://www.twitter.com/*",
         "https://mobile.x.com/*",
+        "https://mobile.twitter.com/*",
         "https://pro.x.com/*"
       ],
       "js": [

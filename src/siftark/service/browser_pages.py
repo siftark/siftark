@@ -14,6 +14,8 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,12 +41,15 @@ from siftark.media.image_verify import ImageVerifyError
 from siftark.media.safe_media import (
     WEB_RASTER_MIME,
     MediaPolicy,
+    SafeMediaResult,
     SafeMediaSession,
+    SharedByteBudget,
     verify_raster_bytes,
 )
 from siftark.objects.layout import reject_symlinked_ancestors
 from siftark.objects.writer import CaptureWriter
 from siftark.policy import NetworkGuard, PolicyEngine, load_policy
+from siftark.policy.network import PinnedHttpTransport
 from siftark.service import notes, organize
 from siftark.service.backup import browser_write_window
 from siftark.service.browser_clips import _existing
@@ -74,6 +79,46 @@ __all__ = ["save_rich_page_clip"]
 _MAX_CHART_DIM = 2048
 _MAX_CHART_PIXELS = 4_000_000
 _MAX_RICH_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_MEDIA_WORKERS = 6
+
+_PLACEHOLDER_SUFFIXES = (
+    "",
+    "书签",
+    " 书签",
+    "笔记",
+    " 笔记",
+    "作品",
+    " 作品",
+    "视频",
+    " 视频",
+    "帖子",
+    " 帖子",
+    "文章",
+    " 文章",
+    "动态",
+    " 动态",
+    "内容",
+    " 内容",
+    " bookmark",
+    " note",
+    " video",
+    " post",
+    " article",
+    " item",
+)
+
+
+class _NonClosingTransport(httpx.BaseTransport):
+    """Borrow a shared transport inside per-worker SafeMediaSession instances."""
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return self._inner.handle_request(request)
+
+    def close(self) -> None:
+        return None
 
 
 def _monotonic_stamp(db: sqlite3.Connection, rid: str) -> str:
@@ -105,7 +150,8 @@ def _block_markdown(block: PageTextBlock) -> str:
     if block.type == "quote":
         return "\n".join(f"> {line}" for line in block.text.splitlines())
     if block.type == "code":
-        return f"```\n{block.text}\n```"
+        lang = block.language or ""
+        return f"```{lang}\n{block.text}\n```"
     if block.type == "list_item":
         return f"- {block.text}"
     return block.text
@@ -195,13 +241,92 @@ def _is_duplicate_rich_capture(
     return False
 
 
+def _is_placeholder_title(existing_title: str | None, platform: str) -> bool:
+    current = (existing_title or "").strip()
+    if not current:
+        return True
+    lowered = current.casefold()
+    if lowered.startswith(("http://", "https://")):
+        return True
+    if current in ("网页图文", "未命名"):
+        return True
+    from siftark.plugins import get_platform_plugin
+
+    plugin = get_platform_plugin(platform)
+    prefixes: set[str] = set()
+    if platform and platform != "web":
+        prefixes.add(platform.strip().casefold())
+    if plugin is not None:
+        if plugin.label and plugin.label.strip():
+            prefixes.add(plugin.label.strip().casefold())
+        if plugin.source_kind and plugin.source_kind.strip():
+            prefixes.add(plugin.source_kind.strip().casefold())
+    return any(
+        lowered == f"{prefix}{suffix}"
+        for prefix in prefixes
+        for suffix in _PLACEHOLDER_SUFFIXES
+    )
+
+
 def _replace_placeholder_title(db: sqlite3.Connection, rid: str, title: str) -> None:
-    if title:
-        db.execute(
-            "UPDATE resources SET title=? WHERE resource_id=? "
-            "AND (title IS NULL OR title IN ('小红书笔记', '抖音作品'))",
-            (title, rid),
+    if not title:
+        return
+    row = db.execute(
+        "SELECT platform, title FROM resources WHERE resource_id=?",
+        (rid,),
+    ).fetchone()
+    if row is None:
+        return
+    if _is_placeholder_title(row["title"], str(row["platform"] or "")):
+        db.execute("UPDATE resources SET title=? WHERE resource_id=?", (title, rid))
+
+
+def _fetch_remote_images_parallel(
+    urls: list[str],
+    *,
+    guard: NetworkGuard,
+    policy: MediaPolicy,
+    transport: httpx.BaseTransport | None,
+) -> dict[str, SafeMediaResult]:
+    if not urls:
+        return {}
+    deadline = time.monotonic() + policy.total_budget
+    budget = SharedByteBudget(policy.max_total_bytes)
+    owns_transport = transport is None
+    shared_transport: httpx.BaseTransport = (
+        PinnedHttpTransport(
+            guard,
+            verify=True,
+            deadline=deadline,
+            max_connections=8,
+            max_keepalive_connections=8,
         )
+        if transport is None
+        else transport
+    )
+
+    def _fetch_one(url: str) -> SafeMediaResult:
+        with SafeMediaSession(
+            guard,
+            policy,
+            transport=_NonClosingTransport(shared_transport),
+            budget=budget,
+            deadline=deadline,
+        ) as session:
+            return session.fetch(url)
+
+    try:
+        if len(urls) == 1 or policy.max_total_bytes <= policy.max_per_file_bytes:
+            return {url: _fetch_one(url) for url in urls}
+        workers = min(_MAX_MEDIA_WORKERS, len(urls))
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="siftark-page-media"
+        ) as pool:
+            futures = [(url, pool.submit(_fetch_one, url)) for url in urls]
+            return {url: fut.result() for url, fut in futures}
+    finally:
+        if owns_transport:
+            shared_transport.close()
 
 
 def _prepare_media(
@@ -210,7 +335,7 @@ def _prepare_media(
     guard: NetworkGuard,
     transport: httpx.BaseTransport | None,
 ) -> tuple[dict[int, tuple[bytes, str, str, str | None]], list[dict]]:
-    """Fetch remote images and verify inline PNG charts outside any DB write lock."""
+    """Fetch remote images in parallel and verify inline PNG charts outside DB write locks."""
     saved: dict[int, tuple[bytes, str, str, str | None]] = {}
     failures: list[dict] = [
         {"ordinal": u.ordinal, "source_url": None, "reason": u.reason}
@@ -228,29 +353,35 @@ def _prepare_media(
             total_budget=30.0,
             allow_single_frame_gif=True,
         )
-        with SafeMediaSession(guard, policy, transport=transport) as session:
-            for item in remote_items:
-                res = session.fetch(item.url)
-                if (
-                    res.status == "saved"
-                    and res.data is not None
-                    and res.ext is not None
-                    and res.mime is not None
-                ):
-                    saved[item.ordinal] = (
-                        res.data,
-                        res.ext,
-                        res.mime,
-                        safe_provenance_url(item.url),
-                    )
-                else:
-                    failures.append(
-                        {
-                            "ordinal": item.ordinal,
-                            "source_url": safe_provenance_url(item.url),
-                            "reason": res.reason or "network_error",
-                        }
-                    )
+        unique_urls = list(dict.fromkeys(item.url for item in remote_items))
+        fetched = _fetch_remote_images_parallel(
+            unique_urls,
+            guard=guard,
+            policy=policy,
+            transport=transport,
+        )
+        for item in remote_items:
+            res = fetched[item.url]
+            if (
+                res.status == "saved"
+                and res.data is not None
+                and res.ext is not None
+                and res.mime is not None
+            ):
+                saved[item.ordinal] = (
+                    res.data,
+                    res.ext,
+                    res.mime,
+                    safe_provenance_url(item.url),
+                )
+            else:
+                failures.append(
+                    {
+                        "ordinal": item.ordinal,
+                        "source_url": safe_provenance_url(item.url),
+                        "reason": res.reason or "network_error",
+                    }
+                )
 
     for item in clip.media:
         if not isinstance(item, PageInlineChart):

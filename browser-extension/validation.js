@@ -1,5 +1,10 @@
 import "./posts.js";
-import {canonicalizeWithCollectors, cleanTitleWithCollectors, extraUnsafeKeys} from "./collectors.js";
+import {
+  canonicalizeWithCollectors,
+  cleanTitleWithCollectors,
+  extraUnsafeKeys,
+  stripQueryKeysFor,
+} from "./collectors.js";
 
 const coreUnsafeKeys = [
   "authorization", "api[-_]?key", "access[-_]?key", "access[-_]?token",
@@ -155,11 +160,33 @@ function hasUnsafe(text) {
 }
 const tildeHomePath = /(?<![A-Za-z0-9_~])~(?:[/\\]|(?:[A-Za-z0-9._-]+\/\.[^\s'"<>()\[\]]*))/;
 const bidiControl = /[\u202a-\u202e\u2066-\u2069]/;
-const maxBytes = 768 * 1024;
+const maxBytes = 752 * 1024;
 const maxRawPngTotal = 288 * 1024;
+const codeLangRe = /^[A-Za-z0-9_+#.-]{1,24}$/;
 
 function hasUnsafeTilde(text) {
   return tildeHomePath.test(text);
+}
+
+export function hasRawUnsafeQuery(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password) return true;
+  const stripKeys = stripQueryKeysFor(rawUrl);
+  for (const [key, value] of parsed.searchParams) {
+    if (stripKeys.has(key.toLowerCase())) continue;
+    const assignment = key + "=" + (value || "_");
+    if (hasUnsafe(assignment) || (/%[0-9a-f]{2}/i.test(assignment) &&
+        hasUnsafe(safeDecodeOnce(assignment)))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function canonicalizeClipUrl(input) {
@@ -243,6 +270,7 @@ function allowedXMediaUrl(input) {
 
 function richPayload(item) {
   const {mode, snapshot, note = "", tags = []} = item;
+  if (hasRawUnsafeQuery(snapshot?.url)) return {error: "blocked"};
   const mainParts = statusParts(snapshot?.url || "");
   if (!snapshot || typeof snapshot !== "object" || !mainParts) {
     return {error: "blocked"};
@@ -358,6 +386,13 @@ function richPayload(item) {
     packet.comments.pop();
     packet.truncated = true;
   }
+  while (enc.encode(JSON.stringify(packet)).length > maxBytes && packet.replies.length) {
+    const removed = packet.replies.pop();
+    packet.media = packet.media
+      .filter(m => m.owner !== removed.id)
+      .map((m, idx) => ({...m, ordinal: idx + 1}));
+    packet.truncated = true;
+  }
   if (enc.encode(JSON.stringify(packet)).length > maxBytes) return {error: "too_long"};
   return {packet};
 }
@@ -407,6 +442,7 @@ function truncateCleanly(text, maxLen) {
 }
 
 function richPagePayload(item) {
+  if (hasRawUnsafeQuery(item?.url)) return {error: "blocked"};
   const cleanUrl = canonicalizeClipUrl(item?.url);
   const {title = "", author = "", published_at = "", blocks = [], media = [],
     unavailable = [], note = "", tags = []} = item;
@@ -458,6 +494,12 @@ function richPagePayload(item) {
     const row = {type: b.type, text};
     if (b.type === "heading" && Number.isInteger(b.level) && b.level >= 1 && b.level <= 6) {
       row.level = b.level;
+    }
+    if (b.type === "code" && typeof b.language === "string") {
+      const lang = b.language.trim().toLowerCase();
+      if (lang && codeLangRe.test(lang) && !hasUnsafe(lang)) {
+        row.language = lang;
+      }
     }
     cleanBlocks.push(row);
   }
@@ -567,7 +609,7 @@ function richPagePayload(item) {
     ...(tags.length ? {tags} : {}),
   };
   const enc = new TextEncoder();
-  // Drop comments first, then largest inline PNG charts, before rejecting the clip.
+  // Drop comments first, then largest inline PNG charts, then tail blocks before rejecting.
   while (enc.encode(JSON.stringify(packet)).length > maxBytes && packet.comments?.length) {
     packet.comments.pop();
     if (!packet.comments.length) delete packet.comments;
@@ -582,15 +624,62 @@ function richPagePayload(item) {
         idx = i;
       }
     }
-    if (idx < 0) return {error: "too_long"};
+    if (idx < 0) break;
     const [removed] = packet.media.splice(idx, 1);
     packet.unavailable = [...(packet.unavailable || []), {ordinal: removed.ordinal, reason: "budget_exceeded"}];
     packet.truncated = true;
   }
+  let currentBytes = enc.encode(JSON.stringify(packet)).length;
+  if (currentBytes > maxBytes && packet.blocks.length > 0) {
+    let estBytes = currentBytes;
+    while (packet.blocks.length > 1 && estBytes > maxBytes) {
+      const dropped = packet.blocks.pop();
+      packet.truncated = true;
+      estBytes -= enc.encode(JSON.stringify(dropped)).length + 1;
+      if (dropped?.type === "figure") {
+        const mIdx = packet.media.findIndex(m => m.ordinal === dropped.ref);
+        if (mIdx >= 0) {
+          const [mDropped] = packet.media.splice(mIdx, 1);
+          estBytes -= enc.encode(JSON.stringify(mDropped)).length + 1;
+        }
+      }
+      if (estBytes <= maxBytes) {
+        estBytes = enc.encode(JSON.stringify(packet)).length;
+      }
+    }
+    currentBytes = enc.encode(JSON.stringify(packet)).length;
+    // If a single remaining text block still exceeds maxBytes (e.g. multi-byte UTF-8), trim cleanly.
+    if (currentBytes > maxBytes && packet.blocks.length === 1 && packet.blocks[0].type !== "figure") {
+      const only = packet.blocks[0];
+      const excess = currentBytes - maxBytes;
+      const keepChars = Math.max(0, only.text.length - Math.ceil(excess / 1) - 32);
+      const nextText = truncateCleanly(only.text, keepChars);
+      if (nextText.trim() && !hasUnsafe(nextText)) {
+        only.text = nextText;
+        packet.truncated = true;
+        currentBytes = enc.encode(JSON.stringify(packet)).length;
+        while (currentBytes > maxBytes && only.text.length > 16) {
+          only.text = truncateCleanly(only.text, Math.floor(only.text.length * 0.8));
+          if (!only.text.trim() || hasUnsafe(only.text)) break;
+          currentBytes = enc.encode(JSON.stringify(packet)).length;
+        }
+      }
+    }
+    const stillHasContent =
+      packet.blocks.some(b => b.type !== "figure" && typeof b.text === "string" && b.text.trim()) ||
+      packet.media.length > 0 ||
+      Boolean(packet.comments?.length) ||
+      (packet.has_video === true && Boolean(packet.title));
+    if (!stillHasContent || currentBytes > maxBytes) {
+      return {error: "too_long"};
+    }
+  } else if (currentBytes > maxBytes) {
+    return {error: "too_long"};
+  }
   return {packet};
 }
 
-const deliveryIdRe = /^[A-Za-z0-9_-]{8,64}$/;
+const deliveryIdRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function safeHttpsCoverUrl(raw) {
   if (typeof raw !== "string") return "";
@@ -610,6 +699,7 @@ function safeHttpsCoverUrl(raw) {
 }
 
 function videoIngestPayload(item) {
+  if (hasRawUnsafeQuery(item?.url)) return {error: "blocked"};
   const cleanUrl = canonicalizeClipUrl(item?.url);
   const rawTitle = item?.title ?? "";
   const note = item?.note ?? "";
@@ -648,6 +738,7 @@ export function payload(item) {
   if (item?.mode === "page_rich") return richPagePayload(item);
   if (item?.mode === "video_ingest") return videoIngestPayload(item);
   const {mode, title = "", text = "", note = "", tags = []} = item;
+  if (hasRawUnsafeQuery(item?.url)) return {error: "blocked"};
   const url = canonicalizeClipUrl(item?.url);
   if (!["link", "page", "selection", "post", "bookmark", "post_visible", "bookmark_visible"].includes(mode) ||
       !allowedUrl(url) || [title, text, note].some(v => typeof v !== "string" || hasUnsafe(v)) ||

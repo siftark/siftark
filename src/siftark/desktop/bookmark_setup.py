@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import re
+import sys
 import tempfile
 import uuid
 import warnings
@@ -17,6 +20,8 @@ from siftark.plugins import BrowserClientSpec, iter_browser_clients
 from siftark.service.backup import browser_write_window
 
 Client = str
+_DEFAULT_HOST_NAME = "app.siftark.clipper"
+_HOST_NAME_RE = re.compile(r"^[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
 
 #: Core OSS macOS Chromium browsers (plugins extend via ``Plugin.browsers``).
 CORE_BROWSERS: tuple[BrowserClientSpec, ...] = (
@@ -112,8 +117,40 @@ def client_display_name(client: Client) -> str:
     return name
 
 
-def receipt_path(client: Client = "chrome") -> Path:
-    support = (Path.home() / "Library/Application Support/Siftark").resolve(strict=False)
+def _resolve_active_host_name(host_name: str | None = None) -> str:
+    if isinstance(host_name, str) and len(host_name) <= 128 and _HOST_NAME_RE.fullmatch(host_name):
+        return host_name
+    exe_path = Path(sys.executable).resolve()
+    if exe_path.parent.parent.name == "runtime":
+        try:
+            resources = exe_path.parents[2]
+            info = plistlib.loads((resources.parent / "Info.plist").read_bytes())
+        except (IndexError, OSError, plistlib.InvalidFileException):
+            info = None
+        if isinstance(info, dict):
+            raw = info.get("SiftarkNativeHost")
+            if isinstance(raw, str) and len(raw) <= 128 and _HOST_NAME_RE.fullmatch(raw):
+                return raw
+    return _DEFAULT_HOST_NAME
+
+
+def _default_app_config_dir(host_name: str | None = None) -> Path:
+    resolved_host = _resolve_active_host_name(host_name)
+    app_dir = "Siftark" if resolved_host == _DEFAULT_HOST_NAME else resolved_host
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support" / app_dir
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata).expanduser() if appdata else Path.home() / "AppData/Roaming"
+        return base / app_dir
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    linux_dir = "siftark" if resolved_host == _DEFAULT_HOST_NAME else resolved_host
+    return base / linux_dir
+
+
+def receipt_path(client: Client = "chrome", *, host_name: str | None = None) -> Path:
+    support = _default_app_config_dir(host_name).resolve(strict=False)
     target = support / client_display_name(client) / "x-bookmarks-setup.json"
     resolved = target.resolve(strict=False)
     if not resolved.is_relative_to(support) or resolved.parent == support:
@@ -141,10 +178,10 @@ def _read(path: Path) -> dict:
     return data
 
 
-def status(client: Client = "chrome") -> str | None:
+def status(client: Client = "chrome", *, host_name: str | None = None) -> str | None:
     """Historical installation receipt, not a live query of browser settings."""
     try:
-        state = _read(receipt_path(client))
+        state = _read(receipt_path(client, host_name=host_name))
     except (ValueError, OSError):
         return "unavailable"
     if not state:
@@ -174,9 +211,9 @@ def _store(path: Path, data: dict) -> None:
         scratch.unlink(missing_ok=True)
 
 
-def prepare(client: Client = "chrome") -> None:
+def prepare(client: Client = "chrome", *, host_name: str | None = None) -> None:
     """One pending request per user and browser. Never reset a claimed or confirmed request."""
-    path = receipt_path(client)
+    path = receipt_path(client, host_name=host_name)
     if path.parent.is_symlink() or path.parent.parent.is_symlink():
         raise ValueError("Unexpected setup directory")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -188,7 +225,7 @@ def prepare(client: Client = "chrome") -> None:
             raise ValueError("已有安装领取了设置。请直接在扩展中调整开关。")
 
 
-def exchange(packet: dict, client: Client = "chrome") -> str:
+def exchange(packet: dict, client: Client = "chrome", *, host_name: str | None = None) -> str:
     """Only one profile can claim it. A lost reply is safe to repeat for that ID."""
     delivery = packet.get("delivery")
     if (
@@ -201,7 +238,7 @@ def exchange(packet: dict, client: Client = "chrome") -> str:
     ):
         return "blocked"
     try:
-        path = receipt_path(client)
+        path = receipt_path(client, host_name=host_name)
     except ValueError:
         return "blocked"
     if not path.parent.is_dir():
