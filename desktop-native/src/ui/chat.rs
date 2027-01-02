@@ -1,23 +1,80 @@
 use super::*;
+use crate::i18n::UiLocale;
+use gpui_component::label::Label;
 use std::ops::Range;
 
 // The stored source list is per-message. An arbitrary URL from a model is never actionable.
+// Supports both Chinese `[来源1]` (historical & ZH sessions) and English `[Source 1]`.
 fn cited_targets(text: &str, sources: &[Source]) -> Vec<(Range<usize>, Target)> {
-    text.match_indices("[来源")
-        .filter_map(|(start, prefix)| {
+    let mut matches = Vec::new();
+    for marker in ["[来源", "[Source "] {
+        for (start, prefix) in text.match_indices(marker) {
             let rest = &text[start + prefix.len()..];
-            let (digits, _) = rest.split_once(']')?;
+            let Some((digits, _)) = rest.split_once(']') else {
+                continue;
+            };
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+                continue;
             }
-            let index = digits.parse::<usize>().ok()?.checked_sub(1)?;
-            let target = sources.get(index)?.target.clone()?;
-            Some((start..start + prefix.len() + digits.len() + 1, target))
-        })
-        .collect()
+            let Some(index) = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1)) else {
+                continue;
+            };
+            let Some(target) = sources.get(index).and_then(|s| s.target.clone()) else {
+                continue;
+            };
+            matches.push((start..start + prefix.len() + digits.len() + 1, target));
+        }
+    }
+    matches.sort_by_key(|(range, _)| range.start);
+    matches
 }
 
 impl Ui<'_, '_> {
+    fn code_block(&self, copy_id: SharedString, lang: &str, code_text: String) -> Div {
+        let p = self.p;
+        let lang_label = lang.trim();
+        col()
+            .w_full()
+            .rounded(px(9.))
+            .bg(rgb(p.soft))
+            .border_1()
+            .border_color(rgb(p.line))
+            .overflow_hidden()
+            .child(
+                row()
+                    .w_full()
+                    .px(px(11.))
+                    .pt(px(6.))
+                    .pb(px(2.))
+                    .gap(px(6.))
+                    .child(type_size(11., p.hint).font_family("Menlo").child(
+                        if lang_label.is_empty() {
+                            self.t("代码", "code").to_owned()
+                        } else {
+                            lang_label.to_owned()
+                        },
+                    ))
+                    .child(fill())
+                    .child(self.small_icon(
+                        copy_id,
+                        "copy",
+                        self.t("复制代码", "Copy code"),
+                        Act::Copy(code_text.clone()),
+                    )),
+            )
+            .child(
+                div().w_full().px(px(11.)).pb(px(10.)).pt(px(2.)).child(
+                    Label::new(code_text)
+                        .w_full()
+                        .selectable(true)
+                        .font_family("Menlo")
+                        .text_size(px(12.5))
+                        .line_height(px(20.))
+                        .text_color(rgb(p.ink)),
+                ),
+            )
+    }
+
     pub(super) fn start_chat(&self) -> Div {
         let p = self.p;
         let restart = matches!(&self.d.route, Route::Restart { .. });
@@ -32,27 +89,50 @@ impl Ui<'_, '_> {
                     .bg(rgb(p.soft))
                     .child(glyph("messages-square", 25., p.ink)),
             )
-            .child(title(24., p.text).mt(px(17.)).child("想从收藏里了解什么？"))
+            .child(
+                title(24., p.text).mt(px(17.)).child(self.t(
+                    "想从收藏里了解什么？",
+                    "What would you like to ask your library?",
+                )),
+            )
             .child(
                 type_size(14., p.muted)
                     .mt(px(7.))
                     .mb(px(24.))
                     .child(if restart {
-                        "沿用上一段对话的资料范围。从新问题开始，之前的对话仍可单独查看。"
+                        self.t(
+                            "沿用上一段对话的资料范围。从新问题开始，之前的对话仍可单独查看。",
+                            "Keeps the previous chat scope. Your earlier conversation remains available.",
+                        )
                     } else {
-                        "回答会带上原文出处。打开一篇资料或一个专题，可以缩小提问范围。"
+                        self.t(
+                            "回答会带上原文出处。打开一篇资料或一个专题，可以缩小提问范围。",
+                            "Answers cite your saved passages. Open a clip or topic to narrow the scope.",
+                        )
                     }),
             )
             .children(
                 (if restart {
                     [
-                        "这些资料里有哪些要点值得留意？",
-                        "从原文里挑出最能解释核心观点的例子。",
+                        self.t(
+                            "这些资料里有哪些要点值得留意？",
+                            "What key takeaways stand out across these clips?",
+                        ),
+                        self.t(
+                            "从原文里挑出最能解释核心观点的例子。",
+                            "Pull out the best examples from the sources that explain the core idea.",
+                        ),
                     ]
                 } else {
                     [
-                        "最近收藏了哪些值得再读的内容？",
-                        "把几篇相关的收藏放在一起比较，列出不同观点。",
+                        self.t(
+                            "最近收藏了哪些值得再读的内容？",
+                            "Which recent clips are most worth revisiting?",
+                        ),
+                        self.t(
+                            "把几篇相关的收藏放在一起比较，列出不同观点。",
+                            "Compare related clips and contrast their perspectives.",
+                        ),
                     ]
                 })
                 .into_iter()
@@ -78,30 +158,34 @@ impl Ui<'_, '_> {
                 }),
             )
     }
+
     pub(super) fn action_card(&self, prefix: &'static str, card: &ActionCard) -> Div {
         let p = self.p;
         let state_label = match card.state.as_str() {
-            "pending_confirmation" => "等待授权",
-            "confirmed" | "queued" => "排队中",
+            "pending_confirmation" => self.t("等待授权", "Awaiting approval"),
+            "confirmed" | "queued" => self.t("排队中", "Queued"),
             "running" => match card.stage.as_str() {
-                "checking_service" => "检查服务",
-                "fetching_audio" => "获取音频",
-                "transcribing" => "分段转写",
-                "saving_transcript" => "保存文字稿",
-                _ => "正在转写",
+                "checking_service" => self.t("检查服务", "Checking service"),
+                "fetching_audio" => self.t("获取音频", "Fetching audio"),
+                "transcribing" => self.t("分段转写", "Transcribing"),
+                "saving_transcript" => self.t("保存文字稿", "Saving transcript"),
+                _ => self.t("正在转写", "Transcribing"),
             },
-            "completed" => "已完成",
-            "partial" => "部分完成",
-            "failed" => "未完成",
-            "denied" => "已拒绝",
-            "cancelled" => "已取消",
-            "expired" => "已过期",
-            "revoked" => "已撤销",
-            "stale" => "版本已变更",
+            "completed" => self.t("已完成", "Completed"),
+            "partial" => self.t("部分完成", "Partially done"),
+            "failed" => self.t("未完成", "Failed"),
+            "denied" => self.t("已拒绝", "Declined"),
+            "cancelled" => self.t("已取消", "Cancelled"),
+            "expired" => self.t("已过期", "Expired"),
+            "revoked" => self.t("已撤销", "Revoked"),
+            "stale" => self.t("版本已变更", "Capture updated"),
             _ => card.state.as_str(),
         };
         let seg_note = match (card.segment, card.total_segments) {
-            (Some(s), Some(t)) if t > 0 => format!(" · 第 {s}/{t} 段"),
+            (Some(s), Some(t)) if t > 0 => match self.d.locale {
+                UiLocale::ZhCn => format!(" · 第 {s}/{t} 段"),
+                UiLocale::EnUs => format!(" · {s}/{t}"),
+            },
             _ => String::new(),
         };
         let id_base = format!("{prefix}-{}", card.action_id);
@@ -124,6 +208,7 @@ impl Ui<'_, '_> {
             .gap(px(8.))
             .child(
                 row()
+                    .flex_wrap()
                     .gap(px(8.))
                     .items_center()
                     .child(glyph("audio-lines", 15., p.accent))
@@ -133,7 +218,8 @@ impl Ui<'_, '_> {
                             .min_w_0()
                             .truncate()
                             .child(if card.title.is_empty() {
-                                "本地转写视频".to_owned()
+                                self.t("本地转写视频", "Local Video Transcription")
+                                    .to_owned()
                             } else {
                                 card.title.clone()
                             }),
@@ -147,7 +233,11 @@ impl Ui<'_, '_> {
             .when(card.state == "pending_confirmation", |e| {
                 e.child(type_size(12.5, p.ink).line_height(px(19.)).child(
                     if card.summary_text.is_empty() {
-                        "将获取视频音频并在本机使用已配置的转写服务处理。不做画面分析，默认不长期保留音频。".to_owned()
+                        self.t(
+                            "将获取视频音频并在本机使用已配置的转写服务处理。不做画面分析，默认不长期保留音频。",
+                            "Fetches video audio and transcribes it locally with your configured service. No visual analysis; temporary audio is removed by default.",
+                        )
+                        .to_owned()
                     } else {
                         card.summary_text.clone()
                     },
@@ -175,18 +265,20 @@ impl Ui<'_, '_> {
                             .border_1()
                             .border_color(rgb(if keep_audio { p.accent } else { p.line }))
                             .bg(rgb(if keep_audio { p.wash } else { p.paper }))
-                            .child(type_size(11.5, if keep_audio { p.accent } else { p.muted }).child(
-                                if keep_audio {
-                                    "✓ 保留下载音频"
-                                } else {
-                                    "转写后删除临时音频"
-                                },
-                            )),
+                            .child(
+                                type_size(11.5, if keep_audio { p.accent } else { p.muted }).child(
+                                    if keep_audio {
+                                        self.t("✓ 保留下载音频", "✓ Keep downloaded audio")
+                                    } else {
+                                        self.t("转写后删除临时音频", "Delete temp audio after")
+                                    },
+                                ),
+                            ),
                         )
                         .when(card.local_ready, |r| {
                             r.child(self.button(
                                 SharedString::from(format!("{id_base}-confirm")),
-                                "授权并开始本地转写",
+                                self.t("授权并开始本地转写", "Approve & Transcribe Locally"),
                                 Act::Command(
                                     "confirm_action",
                                     json!({
@@ -202,53 +294,57 @@ impl Ui<'_, '_> {
                         .when(!card.local_ready, |r| {
                             r.child(self.button(
                                 SharedString::from(format!("{id_base}-setup")),
-                                "配置本地转写",
+                                self.t("配置本地转写", "Configure Transcription"),
                                 Act::Ai(AiAction::Tab(AiTab::Transcription)),
                                 true,
                             ))
                         })
                         .child(self.button(
                             SharedString::from(format!("{id_base}-reject")),
-                            "暂不转写",
+                            self.t("暂不转写", "Decline"),
                             Act::Command("reject_action", json!({"action_id": card.action_id})),
                             false,
                         ))
                         .when(!card.resource_id.is_empty(), |r| {
                             r.child(self.button(
                                 SharedString::from(format!("{id_base}-open")),
-                                "查看视频",
+                                self.t("查看视频", "Open Video"),
                                 Act::Locate(target.clone()),
                                 false,
                             ))
                         })
                         .child(self.button(
                             SharedString::from(format!("{id_base}-settings")),
-                            "转写设置",
+                            self.t("转写设置", "Settings"),
                             Act::Ai(AiAction::Tab(AiTab::Transcription)),
                             false,
                         )),
                 )
             })
-            .when(matches!(card.state.as_str(), "confirmed" | "queued" | "running"), |e| {
-                e.child(
-                    row()
-                        .gap(px(8.))
-                        .child(self.button(
-                            SharedString::from(format!("{id_base}-cancel")),
-                            "取消转写",
-                            Act::Command("cancel_action", json!({"action_id": card.action_id})),
-                            false,
-                        ))
-                        .when(!card.resource_id.is_empty(), |r| {
-                            r.child(self.button(
-                                SharedString::from(format!("{id_base}-view")),
-                                "查看视频",
-                                Act::Locate(target.clone()),
+            .when(
+                matches!(card.state.as_str(), "confirmed" | "queued" | "running"),
+                |e| {
+                    e.child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(self.button(
+                                SharedString::from(format!("{id_base}-cancel")),
+                                self.t("取消转写", "Cancel"),
+                                Act::Command("cancel_action", json!({"action_id": card.action_id})),
                                 false,
                             ))
-                        }),
-                )
-            })
+                            .when(!card.resource_id.is_empty(), |r| {
+                                r.child(self.button(
+                                    SharedString::from(format!("{id_base}-view")),
+                                    self.t("查看视频", "Open Video"),
+                                    Act::Locate(target.clone()),
+                                    false,
+                                ))
+                            }),
+                    )
+                },
+            )
             .when(card.state == "failed", |e| {
                 e.child(
                     row()
@@ -256,7 +352,7 @@ impl Ui<'_, '_> {
                         .flex_wrap()
                         .child(self.button(
                             SharedString::from(format!("{id_base}-retry")),
-                            "重新发起转写",
+                            self.t("重新发起转写", "Retry Transcription"),
                             Act::Command(
                                 "request_transcription",
                                 json!({
@@ -269,55 +365,50 @@ impl Ui<'_, '_> {
                         ))
                         .child(self.button(
                             SharedString::from(format!("{id_base}-txcfg")),
-                            "检查服务",
+                            self.t("检查服务", "Check Service"),
                             Act::Ai(AiAction::Tab(AiTab::Transcription)),
                             false,
                         )),
                 )
             })
             .when(
-                matches!(card.state.as_str(), "completed" | "partial") && !card.resource_id.is_empty(),
+                matches!(card.state.as_str(), "completed" | "partial")
+                    && !card.resource_id.is_empty(),
                 |e| {
-                    e.child(
-                        row().gap(px(8.)).child(self.button(
-                            SharedString::from(format!("{id_base}-read")),
-                            "查看文字稿",
-                            Act::Locate(target),
-                            false,
-                        )),
-                    )
+                    e.child(row().flex_wrap().gap(px(8.)).child(self.button(
+                        SharedString::from(format!("{id_base}-read")),
+                        self.t("查看文字稿", "View Transcript"),
+                        Act::Locate(target),
+                        false,
+                    )))
                 },
             )
     }
+
     fn answer(&self, index: usize, message: &Message) -> Div {
         let p = self.p;
         let mut rendered_blocks: Vec<AnyElement> = Vec::new();
         let mut in_fence = false;
+        let mut fence_lang = String::new();
         let mut fence_buf: Vec<&str> = Vec::new();
+        let mut fence_idx: usize = 0;
         for (line_idx, raw_line) in message.text.lines().enumerate() {
             let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("```") {
+            if let Some(after_ticks) = trimmed.strip_prefix("```") {
                 if in_fence {
                     let code_text = fence_buf.join("\n");
                     fence_buf.clear();
                     in_fence = false;
+                    let copy_id = SharedString::from(format!("copy-code-{index}-{fence_idx}"));
+                    fence_idx += 1;
                     rendered_blocks.push(
-                        div()
-                            .w_full()
-                            .p(px(11.))
-                            .rounded(px(9.))
-                            .bg(rgb(p.soft))
-                            .border_1()
-                            .border_color(rgb(p.line))
-                            .font_family("Menlo")
-                            .text_size(px(12.5))
-                            .line_height(px(20.))
-                            .text_color(rgb(p.ink))
-                            .child(code_text)
+                        self.code_block(copy_id, &fence_lang, code_text)
                             .into_any_element(),
                     );
+                    fence_lang.clear();
                 } else {
                     in_fence = true;
+                    fence_lang = after_ticks.trim().to_owned();
                 }
                 continue;
             }
@@ -382,17 +473,9 @@ impl Ui<'_, '_> {
             );
         }
         if !fence_buf.is_empty() {
+            let copy_id = SharedString::from(format!("copy-code-{index}-{fence_idx}"));
             rendered_blocks.push(
-                div()
-                    .w_full()
-                    .p(px(11.))
-                    .rounded(px(9.))
-                    .bg(rgb(p.soft))
-                    .font_family("Menlo")
-                    .text_size(px(12.5))
-                    .line_height(px(20.))
-                    .text_color(rgb(p.ink))
-                    .child(fence_buf.join("\n"))
+                self.code_block(copy_id, &fence_lang, fence_buf.join("\n"))
                     .into_any_element(),
             );
         }
@@ -404,7 +487,7 @@ impl Ui<'_, '_> {
                 row()
                     .gap(px(8.))
                     .child(glyph("book-open-text", 17., p.muted))
-                    .child(title(14., p.text).child("纸燕"))
+                    .child(title(14., p.text).child(self.t("纸燕", "Siftark")))
                     .when_some(message.model_name.as_ref(), |e, name| {
                         e.child(type_size(12., p.muted).truncate().child(name.clone()))
                     })
@@ -412,7 +495,7 @@ impl Ui<'_, '_> {
                     .child(self.icon(
                         ("copy-answer", index),
                         "copy",
-                        "复制回答",
+                        self.t("复制回答", "Copy answer"),
                         Act::Copy(message.text.clone()),
                     )),
             )
@@ -466,6 +549,7 @@ impl Ui<'_, '_> {
             .when(!message.sources.is_empty(), |e| {
                 e.child(col().mt(px(4.)).gap(px(5.)).children(
                     message.sources.iter().enumerate().map(|(j, source)| {
+                        let excerpt = source.excerpt.replace('\n', " ");
                         let body = row()
                             .gap(px(10.))
                             .w_full()
@@ -502,7 +586,7 @@ impl Ui<'_, '_> {
                                         type_size(12.5, p.muted)
                                             .line_clamp(2)
                                             .text_ellipsis()
-                                            .child(truncate_cjk(&source.excerpt, 64)),
+                                            .child(excerpt),
                                     ),
                             );
                         if let Some(t) = &source.target {
@@ -530,6 +614,7 @@ impl Ui<'_, '_> {
                 ))
             })
     }
+
     pub(super) fn conversation(&self, c: &Chat) -> Div {
         let d = self.d;
         let p = self.p;
@@ -541,14 +626,19 @@ impl Ui<'_, '_> {
             .children(c.messages.iter().enumerate().map(|(i, m)| {
                 if m.role == "user" {
                     row().w_full().justify_end().flex_shrink_0().child(
-                        type_size(15., p.text)
+                        div()
                             .max_w(relative(0.82))
-                            .line_height(px(24.))
                             .rounded(px(17.))
                             .bg(rgb(p.soft))
                             .px(px(17.))
                             .py(px(11.))
-                            .child(m.text.clone()),
+                            .child(
+                                Label::new(m.text.clone())
+                                    .selectable(true)
+                                    .text_size(px(15.))
+                                    .line_height(px(24.))
+                                    .text_color(rgb(p.text)),
+                            ),
                     )
                 } else {
                     self.answer(i, m)
@@ -584,17 +674,20 @@ impl Ui<'_, '_> {
                             })
                             .when(!r.busy() && !c.full, |e| {
                                 let action = match &r.recovery {
-                                    Some(Recovery::Settings) => {
-                                        Some(("AI 与用量", Act::Go(Route::Settings(30))))
-                                    }
-                                    Some(Recovery::Library) => {
-                                        Some(("选择收藏", Act::Go(Route::home())))
-                                    }
-                                    Some(Recovery::Source { target }) => {
-                                        Some(("查看原文", Act::Locate(target.clone())))
-                                    }
+                                    Some(Recovery::Settings) => Some((
+                                        self.t("AI 与用量", "AI & Usage"),
+                                        Act::Go(Route::Settings(30)),
+                                    )),
+                                    Some(Recovery::Library) => Some((
+                                        self.t("选择收藏", "Browse Library"),
+                                        Act::Go(Route::home()),
+                                    )),
+                                    Some(Recovery::Source { target }) => Some((
+                                        self.t("查看原文", "View Source"),
+                                        Act::Locate(target.clone()),
+                                    )),
                                     Some(Recovery::Restart) => Some((
-                                        "新建对话",
+                                        self.t("新建对话", "New Chat"),
                                         Act::Go(Route::Restart {
                                             session: c.id.clone(),
                                             label: c.label.clone(),
@@ -602,7 +695,7 @@ impl Ui<'_, '_> {
                                     )),
                                     None => None,
                                 };
-                                let controls = row().mt(px(7.)).gap(px(8.));
+                                let controls = row().flex_wrap().mt(px(7.)).gap(px(8.));
                                 #[cfg(feature = "ui-test")]
                                 let controls = controls
                                     .on_children_prepainted(crate::ui_test::recovery_bounds);
@@ -614,32 +707,26 @@ impl Ui<'_, '_> {
                                         .when_some(
                                             c.messages.iter().rev().find(|m| m.role == "user"),
                                             |bar, m| {
-                                                bar.child(
-                                                    self.button(
-                                                        "retry-question",
-                                                        if d.composer
-                                                            .read(self.cx)
-                                                            .value()
-                                                            .trim()
-                                                            .is_empty()
-                                                        {
-                                                            "编辑原问题"
-                                                        } else {
-                                                            "复制原问题"
-                                                        },
-                                                        if d.composer
-                                                            .read(self.cx)
-                                                            .value()
-                                                            .trim()
-                                                            .is_empty()
-                                                        {
-                                                            Act::Edit(m.text.clone())
-                                                        } else {
-                                                            Act::Copy(m.text.clone())
-                                                        },
-                                                        false,
-                                                    ),
-                                                )
+                                                let empty = d
+                                                    .composer
+                                                    .read(self.cx)
+                                                    .value()
+                                                    .trim()
+                                                    .is_empty();
+                                                bar.child(self.button(
+                                                    "retry-question",
+                                                    if empty {
+                                                        self.t("编辑原问题", "Edit Prompt")
+                                                    } else {
+                                                        self.t("复制原问题", "Copy Prompt")
+                                                    },
+                                                    if empty {
+                                                        Act::Edit(m.text.clone())
+                                                    } else {
+                                                        Act::Copy(m.text.clone())
+                                                    },
+                                                    false,
+                                                ))
                                             },
                                         ),
                                 )
@@ -654,15 +741,15 @@ impl Ui<'_, '_> {
                         .flex_wrap()
                         .gap(px(12.))
                         .child(
-                            type_size(14., p.muted)
-                                .flex_1()
-                                .min_w_0()
-                                .child("这段对话已达到上限，可沿用相同资料范围继续。"),
+                            type_size(14., p.muted).flex_1().min_w_0().child(self.t(
+                                "这段对话已达到上限，可沿用相同资料范围继续。",
+                                "This chat reached its turn limit. Continue in a new chat with the same scope.",
+                            )),
                         )
                         .child(
                             self.button(
                                 "renew",
-                                "开始新对话",
+                                self.t("开始新对话", "Start New Chat"),
                                 Act::Go(Route::Restart {
                                     session: c.id.clone(),
                                     label: c.label.clone(),
@@ -690,7 +777,10 @@ impl Ui<'_, '_> {
                             14.,
                             p.hint,
                         ))
-                        .child(type_size(12.5, p.muted).child("查看处理记录")),
+                        .child(
+                            type_size(12.5, p.muted)
+                                .child(self.t("查看处理记录", "Show processing steps")),
+                        ),
                 )
             })
             .when(d.steps, |e| {
@@ -702,6 +792,7 @@ impl Ui<'_, '_> {
                 }))
             })
     }
+
     pub(super) fn composer(&self) -> Div {
         let d = self.d;
         let p = self.p;
@@ -723,6 +814,16 @@ impl Ui<'_, '_> {
         let batch = Desk::multiple_links(&d.composer.read(self.cx).value()).is_some();
         let link = d.composer_link(self.cx) || batch;
         let needs_setup = !sample && !d.chat_ready();
+        let stop_tip = self.t("停止回答", "Stop generating");
+        let send_tip = if link {
+            self.t("填写收藏信息   ↵", "Save link   ↵")
+        } else if sample {
+            self.t("搜索   ↵", "Search   ↵")
+        } else if needs_setup {
+            self.t("发送本机状态问题   ↵", "Check local status   ↵")
+        } else {
+            self.t("发送   ↵   换行   ⇧↵", "Send   ↵   Newline   ⇧↵")
+        };
         row()
             .w_full()
             .justify_center()
@@ -750,72 +851,32 @@ impl Ui<'_, '_> {
                     .child(
                         Textarea::new(&d.composer)
                             .aria_label(if sample {
-                                "在体验库中搜索"
+                                self.t("在体验库中搜索", "Search sample vault")
                             } else {
-                                "向纸燕提问"
+                                self.t("向纸燕提问", "Ask Siftark")
                             })
                             .appearance(false)
                             .h(px(if beside { 54. } else { 44. })),
                     )
                     .when(!link && !sample, |e| e.child(self.chat_controls(beside)))
-                    .when(
-                        show_split_scope_toggle(
-                            matches!(d.page, Page::Shelf(_)),
-                            link,
-                            sample,
-                            self.split_mode,
-                            d.active_article().is_some_and(|a| a.capture.is_some()),
-                            d.article_draft_locked(),
-                        ),
-                        |e| {
-                            let locked_article = d.article_draft_locked();
-                            let is_article =
-                                matches!(d.ask_scope(), Some(AskScope::Capture { .. }))
-                                    || locked_article;
-                            e.child(
-                                row()
-                                    .gap(px(6.))
-                                    .child(type_size(11.5, p.hint).child("提问范围"))
-                                    .child(
-                                        press("toggle-ask-scope", Act::ToggleAskScope, self.cx)
-                                            .px(px(7.))
-                                            .py(px(1.5))
-                                            .rounded(px(6.))
-                                            .bg(rgb(if is_article { p.wash } else { p.soft }))
-                                            .hover(move |s| s.bg(rgb(p.hover)))
-                                            .child(
-                                                type_size(
-                                                    11.5,
-                                                    if is_article { p.accent } else { p.ink },
-                                                )
-                                                .child(if is_article {
-                                                    "仅本篇（点击切到列表）"
-                                                } else if d.route.topic().is_some() {
-                                                    "当前专题（点击切到本篇）"
-                                                } else {
-                                                    "全部收藏（点击切到本篇）"
-                                                }),
-                                            ),
-                                    ),
-                            )
-                        },
-                    )
                     .child(
                         row()
                             .w_full()
                             .gap(px(5.))
                             .when(sample || link, |e| {
                                 e.child(type_size(12.5, p.muted).truncate().child(if batch {
-                                    "批量收藏"
+                                    self.t("批量收藏", "Batch collect")
                                 } else if link {
-                                    "收藏链接"
+                                    self.t("收藏链接", "Save link")
                                 } else {
-                                    "搜索体验库"
+                                    self.t("搜索体验库", "Search sample vault")
                                 }))
                             })
                             .when(!sample && !link, |e| e.child(self.model_picker()))
                             .child(fill())
-                            .when(!link && !sample && !beside, |e| e.child(self.destination()))
+                            .when(!link && !sample && !beside && needs_setup, |e| {
+                                e.child(self.destination())
+                            })
                             .map(|e| {
                                 if let Some(r) = running {
                                     if !r.can_stop {
@@ -834,7 +895,7 @@ impl Ui<'_, '_> {
                                         .size(px(32.))
                                         .rounded_full()
                                         .bg(rgb(p.primary))
-                                        .tooltip(|w, cx| Tooltip::new("停止回答").build(w, cx))
+                                        .tooltip(move |w, cx| Tooltip::new(stop_tip).build(w, cx))
                                         .child(
                                             div()
                                                 .size(px(11.))
@@ -842,7 +903,7 @@ impl Ui<'_, '_> {
                                                 .bg(rgb(p.on_primary)),
                                         ),
                                     )
-                                } else {
+                                } else if send {
                                     e.child(
                                         press("send", Act::Submit, self.cx)
                                             .flex()
@@ -851,19 +912,9 @@ impl Ui<'_, '_> {
                                             .flex_shrink_0()
                                             .size(px(32.))
                                             .rounded_full()
-                                            .bg(rgb(if send { p.primary } else { p.hover }))
-                                            .when(!send, |e| e.cursor_default())
+                                            .bg(rgb(p.primary))
                                             .tooltip(move |w, cx| {
-                                                Tooltip::new(if link {
-                                                    "填写收藏信息   ↵"
-                                                } else if sample {
-                                                    "搜索   ↵"
-                                                } else if needs_setup {
-                                                    "发送本机状态问题   ↵"
-                                                } else {
-                                                    "发送   ↵   换行   ⇧↵"
-                                                })
-                                                .build(w, cx)
+                                                Tooltip::new(send_tip).build(w, cx)
                                             })
                                             .child(glyph(
                                                 if link {
@@ -874,13 +925,42 @@ impl Ui<'_, '_> {
                                                     "arrow-up"
                                                 },
                                                 18.,
-                                                if send { p.on_primary } else { p.hint },
+                                                p.on_primary,
+                                            )),
+                                    )
+                                } else {
+                                    e.child(
+                                        div()
+                                            .id("send")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .size(px(32.))
+                                            .rounded_full()
+                                            .bg(rgb(p.hover))
+                                            .cursor_default()
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(send_tip).build(w, cx)
+                                            })
+                                            .child(glyph(
+                                                if link {
+                                                    "bookmark-plus"
+                                                } else if sample {
+                                                    "search"
+                                                } else {
+                                                    "arrow-up"
+                                                },
+                                                18.,
+                                                p.hint,
                                             )),
                                     )
                                 }
                             }),
                     )
-                    .when(beside && !sample && !link, |e| e.child(self.destination())),
+                    .when(beside && !sample && !link && needs_setup, |e| {
+                        e.child(self.destination())
+                    }),
             )
     }
 }
@@ -899,15 +979,20 @@ pub(crate) fn show_split_scope_toggle(
 #[cfg(test)]
 mod tests {
     use super::{Source, Target, cited_targets};
-    #[test]
-    fn chinese_citations_are_byte_ranges_bound_to_the_original_message() {
-        let s = Source {
+
+    fn dummy_source(id: &str) -> Source {
+        Source {
             x_ref: None,
             label: String::new(),
             title: String::new(),
             excerpt: String::new(),
-            target: Some(Target::latest("expected")),
-        };
+            target: Some(Target::latest(id)),
+        }
+    }
+
+    #[test]
+    fn chinese_citations_are_byte_ranges_bound_to_the_original_message() {
+        let s = dummy_source("expected");
         let text = "核对[来源1]，越界[来源2][来源0][来源x]，再次核对[来源1]";
         let targets = cited_targets(text, &[s]);
         assert_eq!(targets.len(), 2);
@@ -915,5 +1000,21 @@ mod tests {
             assert_eq!(&text[range], "[来源1]");
             assert_eq!(target.id, "expected")
         }
+    }
+
+    #[test]
+    fn english_and_mixed_citations_parse_in_sorted_order() {
+        let sources = [dummy_source("first"), dummy_source("second")];
+        let text =
+            "See [Source 2] and [来源1], invalid [Source 0][Source 3][Source x], again [Source 1].";
+        let targets = cited_targets(text, &sources);
+        assert_eq!(targets.len(), 3);
+        assert_eq!(&text[targets[0].0.clone()], "[Source 2]");
+        assert_eq!(targets[0].1.id, "second");
+        assert_eq!(&text[targets[1].0.clone()], "[来源1]");
+        assert_eq!(targets[1].1.id, "first");
+        assert_eq!(&text[targets[2].0.clone()], "[Source 1]");
+        assert_eq!(targets[2].1.id, "first");
+        assert!(targets.windows(2).all(|w| w[0].0.end <= w[1].0.start));
     }
 }
