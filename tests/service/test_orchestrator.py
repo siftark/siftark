@@ -459,7 +459,7 @@ def test_read_span_missing_returns_none(service):
 
 def test_next_action_text_distinguishes_failure_kinds():
     assert next_action_text(JobState.NEEDS_LOGIN) == (
-        "需要登录态：该内容在登录墙后，等待用户用 ego-browser 路线或提供授权"
+        "需要登录态：该内容在登录墙后，请通过浏览器剪藏或本地文件导入"
     )
     assert next_action_text("needs_client").startswith("需要客户端/渲染环境")
     assert next_action_text(JobState.UNAVAILABLE, "upstream_gone") == (

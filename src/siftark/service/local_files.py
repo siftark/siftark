@@ -61,11 +61,11 @@ class LocalFiles:
         note: str | None = None,
         display_name: str | None = None,
     ) -> CaptureUrlResult:
-        """人工路线产物导入（P2-G2）：直抓失败后用户经 ego-browser 等方式
+        """人工路线产物导入（P2-G2）：直抓失败后用户经浏览器剪藏或本地保存等方式
         取得的 HTML/Markdown 文件，以同一资料包格式入库。
 
         - 身份来自 ``url``（资源已存在则复用，不建重复资源——G1-1 语义）；
-        - provenance 诚实标注 ``adapter='ego_browser'`` + ``method='manual_import'``；
+        - provenance 诚实标注 ``adapter='browser_clipper'`` + ``method='manual_import'``；
         - 文件不合法（缺失/空/超限/格式）→ :class:`ImportFileError`（不建 job，
           没有任务可言）；HTML 走 readability 结构提取，失败如实落 partial。
         """
@@ -178,7 +178,7 @@ class LocalFiles:
                     "captured_at": captured_at,
                     "published_at": None,
                     "provenance": {
-                        "adapter": "ego_browser",
+                        "adapter": "browser_clipper",
                         "adapter_revision": "manual",
                         "method": "manual_import",
                     },
@@ -246,7 +246,7 @@ class LocalFiles:
                                 identity.resolved_page_url,
                                 captured_at,
                                 "authenticated",
-                                "ego_browser",
+                                "browser_clipper",
                                 "manual",
                                 manifest["coverage"]["mode"],
                                 1 if manifest["coverage"]["complete"] else 0,

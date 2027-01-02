@@ -24,7 +24,7 @@ def next_action_text(
     if s is JobState.COMPLETED:
         return "已入库，可 search/read"
     if s is JobState.NEEDS_LOGIN:
-        return "需要登录态：该内容在登录墙后，等待用户用 ego-browser 路线或提供授权"
+        return "需要登录态：该内容在登录墙后，请通过浏览器剪藏或本地文件导入"
     if s is JobState.NEEDS_CLIENT:
         text = "需要客户端/渲染环境（或该平台适配器未就绪）"
         if platform_hint:

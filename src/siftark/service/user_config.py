@@ -1,11 +1,13 @@
-"""User-level local configuration (``~/Library/Application Support/Siftark/config.json``).
+"""User-level local configuration (OS-aware config.json).
 
-Stdlib-only so every layer can resolve neutral defaults and user overrides
-without importing service orchestration or GUI modules.
+Stdlib-only (plus ``siftark.paths`` and ``siftark.i18n``, both stdlib-only) so
+every layer can resolve neutral defaults and user overrides without importing
+service orchestration or GUI modules.
 
 Resolution priority for ``library_root``:
   explicit argument > ``SIFTARK_LIBRARY_ROOT`` > ``CLIP_LIBRARY_ROOT`` (legacy)
-  > ``config.json["library_root"]`` > ``~/Documents/Siftark Library``
+  > ``config.json["library_root"]`` > OS default (``~/Documents/Siftark Library``
+  on macOS, ``${XDG_DATA_HOME:-~/.local/share}/siftark/library`` on Linux).
 """
 
 from __future__ import annotations
@@ -20,6 +22,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from siftark.i18n import DEFAULT_LOCALE, UiLocale, normalize_locale
+from siftark.paths import (
+    MACOS_APP_SUPPORT_DIR,
+    MACOS_BACKUP_ROOT,
+    MACOS_CONFIG_PATH,
+    MACOS_LIBRARY_ROOT,
+    MACOS_SECRETS_DIR,
+    default_backup_root,
+    default_config_path,
+    default_library_root,
+    default_secrets_dir,
+)
+
 __all__ = [
     "APP_SUPPORT_DIR",
     "BACKUP_ROOT_ENV",
@@ -30,9 +45,11 @@ __all__ = [
     "DEFAULT_EXTENSION_ID",
     "DEFAULT_LIBRARY_ROOT",
     "DEFAULT_SECRETS_DIR",
+    "DEFAULT_UI_LANGUAGE",
     "EXTENSION_ID_ENV",
     "SECRETS_DIR_ENV",
     "SIFTARK_LIBRARY_ROOT_ENV",
+    "UI_LANGUAGE_ENV",
     "UserConfig",
     "config_file_path",
     "is_valid_extension_id",
@@ -41,12 +58,13 @@ __all__ = [
     "save_user_config",
 ]
 
-APP_SUPPORT_DIR = Path("~/Library/Application Support/Siftark")
-DEFAULT_CONFIG_PATH = APP_SUPPORT_DIR / "config.json"
-DEFAULT_LIBRARY_ROOT = Path("~/Documents/Siftark Library")
-DEFAULT_BACKUP_ROOT = Path("~/Documents/Siftark Backups")
-DEFAULT_SECRETS_DIR = APP_SUPPORT_DIR / "secrets"
+APP_SUPPORT_DIR = MACOS_APP_SUPPORT_DIR
+DEFAULT_CONFIG_PATH = MACOS_CONFIG_PATH
+DEFAULT_LIBRARY_ROOT = MACOS_LIBRARY_ROOT
+DEFAULT_BACKUP_ROOT = MACOS_BACKUP_ROOT
+DEFAULT_SECRETS_DIR = MACOS_SECRETS_DIR
 DEFAULT_EXTENSION_ID = "lelolfnjjhaojeebbomcagliehhmninm"
+DEFAULT_UI_LANGUAGE: UiLocale = DEFAULT_LOCALE
 
 CONFIG_PATH_ENV = "SIFTARK_CONFIG_PATH"
 SIFTARK_LIBRARY_ROOT_ENV = "SIFTARK_LIBRARY_ROOT"
@@ -54,6 +72,7 @@ CLIP_LIBRARY_ROOT_ENV = "CLIP_LIBRARY_ROOT"
 BACKUP_ROOT_ENV = "SIFTARK_BACKUP_ROOT"
 SECRETS_DIR_ENV = "SIFTARK_SECRETS_DIR"
 EXTENSION_ID_ENV = "SIFTARK_EXTENSION_ID"
+UI_LANGUAGE_ENV = "SIFTARK_UI_LANGUAGE"
 
 _EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
 _MAX_CONFIG_BYTES = 262_144
@@ -69,7 +88,7 @@ def config_file_path(path: str | Path | None = None) -> Path:
     env_path = os.environ.get(CONFIG_PATH_ENV, "").strip()
     if env_path:
         return Path(env_path).expanduser()
-    return DEFAULT_CONFIG_PATH.expanduser()
+    return default_config_path()
 
 
 def _load_existing_for_save(cfg_path: Path) -> dict[str, Any]:
@@ -135,28 +154,26 @@ class UserConfig:
     secrets_dir: Path
     extension_id: str
     config_path: Path
+    ui_language: UiLocale = DEFAULT_LOCALE
 
 
 def load_user_config(path: str | Path | None = None) -> UserConfig:
-    """Resolve user config with env overrides > config.json > neutral OSS defaults."""
+    """Resolve user config with env overrides > config.json > neutral OS-aware defaults."""
     cfg_path = config_file_path(path)
     raw = load_raw_config(cfg_path)
 
-    lib_raw = (
+    lib_override = (
         _clean_path_str(os.environ.get(SIFTARK_LIBRARY_ROOT_ENV))
         or _clean_path_str(os.environ.get(CLIP_LIBRARY_ROOT_ENV))
         or _clean_path_str(raw.get("library_root"))
-        or str(DEFAULT_LIBRARY_ROOT)
     )
-    backup_raw = (
+    backup_override = (
         _clean_path_str(os.environ.get(BACKUP_ROOT_ENV))
         or _clean_path_str(raw.get("backup_root"))
-        or str(DEFAULT_BACKUP_ROOT)
     )
-    secrets_raw = (
+    secrets_override = (
         _clean_path_str(os.environ.get(SECRETS_DIR_ENV))
         or _clean_path_str(raw.get("secrets_dir"))
-        or str(DEFAULT_SECRETS_DIR)
     )
     env_ext = _clean_path_str(os.environ.get(EXTENSION_ID_ENV))
     cfg_ext = _clean_path_str(raw.get("extension_id"))
@@ -167,12 +184,25 @@ def load_user_config(path: str | Path | None = None) -> UserConfig:
     else:
         extension_id = DEFAULT_EXTENSION_ID
 
+    raw_lang = (
+        _clean_path_str(os.environ.get(UI_LANGUAGE_ENV))
+        or _clean_path_str(raw.get("ui_language"))
+    )
+    ui_language = normalize_locale(raw_lang)
+
     return UserConfig(
-        library_root=Path(lib_raw).expanduser(),
-        backup_root=Path(backup_raw).expanduser(),
-        secrets_dir=Path(secrets_raw).expanduser(),
+        library_root=(
+            Path(lib_override).expanduser() if lib_override else default_library_root()
+        ),
+        backup_root=(
+            Path(backup_override).expanduser() if backup_override else default_backup_root()
+        ),
+        secrets_dir=(
+            Path(secrets_override).expanduser() if secrets_override else default_secrets_dir()
+        ),
         extension_id=extension_id,
         config_path=cfg_path,
+        ui_language=ui_language,
     )
 
 
@@ -183,6 +213,8 @@ def save_user_config(updates: Mapping[str, Any], path: str | Path | None = None)
     for key, value in updates.items():
         if value is None:
             existing.pop(key, None)
+        elif key == "ui_language":
+            existing[key] = normalize_locale(str(value))
         else:
             existing[key] = value
     cfg_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

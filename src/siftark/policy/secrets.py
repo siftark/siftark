@@ -18,6 +18,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
+from siftark.paths import (
+    MACOS_SECRETS_DIR,
+)
+from siftark.paths import (
+    default_config_path as _paths_default_config_path,
+)
+from siftark.paths import (
+    default_secrets_dir as _paths_default_secrets_dir,
+)
+
 __all__ = [
     "ALLOWED_ENV_SECRETS",
     "DEFAULT_SECRETS_DIR",
@@ -32,8 +42,7 @@ __all__ = [
     "write_secret",
 ]
 
-DEFAULT_SECRETS_DIR = Path("~/Library/Application Support/Siftark/secrets")
-_DEFAULT_CONFIG_PATH = Path("~/Library/Application Support/Siftark/config.json")
+DEFAULT_SECRETS_DIR = MACOS_SECRETS_DIR
 KEYCHAIN_SERVICE = "app.siftark.desktop"
 
 ALLOWED_ENV_SECRETS: frozenset[str] = frozenset(
@@ -143,12 +152,12 @@ class MacOSKeychainBackend:
 
 
 def default_secrets_dir() -> Path:
-    """Resolve active secrets directory: SIFTARK_SECRETS_DIR > config.json > app-private default."""
+    """Resolve active secrets directory: SIFTARK_SECRETS_DIR > config.json > OS default."""
     env_dir = os.environ.get("SIFTARK_SECRETS_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
     cfg_env = os.environ.get("SIFTARK_CONFIG_PATH", "").strip()
-    cfg_path = Path(cfg_env).expanduser() if cfg_env else _DEFAULT_CONFIG_PATH.expanduser()
+    cfg_path = Path(cfg_env).expanduser() if cfg_env else _paths_default_config_path()
     try:
         if not cfg_path.is_symlink() and not cfg_path.parent.is_symlink() and cfg_path.is_file():
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -158,7 +167,7 @@ def default_secrets_dir() -> Path:
                     return Path(configured.strip()).expanduser()
     except (OSError, ValueError):
         pass
-    return DEFAULT_SECRETS_DIR.expanduser()
+    return _paths_default_secrets_dir()
 
 
 def resolve_env_secret(names: Sequence[str] | str) -> str | None:

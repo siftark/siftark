@@ -113,7 +113,12 @@ def classify_asr_endpoint(endpoint: str) -> Literal["local", "remote", "invalid"
         return "invalid"
     if parts.username is not None or parts.password is not None:
         return "invalid"
-    host = parts.hostname.lower().rstrip(".")
+    raw_host = parts.hostname.lower()
+    if raw_host.endswith(".."):
+        return "invalid"
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not host:
+        return "invalid"
     if host == "localhost":
         return "local"
     try:
@@ -131,7 +136,12 @@ def endpoint_fingerprint(endpoint: str) -> str:
     except (AttributeError, ValueError):
         return hashlib.sha256(str(endpoint).encode("utf-8")).hexdigest()
     scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower().rstrip(".")
+    raw_host = (parts.hostname or "").lower()
+    host = (
+        raw_host[:-1]
+        if raw_host.endswith(".") and not raw_host.endswith("..")
+        else raw_host
+    )
     host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
     if port is None:
         port = 443 if scheme == "https" else 80 if scheme == "http" else None

@@ -5,9 +5,9 @@
 - **CLI headless Chrome**（``--headless=new --dump-dom``）：snapshot/render.py
   同款浏览器，可拿渲染后 DOM——默认渲染器，见 :class:`ChromeCliRenderer`；
 - **playwright/selenium**：项目 venv 未安装；不新增重型依赖（任务卡约束）；
-- **ego-browser**：用户登录态浏览器（P08.2 引导登录用），**不用于受限
+- **用户登录态浏览器 / 浏览器剪藏扩展**：仅供用户主动剪藏或登录引导，**不用于受限
   采集会话**——铁律「与用户登录浏览器分开、不导入用户 cookie」；需登录
-  页面如实 needs_login 并指向既有授权入口。
+  页面如实 needs_login 并指向既有授权或手动导入入口。
 
 CLI 渲染器的诚实边界（结果里逐项声明，不虚报）：
 

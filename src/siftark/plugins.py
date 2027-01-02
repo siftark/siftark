@@ -25,27 +25,79 @@ from typing import Any
 
 __all__ = [
     "ENTRY_POINT_GROUP",
+    "PLUGIN_API_VERSION",
     "BrowserClientSpec",
+    "CollectorHook",
     "EmbedRule",
+    "EntitlementProvider",
+    "HealthCheck",
+    "LicenseContext",
+    "LocalizedText",
     "PlatformPlugin",
     "Plugin",
     "SearchProvider",
     "SourcePalette",
+    "SyncProvider",
     "VaultProvider",
+    "WorkbenchAction",
+    "get_entitlement_provider",
+    "get_license_context",
     "get_platform_plugin",
     "get_plugins",
+    "get_sync_provider",
     "get_vault_provider",
     "iter_browser_clients",
+    "iter_collector_hooks",
+    "iter_health_checks",
     "iter_platform_plugins",
     "iter_search_providers",
+    "iter_workbench_actions",
     "load_plugins",
     "register_plugin",
     "reset_plugins",
 ]
 
 ENTRY_POINT_GROUP = "siftark.plugins"
+PLUGIN_API_VERSION = 2
+
+LocalizedText = Mapping[str, str]
 
 log = logging.getLogger(__name__)
+
+
+def _is_en_locale(locale: str | None) -> bool:
+    if not isinstance(locale, str) or not locale.strip():
+        return False
+    tag = locale.strip().replace("_", "-").split(".", 1)[0].split("@", 1)[0].lower()
+    return tag in ("en", "english") or tag.startswith("en-")
+
+
+def _resolve_localized_text(
+    labels: LocalizedText | None,
+    default: str,
+    *,
+    en_fallback: str | None = None,
+    locale: str = "zh-CN",
+) -> str:
+    want_en = _is_en_locale(locale)
+    target = "en-US" if want_en else "zh-CN"
+    prefix = "en" if want_en else "zh"
+    if labels:
+        exact = labels.get(target)
+        if isinstance(exact, str) and exact.strip():
+            return exact
+        short = labels.get(prefix)
+        if isinstance(short, str) and short.strip():
+            return short
+        for key, value in labels.items():
+            if not isinstance(key, str) or not isinstance(value, str) or not value.strip():
+                continue
+            tag = key.strip().replace("_", "-").split(".", 1)[0].split("@", 1)[0].lower()
+            if tag == prefix or tag.startswith(f"{prefix}-"):
+                return value
+    if want_en and isinstance(en_fallback, str) and en_fallback.strip():
+        return en_fallback
+    return default
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,17 +149,39 @@ class PlatformPlugin:
     ensure_asr_media: Callable[..., Any] | None = None
     ensure_vision_media: Callable[..., Any] | None = None
     build_playback: Callable[..., Any] | None = None
+    label_en: str | None = None
+    description: str | None = None
+    description_en: str | None = None
+    labels: LocalizedText = field(default_factory=dict)
+
+    def localized_label(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(
+            self.labels,
+            self.label,
+            en_fallback=self.label_en,
+            locale=locale,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class BrowserClientSpec:
-    """Native Messaging browser client specification (macOS Application Support)."""
+    """Native Messaging browser client specification."""
 
     id: str
     display_name: str
     app_support_relpath: str
     launcher_name: str = "host"
     preferred: bool = False
+    display_name_en: str | None = None
+    labels: LocalizedText = field(default_factory=dict)
+
+    def localized_display_name(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(
+            self.labels,
+            self.display_name,
+            en_fallback=self.display_name_en,
+            locale=locale,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +199,16 @@ class VaultProvider:
     register_mcp: Callable[..., None] | None = None
     register_agent_tools: Callable[..., None] | None = None
     register_cli: Callable[..., None] | None = None
+    display_name_en: str | None = None
+    labels: LocalizedText = field(default_factory=dict)
+
+    def localized_display_name(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(
+            self.labels,
+            self.display_name,
+            en_fallback=self.display_name_en,
+            locale=locale,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +219,103 @@ class SearchProvider:
     display_name: str
     search: Callable[..., Sequence[dict[str, Any]]]
     is_configured: Callable[[], bool] | None = None
+    display_name_en: str | None = None
+    labels: LocalizedText = field(default_factory=dict)
+
+    def localized_display_name(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(
+            self.labels,
+            self.display_name,
+            en_fallback=self.display_name_en,
+            locale=locale,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SyncProvider:
+    """Optional plugin-supplied library synchronization provider."""
+
+    id: str
+    display_name: str
+    is_configured: Callable[[], bool]
+    status: Callable[..., dict[str, Any]]
+    labels: LocalizedText = field(default_factory=dict)
+    display_name_en: str | None = None
+    sync_now: Callable[..., dict[str, Any]] | None = None
+    configure: Callable[..., dict[str, Any]] | None = None
+    register_cli: Callable[..., None] | None = None
+    register_mcp: Callable[..., None] | None = None
+
+    def localized_display_name(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(
+            self.labels,
+            self.display_name,
+            en_fallback=self.display_name_en,
+            locale=locale,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LicenseContext:
+    """Edition/entitlement context (OSS core always defaults to community/oss)."""
+
+    tier: str = "oss"
+    edition: str = "community"
+    capabilities: frozenset[str] = frozenset()
+    seats: int | None = None
+    expires_at: str | None = None
+    verified_offline: bool = True
+    badge_labels: LocalizedText = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class EntitlementProvider:
+    """Optional plugin-supplied offline/commercial entitlement resolver."""
+
+    id: str
+    display_name: str
+    resolve: Callable[[], LicenseContext]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkbenchAction:
+    """Declarative desktop workbench action registered by a plugin."""
+
+    id: str
+    bridge_op: str
+    placement: str
+    label: str
+    labels: LocalizedText = field(default_factory=dict)
+    icon_key: str | None = None
+    readonly: bool = False
+    requires_confirmation: bool = False
+    platforms: frozenset[str] = frozenset()
+
+    def localized_label(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(self.labels, self.label, locale=locale)
+
+
+@dataclass(frozen=True, slots=True)
+class CollectorHook:
+    """Optional plugin lifecycle hook for capture/ingest stages."""
+
+    id: str
+    stage: str
+    handler: Callable[..., Any]
+    platforms: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class HealthCheck:
+    """Read-only diagnostic check surfaced by ``siftark doctor``."""
+
+    id: str
+    label: str
+    check: Callable[..., dict[str, Any]]
+    labels: LocalizedText = field(default_factory=dict)
+
+    def localized_label(self, locale: str = "zh-CN") -> str:
+        return _resolve_localized_text(self.labels, self.label, locale=locale)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +333,18 @@ class Plugin:
     packaged_cli_commands: frozenset[str] = frozenset()
     bridge_commands: Mapping[str, Callable[..., Any]] = field(default_factory=dict)
     pending_dirs: tuple[str, ...] = ()
+    api_version: int = 1
+    min_core_version: str | None = None
+    labels: LocalizedText = field(default_factory=dict)
+    readonly_bridge_commands: frozenset[str] = frozenset()
+    sync_provider: SyncProvider | None = None
+    entitlement_provider: EntitlementProvider | None = None
+    workbench_actions: tuple[WorkbenchAction, ...] = ()
+    collector_hooks: tuple[CollectorHook, ...] = ()
+    health_checks: tuple[HealthCheck, ...] = ()
 
+
+_DEFAULT_LICENSE = LicenseContext(tier="oss", edition="community")
 
 _lock = threading.RLock()
 _discovered: tuple[Plugin, ...] | None = None
@@ -182,7 +374,10 @@ def _discover_entry_points() -> tuple[Plugin, ...]:
 def _warn_plugin_conflicts(plugins: Sequence[Plugin]) -> None:
     seen_platforms: dict[str, str] = {}
     seen_browsers: dict[str, str] = {}
+    seen_actions: dict[str, str] = {}
     vault_owners: list[str] = []
+    sync_owners: list[str] = []
+    entitlement_owners: list[str] = []
     for plugin in plugins:
         for plat in plugin.platforms:
             prev = seen_platforms.get(plat.id)
@@ -206,12 +401,38 @@ def _warn_plugin_conflicts(plugins: Sequence[Plugin]) -> None:
                 )
             else:
                 seen_browsers[browser.id] = plugin.name
+        for action in plugin.workbench_actions:
+            prev = seen_actions.get(action.id)
+            if prev is not None:
+                log.warning(
+                    "Duplicate Siftark workbench action id %r from %r "
+                    "(previously registered by %r)",
+                    action.id,
+                    plugin.name,
+                    prev,
+                )
+            else:
+                seen_actions[action.id] = plugin.name
         if plugin.vault_provider is not None:
             vault_owners.append(f"{plugin.name}:{plugin.vault_provider.id}")
+        if plugin.sync_provider is not None:
+            sync_owners.append(f"{plugin.name}:{plugin.sync_provider.id}")
+        if plugin.entitlement_provider is not None:
+            entitlement_owners.append(f"{plugin.name}:{plugin.entitlement_provider.id}")
     if len(vault_owners) > 1:
         log.warning(
             "Multiple Siftark VaultProviders registered (%s); only the first will be active",
             ", ".join(vault_owners),
+        )
+    if len(sync_owners) > 1:
+        log.warning(
+            "Multiple Siftark SyncProviders registered (%s); only the first will be active",
+            ", ".join(sync_owners),
+        )
+    if len(entitlement_owners) > 1:
+        log.warning(
+            "Multiple Siftark EntitlementProviders registered (%s); only the first will be active",
+            ", ".join(entitlement_owners),
         )
 
 
@@ -271,3 +492,55 @@ def get_vault_provider() -> VaultProvider | None:
 
 def iter_search_providers() -> tuple[SearchProvider, ...]:
     return tuple(s for plugin in get_plugins() for s in plugin.search_providers)
+
+
+def get_sync_provider() -> SyncProvider | None:
+    for plugin in get_plugins():
+        if plugin.sync_provider is not None:
+            return plugin.sync_provider
+    return None
+
+
+def get_entitlement_provider() -> EntitlementProvider | None:
+    for plugin in get_plugins():
+        if plugin.entitlement_provider is not None:
+            return plugin.entitlement_provider
+    return None
+
+
+def get_license_context() -> LicenseContext:
+    provider = get_entitlement_provider()
+    if provider is None:
+        return _DEFAULT_LICENSE
+    try:
+        resolved = provider.resolve()
+    except Exception:
+        log.warning(
+            "EntitlementProvider %r failed; falling back to OSS license context",
+            provider.id,
+            exc_info=True,
+        )
+        return _DEFAULT_LICENSE
+    if not isinstance(resolved, LicenseContext):
+        log.warning(
+            "EntitlementProvider %r returned %s instead of LicenseContext; falling back to OSS",
+            provider.id,
+            type(resolved).__name__,
+        )
+        return _DEFAULT_LICENSE
+    return resolved
+
+
+def iter_workbench_actions() -> tuple[WorkbenchAction, ...]:
+    return tuple(a for plugin in get_plugins() for a in plugin.workbench_actions)
+
+
+def iter_collector_hooks(stage: str | None = None) -> tuple[CollectorHook, ...]:
+    hooks = tuple(h for plugin in get_plugins() for h in plugin.collector_hooks)
+    if stage is None:
+        return hooks
+    return tuple(h for h in hooks if h.stage == stage)
+
+
+def iter_health_checks() -> tuple[HealthCheck, ...]:
+    return tuple(c for plugin in get_plugins() for c in plugin.health_checks)
