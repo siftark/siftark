@@ -158,10 +158,14 @@ def test_precise_keyword_first_vector_supplements(corpus) -> None:
     ts_doc = conn.execute(
         "SELECT doc_id FROM documents WHERE text LIKE '%第二部分讲 Caddy%'"
     ).fetchone()["doc_id"]
-    # 查询向量只近 B（ts 的 Caddy 部署段）——即使向量偏好 B，A 仍第一
+    # 查询向量只近 B（ts 的 Caddy 部署段）；A 距查询较远但仍在语义阈值内
+    art_text = conn.execute(
+        "SELECT text FROM documents WHERE doc_id = ?", (art_doc,)
+    ).fetchone()["text"]
     provider = ScriptedProvider({
         "v2.11.3": _U,
         "[00:05:40] 第二部分讲 Caddy 的部署（Node X1 服务器）。": _U,
+        art_text: _vec(0.6, 0.8),
     })
     index_all(conn, provider)
 
@@ -193,7 +197,7 @@ def test_full_scope_candidates_are_read_once_without_changing_results(corpus, mo
     index_all(conn, provider)
     expected = hybrid.search_hybrid(
         conn, "没有关键词的查询", embedder=provider, scope=SearchScope(),
-        total_limit=hybrid.MAX_SCOPED_VEC_K,
+        total_limit=hybrid.DEFAULT_VEC_TOP_K,
     )
     calls = []
     query_vec_in_memory = hybrid.query_vec_in_memory
@@ -207,7 +211,7 @@ def test_full_scope_candidates_are_read_once_without_changing_results(corpus, mo
         conn, "没有关键词的查询", embedder=provider, scope=SearchScope(), total_limit=None,
     )
     assert actual == expected
-    assert calls == [hybrid.MAX_SCOPED_VEC_K]
+    assert calls == [hybrid.DEFAULT_VEC_TOP_K]
 
 # ---------------------------------------------------------------------------
 # semantic 档：RRF 数学断言（k=60，rank 0 基）
@@ -249,8 +253,8 @@ def test_semantic_rrf_math(tmp_path: Path) -> None:
         conn.close()
 
 
-def test_semantic_metadata_still_bottom(tmp_path: Path) -> None:
-    """semantic 档 metadata 通道仍垫底（不参与 RRF，final_score 0.0 附尾）。"""
+def test_semantic_metadata_integrated_into_rrf_with_priority_boost(tmp_path: Path) -> None:
+    """semantic 档 metadata 标题命中参与 RRF 并获得正向优先加权，不再以 0.0 垫底。"""
     conn = init_db(tmp_path / "catalog.sqlite")
     try:
         _seed_docs(conn, "resMTA0000001", ["正文关键词命中段落"], title="甲文")
@@ -262,11 +266,12 @@ def test_semantic_metadata_still_bottom(tmp_path: Path) -> None:
         conn.commit()
         outcome = search_hybrid(conn, "关键词", embedder=FakeEmbeddingProvider(dim=DIM))
         assert outcome.mode == "hybrid_semantic(mixed)"
-        assert outcome.hits[-1].channel == "metadata"
-        assert outcome.hits[-1].doc_id is None
-        assert outcome.hits[-1].final_score == 0.0
-        assert outcome.hits[-1].channels == ("metadata",)
-        assert outcome.hits[0].doc_id is not None  # 正文命中在前
+        meta_hit = next(h for h in outcome.hits if h.channel == "metadata")
+        assert meta_hit.doc_id is None
+        assert meta_hit.final_score > 0.0
+        assert meta_hit.channels == ("metadata",)
+        # 标题匹配获得正向加权，排在单通道正文命中之前
+        assert outcome.hits[0].resource_id == "resMTA0000002"
     finally:
         conn.close()
 
@@ -365,7 +370,13 @@ def test_limits_carried_after_fusion(tmp_path: Path) -> None:
             [f"雪鸮出没第 {i} 次观测记录" for i in range(1, 7)],
             title="限额样本",
         )
-        provider = ScriptedProvider({"雪鸮": _U})
+        provider = ScriptedProvider(
+            {
+                "雪鸮": _U,
+                "限额样本": _vec(0.9, 0.436),
+                **{f"雪鸮出没第 {i} 次观测记录": _vec(0.95, 0.312) for i in range(1, 7)},
+            }
+        )
         index_all(conn, provider)
         outcome = search_hybrid(conn, "雪鸮", embedder=provider)
         assert outcome.mode == "hybrid_semantic(like)"

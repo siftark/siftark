@@ -13,7 +13,7 @@ from siftark.agent.routing import BoundChat, ChoiceError
 from siftark.jobs import new_ulid
 from siftark.policy import PolicyEngine, permission_scope
 from siftark.search.scope import SearchScope
-from siftark.summarize.llm import DeepSeekLlmProvider
+from siftark.summarize.llm import DeepSeekLlmProvider, provider_is_local_loopback
 
 
 def _owner_alive(owner: str) -> bool:
@@ -286,10 +286,14 @@ class AgentManager:
                     )
                 )
                 self.service.bind_llm_usage(provider, purpose="chat", run_id=run_id)
+                is_local_llm = provider_is_local_loopback(provider, run_policy)
 
                 def cost_recorder(count: int) -> None:
                     check_access()
-                    if not self.service.policy.permissions_default.cloud_processing:
+                    if (
+                        not is_local_llm
+                        and not self.service.policy.permissions_default.cloud_processing
+                    ):
                         from siftark.agent.model import AgentModelError
 
                         raise AgentModelError(
@@ -337,6 +341,9 @@ class AgentManager:
                         ),
                         web_research=bool(record["web_research"]),
                         model=self.model,
+                        embedder=getattr(self.service, "embedder", None),
+                        session_id=record["session_id"],
+                        run_id=run_id,
                         on_progress=lambda event: store.progress(conn, run_id, event),
                         cancel_event=cancel_event,
                         cost_recorder=cost_recorder,

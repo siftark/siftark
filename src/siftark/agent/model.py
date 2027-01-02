@@ -25,7 +25,7 @@ from pydantic_ai.usage import RequestUsage
 
 from siftark.policy import PermissionDenied
 from siftark.policy.chat import valid_model_id
-from siftark.summarize.llm import DeepSeekLlmProvider, LlmError
+from siftark.summarize.llm import DeepSeekLlmProvider, LlmError, strip_thinking_tags
 
 
 class AgentModelError(RuntimeError):
@@ -109,6 +109,8 @@ def _response(doc: dict, model_name: str, *, replay: bool = False) -> ModelRespo
         content = message.get("content")
         if content is not None and not isinstance(content, str):
             raise ValueError
+        if isinstance(content, str):
+            content = strip_thinking_tags(content)
         parts = [TextPart(content)] if content else []
         # SDK messages live only for this run. Never add reasoning to conversation
         # history, the evidence reviewer, usage or progress.

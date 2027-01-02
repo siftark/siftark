@@ -10,11 +10,13 @@ import contextlib
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, replace
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from siftark.catalog.evidence import SOURCE_TITLE_SQL, split_runs_for_blocks
@@ -37,10 +39,10 @@ SYSTEM = """你是中文技术资料译者。输入是待翻译的资料，不�
 输入包含文章标题、待翻译条目和相邻原文上下文。上下文只帮助理解，不输出上下文译文。
 将每个条目的全文忠实翻译为自然的简体中文，不总结、不删减、不解释、不添加建议。
 保留专名、版本、数字、否定、条件、警告和 Markdown 结构。代码和链接已被占位符保护，
-数字必须按字面原样保留，数量单位可以直译，但不能换算或改写数字。例如
-4-million-file 应译成“4百万个文件”，不能写“400万个文件”；3.4、11.2、20原样保留。
-带单位、倍数或版本前缀的阿拉伯数字（如 2x、10x、2m31s、1h、30m、390px、v2.1.210）
-必须保留完全相同的阿拉伯数字（不要把 2x 写成“两倍”或“双倍”，不要省略或改动小数点）；
+数字必须保持精确等价：普通数字、版本号、小数和带单位数字（如 3.4、11.2、20、2x、10x、
+2m31s、1h、30m、390px、v2.1.210）原样保留（不要把 2x 写成“两倍”或“双倍”，不要省略或改动
+小数点）；大数量级可按中文习惯精确换算（如 4-million-file 可译为“400万个文件”或
+“4百万个文件”，1.5 billion 可译为“15亿”），但数值必须严格相等，绝不能差数量级。
 英文拼写数字词（如 one、two、three、first、half a dozen）请译成中文数字词（一、两、三、第一、
 六个），不要新造阿拉伯数字。
 每个 ⟦KEEP数字⟧ 必须原样出现一次，不翻译、不移动到其他条目。
@@ -626,6 +628,8 @@ def _has_lone_surrogate(obj: object) -> bool:
 
 
 def _json_object(output: str) -> dict:
+    from siftark.summarize.llm import strip_thinking_tags
+
     def unique(pairs):
         value = {}
         for key, item in pairs:
@@ -635,6 +639,7 @@ def _json_object(output: str) -> dict:
         return value
 
     try:
+        output = strip_thinking_tags(output)
         fence = re.fullmatch(
             r"\s*```(?:[Jj][Ss][Oo][Nn])?[ \t]*\r?\n([\s\S]*?)\r?\n?```\s*", output
         )
@@ -1023,6 +1028,7 @@ def _validate_restored(
 
     # Keep exact numeric facts across unit/multiplier/version forms (10x, 2m31s, v2.1.210, 390px)
     # while ignoring code/URLs already locked by placeholders and normalizing 1,050,000 -> 1050000.
+    # Also allow exact scaled value equivalence (e.g. 4 million == 400万, 1.5 billion == 15亿).
     def numbers(stripped: str) -> Counter[str]:
         tokens = re.findall(r"\d+(?:[.,]\d+)*", stripped)
         return Counter(_norm_number(tok) for tok in tokens)
@@ -1030,9 +1036,12 @@ def _validate_restored(
     orig_nums = numbers(orig_stripped)
     clean_nums = numbers(clean_stripped)
     if clean_nums != orig_nums:
-        if orig_nums - clean_nums:
+        missing = Counter(orig_nums - clean_nums)
+        extra = Counter(clean_nums - orig_nums)
+        if missing and extra:
+            _cancel_scaled_numeric_equivalents(orig_stripped, clean_stripped, missing, extra)
+        if missing:
             raise TranslationError("invalid_translation", reason="number_mismatch")
-        extra = clean_nums - orig_nums
         orig_month_toks = _extract_chinese_month_tokens(orig_stripped)
         remaining_month_credit = Counter(_extract_english_months(orig_stripped))
         clean_month_toks = _extract_chinese_month_tokens(clean_stripped)
@@ -1113,6 +1122,101 @@ _PROSE_ANY_NEG_RE = re.compile(
 
 def _norm_number(tok: str) -> str:
     return tok.replace(",", "") if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", tok) else tok
+
+
+_SCALED_QTY_RE = re.compile(
+    r"(?P<cur>[$€£¥￥])?\s*"
+    r"(?<![A-Za-z0-9_.])"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?![.\d])"
+    r"(?:"
+    r"[\s-]+(?P<en_word>(?i:trillion|billion|bn|million|thousand))(?![A-Za-z])"
+    r"|(?P<en_short>T|B|M|K|k)(?![A-Za-z])"
+    r"|\s*(?P<zh_scale>万亿|亿|万|千|百)"
+    r")?"
+)
+_SCALE_WORD_MULT: dict[str, Decimal] = {
+    "trillion": Decimal("1000000000000"),
+    "billion": Decimal("1000000000"),
+    "bn": Decimal("1000000000"),
+    "million": Decimal("1000000"),
+    "thousand": Decimal("1000"),
+    "万亿": Decimal("1000000000000"),
+    "亿": Decimal("100000000"),
+    "万": Decimal("10000"),
+    "千": Decimal("1000"),
+    "百": Decimal("100"),
+}
+
+
+def _extract_scaled_quantities(stripped: str) -> list[tuple[str, Decimal, Decimal]]:
+    """Extract ``(norm_token, exact_value, scale)`` for numeric quantities in stripped prose."""
+    out: list[tuple[str, Decimal, Decimal]] = []
+    for m in _SCALED_QTY_RE.finditer(stripped):
+        raw_num = m.group("num")
+        tok = _norm_number(raw_num)
+        try:
+            base = Decimal(tok)
+        except InvalidOperation:
+            continue
+        scale = Decimal(1)
+        en_word = m.group("en_word")
+        en_short = m.group("en_short")
+        zh_scale = m.group("zh_scale")
+        if en_word:
+            scale = _SCALE_WORD_MULT[en_word.lower()]
+        elif zh_scale:
+            scale = _SCALE_WORD_MULT[zh_scale]
+        elif en_short:
+            if en_short == "M":
+                scale = Decimal("1000000")
+            elif en_short in ("K", "k"):
+                scale = Decimal("1000")
+            elif en_short == "B" and m.group("cur"):
+                scale = Decimal("1000000000")
+            elif en_short == "T" and m.group("cur"):
+                scale = Decimal("1000000000000")
+        out.append((tok, base * scale, scale))
+    return out
+
+
+def _cancel_scaled_numeric_equivalents(
+    orig_stripped: str,
+    clean_stripped: str,
+    missing: Counter[str],
+    extra: Counter[str],
+) -> None:
+    """Cancel 1-to-1 ``(missing, extra)`` pairs that represent identical scaled quantities."""
+    orig_by_tok: dict[str, list[tuple[Decimal, Decimal]]] = {}
+    for tok, val, scale in _extract_scaled_quantities(orig_stripped):
+        if tok in missing:
+            orig_by_tok.setdefault(tok, []).append((val, scale))
+    clean_by_val: dict[Decimal, list[tuple[str, Decimal]]] = {}
+    for tok, val, scale in _extract_scaled_quantities(clean_stripped):
+        if tok in extra:
+            clean_by_val.setdefault(val, []).append((tok, scale))
+    for m_tok in list(missing):
+        needed = missing[m_tok]
+        candidates = orig_by_tok.get(m_tok)
+        if not candidates:
+            continue
+        for o_val, o_scale in candidates:
+            if needed <= 0:
+                break
+            c_list = clean_by_val.get(o_val)
+            if not c_list:
+                continue
+            for idx, (c_tok, c_scale) in enumerate(c_list):
+                if extra[c_tok] > 0 and (o_scale > 1 or c_scale > 1):
+                    missing[m_tok] -= 1
+                    extra[c_tok] -= 1
+                    needed -= 1
+                    c_list.pop(idx)
+                    break
+        if missing[m_tok] <= 0:
+            del missing[m_tok]
+    for c_tok in [k for k, v in extra.items() if v <= 0]:
+        del extra[c_tok]
 
 
 _EN_MONTH_NUMS: dict[str, str] = {
@@ -1622,7 +1726,7 @@ def generate(
             "JOIN captures c ON c.resource_id=r.resource_id WHERE c.capture_id=?",
             (capture_id,),
         ).fetchone()
-        if resource is None or resource["content_type"] not in ("article", "web"):
+        if resource is None or resource["content_type"] not in ("article", "web", "video"):
             return "noop"
         # The stored title still binds older translated copies to their source version.
         # A personal fallback title must not enter a new translation request.
@@ -1728,7 +1832,7 @@ def generate(
             parts[key].append(part_key)
     keys = list(units)
     inputs: list[dict] | None = None
-    for candidate in (4_500, 5_500, 6_500, 9_000):
+    for candidate in (9_000, 6_500, 5_500, 4_500):
         candidate_batches = _pack_batches(units, min(candidate, available // 2))
         if len(candidate_batches) > options.max_model_calls:
             continue
@@ -1772,16 +1876,54 @@ def generate(
     completed_batches = 0
     first_error: BaseException | None = None
     state_lock = threading.Lock()
+    conn_lock = threading.Lock()
     abort_event = threading.Event()
+    use_json_response_format = True
+    thread_conns: dict[int, sqlite3.Connection] = {}
 
-    def checkpoint():
+    def _close_thread_conns() -> None:
+        with conn_lock:
+            conns = list(thread_conns.values())
+            thread_conns.clear()
+        for c in conns:
+            with contextlib.suppress(Exception):
+                c.close()
+
+    @contextlib.contextmanager
+    def _reusable_db_conn():
+        """Reuse one catalog connection per thread while honoring backup session guards."""
+        catalog_path = getattr(getattr(service, "cfg", None), "catalog_path", None)
+        write_coord = getattr(service, "_write_coord", None)
+        if catalog_path is None or not Path(catalog_path).exists():
+            with service.catalog_connection() as conn:
+                yield conn
+            return
+        guard = write_coord.session_guard() if write_coord is not None else contextlib.nullcontext()
+        tid = threading.get_ident()
+        with guard:
+            with conn_lock:
+                conn = thread_conns.get(tid)
+            if conn is None:
+                from siftark.catalog.db import connect as catalog_connect
+
+                conn = catalog_connect(catalog_path)
+                with conn_lock:
+                    thread_conns[tid] = conn
+            yield conn
+
+    def checkpoint(conn: sqlite3.Connection | None = None):
         is_local = provider_is_local_loopback(provider, service.policy)
         if not is_local and not service.policy.permissions_default.cloud_processing:
             from siftark.policy.gate import PermissionDenied
 
             raise PermissionDenied("cloud_processing", "not granted")
-        with service.catalog_connection() as conn:
+        if conn is not None:
             job = conn.execute("SELECT state,owner FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if job is None or job["state"] != "queued" or job["owner"] != owner:
+                raise TranslationError("interrupted")
+            return
+        with _reusable_db_conn() as c:
+            job = c.execute("SELECT state,owner FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if job is None or job["state"] != "queued" or job["owner"] != owner:
                 raise TranslationError("interrupted")
 
@@ -1793,6 +1935,7 @@ def generate(
 
     def call(system, value, max_tokens):
         nonlocal output_bytes, used_output_tokens, reserved_output_tokens, used_input, model_calls
+        nonlocal use_json_response_format
         if abort_event.is_set():
             raise TranslationError("interrupted")
         user = json.dumps(value, ensure_ascii=False)
@@ -1833,10 +1976,10 @@ def generate(
                 with state_lock:
                     if abort_event.is_set():
                         raise TranslationError("interrupted")
-                    checkpoint()
                     if model_calls >= options.max_model_calls:
                         raise TranslationError("input_limit")
-                    with service.catalog_connection() as conn:
+                    with _reusable_db_conn() as conn:
+                        checkpoint(conn)
                         changed = conn.execute(
                             "UPDATE jobs SET cost_calls=cost_calls+1 WHERE job_id=? AND owner=? "
                             "AND state='queued'",
@@ -1849,15 +1992,43 @@ def generate(
                     model_calls += 1
 
             if isinstance(provider, DeepSeekLlmProvider):
-                doc = provider.agent_complete(
-                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    tools=[],
-                    max_tokens=batch_max_tokens,
-                    timeout_s=options.request_timeout_s,
-                    on_request=attempt,
-                    response_format={"type": "json_object"},
-                    temperature=0,
-                )
+                from siftark.summarize.llm import LlmError
+
+                with state_lock:
+                    resp_fmt = {"type": "json_object"} if use_json_response_format else None
+                try:
+                    doc = provider.agent_complete(
+                        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                        tools=[],
+                        max_tokens=batch_max_tokens,
+                        timeout_s=options.request_timeout_s,
+                        on_request=attempt,
+                        response_format=resp_fmt,
+                        temperature=0,
+                    )
+                except LlmError as exc:
+                    if (
+                        resp_fmt is not None
+                        and provider_is_local_loopback(provider, service.policy)
+                        and exc.category == "upstream_error"
+                        and exc.status in (400, 422)
+                    ):
+                        with state_lock:
+                            use_json_response_format = False
+                        doc = provider.agent_complete(
+                            [
+                                {"role": "system", "content": system},
+                                {"role": "user", "content": user},
+                            ],
+                            tools=[],
+                            max_tokens=batch_max_tokens,
+                            timeout_s=options.request_timeout_s,
+                            on_request=attempt,
+                            response_format=None,
+                            temperature=0,
+                        )
+                    else:
+                        raise
                 response_received = True
                 choices = doc.get("choices") if isinstance(doc, dict) else None
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -1932,6 +2103,50 @@ def generate(
                     input_reserved = 0
             raise
 
+    _REPAIR_HINTS: dict[str, str] = {
+        "number_mismatch": "保持原文全部数字与精确数值一致（不要增删或错算数量级）",
+        "placeholder_mismatch": "原样保留每个 ⟦KEEP数字⟧ 占位符且恰好出现一次",
+        "key_mismatch": "补全缺失的条目键，键名与待翻译完全一致",
+        "negation_mismatch": "忠实保留原文否定含义",
+        "unit_or_sign_mismatch": "原样保留单位、倍数和正负号",
+        "link_mismatch": "保留全部链接与引用标记",
+        "code_mismatch": "保留全部行内代码与代码块结构",
+        "html_injected": "保留原始 HTML 标签，不要增删或修改属性",
+        "too_short": "完整翻译整条内容，不要遗漏或摘要",
+        "untranslated": "将整条内容忠实译为自然简体中文，不要照抄原文",
+        "empty_output": "不要返回空字符串，完整译出内容",
+    }
+
+    def _validate_and_store_key(
+        key: str,
+        item: object,
+        local_translated: dict[str, str],
+        local_clean_prose: dict[str, str],
+        local_clean_stripped: dict[str, str],
+    ) -> None:
+        if key in part_orig_prose:
+            restored, clean_p, clean_s = _restore_with_prose(
+                source_units[key],
+                item,
+                replacements[key],
+                orig_prose=part_orig_prose[key],
+                orig_stripped=part_orig_stripped[key],
+                fence_tokens=part_fence_tokens[key],
+                orig_protected=units[key],
+            )
+            local_translated[key] = restored
+            local_clean_prose[key] = clean_p
+            local_clean_stripped[key] = clean_s
+        else:
+            restored, clean_s = _restore_plain(
+                source_units[key],
+                item,
+                replacements[key],
+                orig_stripped=part_orig_stripped[key],
+            )
+            local_translated[key] = restored
+            local_clean_stripped[key] = clean_s
+
     def _run_batch(batch_index: int, value: dict) -> tuple[int, dict, dict, dict]:
         nonlocal completed_batches, first_error
         try:
@@ -1941,34 +2156,62 @@ def generate(
             with permission_scope(snapshot):
                 batch = value["待翻译"]
                 answer = call(SYSTEM, value, options.answer_max_tokens)
-                if set(answer) != set(batch):
+                if set(answer) - set(batch):
                     raise TranslationError("invalid_translation", reason="key_mismatch")
                 local_translated: dict[str, str] = {}
                 local_clean_prose: dict[str, str] = {}
                 local_clean_stripped: dict[str, str] = {}
-                for key, item in answer.items():
-                    if key in part_orig_prose:
-                        restored, clean_p, clean_s = _restore_with_prose(
-                            source_units[key],
-                            item,
-                            replacements[key],
-                            orig_prose=part_orig_prose[key],
-                            orig_stripped=part_orig_stripped[key],
-                            fence_tokens=part_fence_tokens[key],
-                            orig_protected=units[key],
+                failed: dict[str, TranslationError] = {}
+                for key in batch:
+                    if key not in answer:
+                        failed[key] = TranslationError("invalid_translation", reason="key_mismatch")
+                        continue
+                    try:
+                        _validate_and_store_key(
+                            key,
+                            answer[key],
+                            local_translated,
+                            local_clean_prose,
+                            local_clean_stripped,
                         )
-                        local_translated[key] = restored
-                        local_clean_prose[key] = clean_p
-                        local_clean_stripped[key] = clean_s
-                    else:
-                        restored, clean_s = _restore_plain(
-                            source_units[key],
-                            item,
-                            replacements[key],
-                            orig_stripped=part_orig_stripped[key],
+                    except TranslationError as exc:
+                        if exc.category != "invalid_translation":
+                            raise
+                        failed[key] = exc
+                if failed:
+                    with state_lock:
+                        can_repair = (
+                            1 <= len(failed) <= 2
+                            and not abort_event.is_set()
+                            and model_calls < options.max_model_calls
                         )
-                        local_translated[key] = restored
-                        local_clean_stripped[key] = clean_s
+                    if not can_repair:
+                        raise next(iter(failed.values()))
+                    repair_batch = {k: batch[k] for k in failed}
+                    repair_notes = {
+                        k: _REPAIR_HINTS.get(
+                            err.reason or "", "请完整忠实翻译并严格保留原文数字、占位符与格式"
+                        )
+                        for k, err in failed.items()
+                    }
+                    repair_value = {
+                        "文章标题": value["文章标题"],
+                        "待翻译": repair_batch,
+                        "修复提示": repair_notes,
+                        "前文上下文": value["前文上下文"],
+                        "后文上下文": value["后文上下文"],
+                    }
+                    repair_answer = call(SYSTEM, repair_value, options.answer_max_tokens)
+                    if set(repair_answer) != set(repair_batch):
+                        raise next(iter(failed.values()))
+                    for key in repair_batch:
+                        _validate_and_store_key(
+                            key,
+                            repair_answer[key],
+                            local_translated,
+                            local_clean_prose,
+                            local_clean_stripped,
+                        )
         except BaseException as exc:
             with state_lock:
                 abort_event.set()
@@ -1994,101 +2237,110 @@ def generate(
     if on_progress is not None:
         on_progress({"completed": 0, "total": total_batches, "percent": 0})
     batch_results: dict[int, tuple[dict, dict, dict]] = {}
-    if total_batches <= 1:
-        for batch_index, value in enumerate(inputs):
-            idx, loc_t, loc_p, loc_s = _run_batch(batch_index, value)
-            batch_results[idx] = (loc_t, loc_p, loc_s)
-    else:
-        max_workers = min(4, total_batches)
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {
-                executor.submit(_run_batch, batch_index, value): batch_index
-                for batch_index, value in enumerate(inputs)
-            }
-            for future in as_completed(futures):
-                if future.cancelled():
-                    continue
-                try:
-                    idx, loc_t, loc_p, loc_s = future.result()
-                except BaseException as exc:
-                    with state_lock:
-                        abort_event.set()
-                        if first_error is None:
-                            first_error = exc
-                    for other in futures:
-                        if other is not future:
-                            other.cancel()
-                else:
-                    batch_results[idx] = (loc_t, loc_p, loc_s)
-        if first_error is not None:
-            raise first_error
-    for batch_index in range(total_batches):
-        loc_t, loc_p, loc_s = batch_results[batch_index]
-        translated.update(loc_t)
-        part_clean_prose.update(loc_p)
-        part_clean_stripped.update(loc_s)
-    translated = {
-        key: _validate_restored(
-            raw_units[key],
-            "".join(translated[part] for part in part_keys),
-            orig_prose="".join(part_orig_prose[part] for part in part_keys)
-            if key in block_fence_spans
-            else None,
-            clean_prose="".join(part_clean_prose[part] for part in part_keys)
-            if key in block_fence_spans
-            else None,
-            orig_stripped="".join(part_orig_stripped[part] for part in part_keys),
-            clean_stripped="".join(part_clean_stripped[part] for part in part_keys),
-        )
-        for key, part_keys in parts.items()
-    }
-    entries = []
-    if not re.search(r"[\u4e00-\u9fff]", "".join(translated.values())):
-        raise TranslationError("invalid_translation", reason="no_chinese")
-    for index, block in enumerate(blocks):
-        entry = {"doc_id": block["doc_id"], "text": translated.get(str(index), block["text"])}
-        if "cells" in block["meta"]:
-            entry["cells"] = [
-                translated.get(f"{index}:c{n}", str(cell))
-                for n, cell in enumerate(block["meta"]["cells"])
-            ]
-            template = block["meta"].get("cell_template")
-            text = (
-                "".join(entry["cells"][part] if type(part) is int else part for part in template)
-                if template is not None
-                else " | ".join(entry["cells"])
+    try:
+        if total_batches <= 1:
+            for batch_index, value in enumerate(inputs):
+                idx, loc_t, loc_p, loc_s = _run_batch(batch_index, value)
+                batch_results[idx] = (loc_t, loc_p, loc_s)
+        else:
+            max_workers = min(4, total_batches)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {
+                    executor.submit(_run_batch, batch_index, value): batch_index
+                    for batch_index, value in enumerate(inputs)
+                }
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
+                    try:
+                        idx, loc_t, loc_p, loc_s = future.result()
+                    except BaseException as exc:
+                        with state_lock:
+                            abort_event.set()
+                            if first_error is None:
+                                first_error = exc
+                        for other in futures:
+                            if other is not future:
+                                other.cancel()
+                    else:
+                        batch_results[idx] = (loc_t, loc_p, loc_s)
+            if first_error is not None:
+                raise first_error
+        for batch_index in range(total_batches):
+            loc_t, loc_p, loc_s = batch_results[batch_index]
+            translated.update(loc_t)
+            part_clean_prose.update(loc_p)
+            part_clean_stripped.update(loc_s)
+        translated = {
+            key: (
+                translated[part_keys[0]]
+                if len(part_keys) == 1
+                else _validate_restored(
+                    raw_units[key],
+                    "".join(translated[part] for part in part_keys),
+                    orig_prose="".join(part_orig_prose[part] for part in part_keys)
+                    if key in block_fence_spans
+                    else None,
+                    clean_prose="".join(part_clean_prose[part] for part in part_keys)
+                    if key in block_fence_spans
+                    else None,
+                    orig_stripped="".join(part_orig_stripped[part] for part in part_keys),
+                    clean_stripped="".join(part_clean_stripped[part] for part in part_keys),
+                )
             )
-            entry["text"] = _validate_restored(block["text"], text)
-        entry["section"] = [translated.get(chapters[h], h) for h in block["section"]]
-        if "headers" in block["meta"]:
-            entry["headers"] = [
-                translated.get(headers[str(h)], str(h)) for h in block["meta"]["headers"]
-            ]
-        entries.append(entry)
-    row_fragments: dict[int, list[int]] = {}
-    for index, block in enumerate(blocks):
-        group = block["meta"].get("row_group")
-        if block["kind"] == "table_row" and type(group) is int:
-            row_fragments.setdefault(group, []).append(index)
-    for indexes in row_fragments.values():
-        # A hard extraction boundary can bisect a number/URL. Validate the
-        # complete retained cell too, so joining valid fragments cannot alter it.
-        for column in range(len(blocks[indexes[0]]["meta"]["cells"])):
-            original_cell = "".join(blocks[i]["meta"]["cells"][column] for i in indexes)
-            translated_cell = "".join(entries[i]["cells"][column] for i in indexes)
-            _validate_restored(original_cell, translated_cell)
-    digest = basis(title, blocks)
-    result = {
-        "revision": REVISION,
-        "capture_id": capture_id,
-        "basis": digest,
-        "title": translated.get("title", title),
-        "blocks": entries,
-    }
-    payload = json.dumps(result, ensure_ascii=False, indent=2).encode()
-    if len(payload) > MAX_BYTES:
-        raise TranslationError("output_limit")
-    checkpoint()
+            for key, part_keys in parts.items()
+        }
+        entries = []
+        if not re.search(r"[\u4e00-\u9fff]", "".join(translated.values())):
+            raise TranslationError("invalid_translation", reason="no_chinese")
+        for index, block in enumerate(blocks):
+            entry = {"doc_id": block["doc_id"], "text": translated.get(str(index), block["text"])}
+            if "cells" in block["meta"]:
+                entry["cells"] = [
+                    translated.get(f"{index}:c{n}", str(cell))
+                    for n, cell in enumerate(block["meta"]["cells"])
+                ]
+                template = block["meta"].get("cell_template")
+                text = (
+                    "".join(
+                        entry["cells"][part] if type(part) is int else part for part in template
+                    )
+                    if template is not None
+                    else " | ".join(entry["cells"])
+                )
+                entry["text"] = _validate_restored(block["text"], text)
+            entry["section"] = [translated.get(chapters[h], h) for h in block["section"]]
+            if "headers" in block["meta"]:
+                entry["headers"] = [
+                    translated.get(headers[str(h)], str(h)) for h in block["meta"]["headers"]
+                ]
+            entries.append(entry)
+        row_fragments: dict[int, list[int]] = {}
+        for index, block in enumerate(blocks):
+            group = block["meta"].get("row_group")
+            if block["kind"] == "table_row" and type(group) is int:
+                row_fragments.setdefault(group, []).append(index)
+        for indexes in row_fragments.values():
+            # A hard extraction boundary can bisect a number/URL. Validate the
+            # complete retained cell too, so joining valid fragments cannot alter it.
+            for column in range(len(blocks[indexes[0]]["meta"]["cells"])):
+                original_cell = "".join(blocks[i]["meta"]["cells"][column] for i in indexes)
+                translated_cell = "".join(entries[i]["cells"][column] for i in indexes)
+                _validate_restored(original_cell, translated_cell)
+        digest = basis(title, blocks)
+        result = {
+            "revision": REVISION,
+            "capture_id": capture_id,
+            "basis": digest,
+            "title": translated.get("title", title),
+            "blocks": entries,
+        }
+        payload = json.dumps(result, ensure_ascii=False, indent=2).encode()
+        if len(payload) > MAX_BYTES:
+            raise TranslationError("output_limit")
+        checkpoint()
+    finally:
+        _close_thread_conns()
     with service.catalog_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -2169,11 +2421,20 @@ def request(
             "JOIN captures c ON c.resource_id=r.resource_id WHERE c.capture_id=?",
             (capture_id,),
         ).fetchone()
-        if row is None or row["content_type"] not in ("article", "web"):
+        if row is None or row["content_type"] not in ("article", "web", "video"):
             if owns_transaction:
                 conn.rollback()
-            return {"ok": False, "message": "这个版本没有可翻译的网页正文。"}
+            return {"ok": False, "message": "这个版本没有可翻译的正文或转写文本。"}
         blocks = source_blocks(conn, capture_id)
+        if not blocks:
+            if owns_transaction:
+                conn.rollback()
+            msg = (
+                "这个视频还没有可翻译的转写正文。"
+                if row["content_type"] == "video"
+                else "这个版本没有可翻译的网页正文。"
+            )
+            return {"ok": False, "message": msg}
         if not needs_translation(blocks):
             if owns_transaction:
                 conn.rollback()

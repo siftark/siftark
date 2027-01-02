@@ -229,8 +229,49 @@ _SELECTED_CAPTURE_JSON_SQL = " AND d.capture_id IN (SELECT value FROM json_each(
 _SELECTED_CAPTURE_CACHE_LOCK = threading.Lock()
 _SELECTED_CAPTURE_CACHE: weakref.WeakKeyDictionary[
     sqlite3.Connection,
-    dict[bool, tuple[tuple[object, ...], str, frozenset[str]]],
+    dict[bool, tuple[tuple[object, ...], tuple[object, ...] | None, str, frozenset[str]]],
 ] = weakref.WeakKeyDictionary()
+
+
+def _capture_content_signature(
+    conn: sqlite3.Connection,
+    db_id: tuple[object, ...],
+    schema_version: int,
+    *,
+    include_derived_sets: bool,
+) -> tuple[object, ...] | None:
+    """Lightweight content signature covering captures/documents/derived_sets only.
+
+    Unrelated table writes (agent_runs, agent_messages, usage_ledger, read_status,
+    jobs, user_notes) leave this signature unchanged so selected_capture_ids is not
+    recomputed. Pure read-only SELECTs with graceful fallback.
+    """
+    try:
+        cap_row = conn.execute(
+            "SELECT COUNT(*), MAX(rowid), MIN(rowid), MAX(captured_at), "
+            "SUM(CASE WHEN coverage_mode = 'image_content' THEN 1 ELSE 0 END) "
+            "FROM captures"
+        ).fetchone()
+        doc_row = conn.execute(
+            "SELECT COUNT(*), MAX(rowid), MIN(rowid) FROM documents"
+        ).fetchone()
+        ds_sig: tuple[object, ...] | None = None
+        if include_derived_sets:
+            ds_row = conn.execute(
+                "SELECT COUNT(*), MAX(rowid), "
+                "SUM(CASE WHEN kind = 'extraction' AND is_current = 1 THEN rowid ELSE 0 END) "
+                "FROM derived_sets"
+            ).fetchone()
+            ds_sig = (int(ds_row[0]), ds_row[1], ds_row[2])
+        return (
+            db_id,
+            schema_version,
+            (int(cap_row[0]), cap_row[1], cap_row[2], cap_row[3], cap_row[4]),
+            (int(doc_row[0]), doc_row[1], doc_row[2]),
+            ds_sig,
+        )
+    except sqlite3.Error:
+        return None
 
 
 def _db_identity(conn: sqlite3.Connection) -> tuple[object, ...]:
@@ -268,10 +309,11 @@ def selected_capture_ids(
     except TypeError:
         ids = [str(row[0]) for row in conn.execute(sql)]
         return json.dumps(ids, separators=(",", ":")), frozenset(ids)
+    db_id = _db_identity(conn)
     data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
     schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-    cache_key = (
-        _db_identity(conn),
+    fast_key = (
+        db_id,
         data_version,
         schema_version,
         conn.total_changes,
@@ -279,8 +321,24 @@ def selected_capture_ids(
     with _SELECTED_CAPTURE_CACHE_LOCK:
         per_conn = _SELECTED_CAPTURE_CACHE.get(conn)
         cached = per_conn.get(include_derived_sets) if per_conn is not None else None
-    if cached is not None and cached[0] == cache_key:
-        return cached[1], cached[2]
+    if cached is not None and cached[0] == fast_key:
+        return cached[2], cached[3]
+    content_sig = _capture_content_signature(
+        conn, db_id, schema_version, include_derived_sets=include_derived_sets
+    )
+    if (
+        cached is not None
+        and content_sig is not None
+        and cached[1] is not None
+        and cached[1] == content_sig
+    ):
+        with _SELECTED_CAPTURE_CACHE_LOCK:
+            per_conn = _SELECTED_CAPTURE_CACHE.get(conn)
+            if per_conn is None:
+                per_conn = {}
+                _SELECTED_CAPTURE_CACHE[conn] = per_conn
+            per_conn[include_derived_sets] = (fast_key, content_sig, cached[2], cached[3])
+        return cached[2], cached[3]
     ids = [str(row[0]) for row in conn.execute(sql)]
     payload = json.dumps(ids, separators=(",", ":"))
     id_set = frozenset(ids)
@@ -289,7 +347,7 @@ def selected_capture_ids(
         if per_conn is None:
             per_conn = {}
             _SELECTED_CAPTURE_CACHE[conn] = per_conn
-        per_conn[include_derived_sets] = (cache_key, payload, id_set)
+        per_conn[include_derived_sets] = (fast_key, content_sig, payload, id_set)
     return payload, id_set
 
 

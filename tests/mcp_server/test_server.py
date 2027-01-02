@@ -30,12 +30,14 @@ SIX_TOOLS = {
     "ask_library",
 }
 
-#: R03-T14 只读四工具（契约 §4.2）
+#: R03-T14 + v0.2.0 只读工具（契约 §4.2 + list_topics / read_resource_summary）
 READ_TOOLS = {
     "list_resources",
+    "list_topics",
     "get_resource_details",
     "read_capture_outline",
     "read_capture_documents",
+    "read_resource_summary",
 }
 
 #: R03-T15 处理两工具（契约 §4.3）
@@ -257,14 +259,16 @@ async def test_ask_library_smoke(session, seeder, monkeypatch):
     assert "[来源1]" in payload["answer_md"]
     assert len(payload["evidence"]) >= 1
     item = next(e for e in payload["evidence"] if e["doc_id"] == doc_id)
-    # R03-T16（P1-2）：证据条目增 origin（契约 §4.1）
+    # R03-T16 + v0.2.0：证据条目含 origin / capture_id / section
     assert set(item) == {
         "n",
         "doc_id",
         "resource_id",
+        "capture_id",
         "title",
         "platform",
         "origin",
+        "section",
         "position",
         "excerpt",
         "channels",

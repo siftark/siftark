@@ -83,8 +83,9 @@ def test_source_index_and_name_hint_do_not_rebind_or_validate_other_facts(
         if not drafts:
             initial = next(p.content for m in messages for p in m.parts
                            if isinstance(p, UserPromptPart))
-            assert '"来源1":"先做产品访谈。' in initial
-            assert '"来源2":"把GITHUBREPO链接' in initial
+            assert '"ref":"来源1"' in initial and "先做产品访谈。" in initial
+            assert '"ref":"来源2"' in initial and "把GITHUBREPO链接" in initial
+            assert initial.count("把GITHUBREPO链接") == 1
             body = "GitHub安装需要1990元。[来源1]"
         elif len(drafts) == 1:
             assert "定位线索：来源2" in str(messages[-1])

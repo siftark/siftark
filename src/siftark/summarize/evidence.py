@@ -501,7 +501,7 @@ _FIGURE_RE = re.compile(
     r"(?P<cur1>[$€¥￥])?\s*"
     r"(?P<num>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
     r"\s*(?P<mult>万亿|亿|万|千)?\s*(?P<pct>%|％)?"
-    r"\s*(?P<cur2>美元|人民币|欧元|美分|元|块)?"
+    r"\s*(?P<cur2>美元|人民币|欧元|美分|块钱|块人民币|元)?"
 )
 
 #: 日期三形态（整体比对，防止日/月数字对调在纯数字比对下漏过）
@@ -529,9 +529,21 @@ _PCT_PHRASE_RE = re.compile(
     r"百分之(\d+(?:\.\d+)?|[零〇一二三四五六七八九两十百千万亿点壹贰叁肆伍陆柒捌玖拾佰仟]+)"
 )
 
-#: 货币符号/词 → 统一码（美分按 USD 计，粒度差异由数值承担）
-_CURRENCY_MAP = {"$": "USD", "€": "EUR", "¥": "CNY", "￥": "CNY", "美元": "USD",
-                 "人民币": "CNY", "欧元": "EUR", "美分": "USD", "元": "CNY", "块": "CNY"}
+#: 货币符号/词 → 统一码（美分按 USD 计，粒度差异由数值承担；
+#: 仅「块钱/块人民币」按 CNY 计，避免把量词「12 块显卡」误标成货币）
+_CURRENCY_MAP = {
+    "$": "USD",
+    "€": "EUR",
+    "¥": "CNY",
+    "￥": "CNY",
+    "美元": "USD",
+    "人民币": "CNY",
+    "欧元": "EUR",
+    "美分": "USD",
+    "元": "CNY",
+    "块钱": "CNY",
+    "块人民币": "CNY",
+}
 _CJK_MULT_MAP = {"万亿": Decimal("1e12"), "亿": Decimal("1e8"),
                  "万": Decimal("1e4"), "千": Decimal("1e3")}
 
@@ -724,10 +736,16 @@ def _figure_misses(
 #: 否定词（先剥排除词再匹配；英文按词边界）
 _NEGATION_TOKENS = ("不", "没", "未", "无", "并非", "而不是",
                     "无法", "从不", "绝不", "毫不", "毫无")
-#: 含否定字但语义非否定的常见词（剥除后再匹配否定词）
+#: 含否定字但语义非直白否定的常见词（按长度降序剥除后再匹配否定词；
+#: 「未必」另由 _HEDGED_NEGATION_TOKENS 处理，避免单字「未」触发直白否定误杀）
 _NEGATION_EXCLUDE = (
-    "未来", "无论", "无数", "无缝", "无线", "无穷", "未免",
+    "不可避免", "不可或缺", "必不可少", "无一例外", "无独有偶",
+    "不得不", "不外乎", "不亚于", "无异于", "未尝不",
+    "未来", "无论", "无数", "无缝", "无线", "无穷", "未免", "未必",
     "不错", "不断", "不久", "不禁", "不由",
+    "不同", "不仅", "不但", "不止", "不光", "不只", "不乏", "不妨",
+    "不难", "不失", "不逊", "不愧", "不免", "不时", "不俗", "不菲", "不凡",
+    "无疑", "无需", "无须", "无妨", "无非", "无愧",
 )
 #: 委婉否定词（R03-T10 封闭表——任务卡点名的三个；「难以/似乎」类弱化
 #: 措辞歧义大（"难以置信"），不入表，交语义复核层）
@@ -863,8 +881,14 @@ def _adjacent_window(spans: list[SpanRef], index: int) -> list[int]:
                 and neighbor.start_ms is not None
                 and neighbor.end_ms is not None
             )
-            if both_timed and neighbor.start_ms - cur.end_ms > NEIGHBOR_MAX_GAP_MS:
-                break
+            if both_timed:
+                gap = (
+                    cur.start_ms - neighbor.end_ms
+                    if step < 0
+                    else neighbor.start_ms - cur.end_ms
+                )
+                if gap > NEIGHBOR_MAX_GAP_MS:
+                    break
             window.add(nxt)
             i = nxt
     return sorted(window)
@@ -1354,6 +1378,47 @@ def _claim_figure_sentences(
     return matched
 
 
+_MD_ORDERED_LIST_RE = re.compile(
+    r"(?m)^([ \t>]*)\d{1,3}(?:[.)](?=\s)|、)"
+)
+_MD_HEADING_ORDINAL_RE = re.compile(
+    r"(?m)^([ \t>]*#{1,6}[ \t]+)\d{1,3}(?:[.)](?=\s)|、)"
+)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Replace fenced code blocks with blank lines so code tokens are not counted as figures."""
+    lines: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines():
+        marker = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if (
+                marker
+                and marker[1][0] == fence[0]
+                and len(marker[1]) >= len(fence)
+                and not line[marker.end() :].strip()
+            ):
+                fence = None
+            lines.append("")
+            continue
+        if marker:
+            fence = marker[1]
+            lines.append("")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _strip_markdown_non_prose_for_figures(text: str) -> str:
+    """Strip fenced code, inline code, and Markdown numbered list/heading ordinals."""
+    cleaned = _strip_fenced_code_blocks(text)
+    cleaned = _strip_inline_code_spans(cleaned, " ")
+    cleaned = _MD_ORDERED_LIST_RE.sub(r"\1 ", cleaned)
+    cleaned = _MD_HEADING_ORDINAL_RE.sub(r"\1 ", cleaned)
+    return cleaned
+
+
 def _per_source_answer_failures(
     answer_md: str, evidence_texts: Sequence[str]
 ) -> list[str]:
@@ -1368,7 +1433,7 @@ def _per_source_answer_failures(
         per_source_dates.append(dates)
 
     failures: list[str] = []
-    clean = _strip_inline_code_spans(answer_md, "")
+    clean = _strip_markdown_non_prose_for_figures(answer_md)
     for paragraph in _BLANK_LINE_SPLIT_RE.split(clean):
         start = 0
         for group in _CITATION_GROUP_RE.finditer(paragraph):
@@ -1435,7 +1500,9 @@ def answer_evidence_failures(answer_md: str, evidence_texts: Sequence[str]) -> t
         parts = _quote_parts(quote)
         if parts and not all(_single_quote_maps(p, normalized, full_text) for p in parts):
             failures.append(f"quote not found in evidence (head: {quote[:20]}…)")
-    answer_figures, answer_dates = _figures_in(answer_md, with_cjk=False)
+    answer_figures, answer_dates = _figures_in(
+        _strip_markdown_non_prose_for_figures(answer_md), with_cjk=False
+    )
     evidence_figures: set[tuple[Decimal, str | None]] = set()
     evidence_dates: set[tuple[int | None, int, int]] = set()
     for text in evidence_texts:

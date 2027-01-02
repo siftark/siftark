@@ -14,13 +14,15 @@ class Brief:
 
 _LOW_VALUE = re.compile(r"开场问候|开场白|感谢观看|点赞|订阅|下期再见|购买建议|购买.*Pro|推广|赞助")
 _CODE_LEAD = re.compile(r"^(?:def\s+\w+\(|class\s+\w+[:(]|(?:const|let|var|return)\s|function\s)")
-_POSITION = re.compile(r"\[\[(\d{1,3}):(\d{2})\]\]|\[(?:第)?\s*(\d+)\s*段\]|[（(]段落\s*(\d+)[）)]")
+_POSITION = re.compile(
+    r"\[\[(?:(\d+):)?(\d{1,3}):(\d{2})\]\]|\[(?:第)?\s*(\d+)\s*段\]|[（(]段落\s*(\d+)[）)]"
+)
 
 
 def excerpt(text: str, limit: int = 180) -> str:
     clean = re.sub(r"\[来源\s*\d+\](?:\([^)]*\))?", "", text)
     clean = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", clean)
-    clean = re.sub(r"\*\*|`|\[\[\d+:\d+\]\]", "", clean).strip()
+    clean = re.sub(r"\*\*|`|\[\[(?:\d+:)?\d+:\d+\]\]", "", clean).strip()
     if len(clean) <= limit:
         return clean
     end = max(clean.rfind(s, limit // 2, limit) for s in ("。", "；", "，", " "))
@@ -70,9 +72,10 @@ def point_position(text: str) -> tuple[int | None, int | None]:
     m = _POSITION.search(text)
     if not m:
         return None, None
-    if m[3] or m[4]:
-        return None, int(m[3] or m[4])
-    return (int(m[1]) * 60 + int(m[2])) * 1000, None
+    if m[4] or m[5]:
+        return None, int(m[4] or m[5])
+    hours = int(m[1] or 0)
+    return (hours * 3600 + int(m[2]) * 60 + int(m[3])) * 1000, None
 
 
 def point_doc_id(text: str) -> str | None:

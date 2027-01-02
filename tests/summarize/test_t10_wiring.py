@@ -64,8 +64,8 @@ class TestCostRecorderWiring:
             fresh=True,
         )
         assert result.ok
-        # 生成（单批）+整合+复核 = 3 次计费，全部落账（P1-1 修复后口径）
-        assert _cost_calls(seed.conn, job_id) == 3
+        # 单批短文折叠提取+整合为 1 次，加上语义复核 = 2 次计费，全部落账
+        assert _cost_calls(seed.conn, job_id) == 2
 
     def test_cost_survives_connection_close(self, tmp_path: Path) -> None:
         """T12 审查 P1-1 回归锁：计费落账必须在连接 close（生产 _session
@@ -89,7 +89,7 @@ class TestCostRecorderWiring:
 
         fresh_conn = connect(seed.library_root / "catalog.sqlite")
         try:
-            assert _cost_calls(fresh_conn, job_id) == 3, "close 后计费丢失（P1-1 回归）"
+            assert _cost_calls(fresh_conn, job_id) == 2, "close 后计费丢失（P1-1 回归）"
         finally:
             fresh_conn.close()
 
@@ -105,7 +105,7 @@ class TestCostRecorderWiring:
             policy=seed.policy,
         )
         assert result.ok
-        assert len(provider.calls) == 3, [s[:40] for s, _ in provider.calls]
+        assert len(provider.calls) == 2, [s[:40] for s, _ in provider.calls]
 
     def test_budget_filling_input_stays_single_batch(self, tmp_path: Path) -> None:
         """T12 审查 P1-2 回归锁：占满 60000 预算的输入不得切批（预算口径
@@ -160,7 +160,7 @@ class TestSemanticReviewSwitch:
         )
         assert result.ok
         assert provider.review_calls == [], "关闭复核后不得有复核调用"
-        assert len(provider.calls) == 2  # 生成+整合，无复核
+        assert len(provider.calls) == 1  # 单批短文提取已完整，跳过整合且无复核
 
     def test_default_on_runs_review(self, tmp_path: Path) -> None:
         seed = seed_article_resource(tmp_path, policy=make_policy(llm=dict(_LLM_BLOCK)))

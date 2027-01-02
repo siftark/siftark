@@ -28,6 +28,8 @@ _SAFE_WORKER_ERRORS: frozenset[str] = frozenset(
         "wrong_dim",
         "invalid_revision",
         "missing_revision",
+        "invalid_input",
+        "invalid_operation",
         "worker_exited",
         "worker_closed",
         "worker_cooldown",
@@ -35,13 +37,36 @@ _SAFE_WORKER_ERRORS: frozenset[str] = frozenset(
         "inference_failed",
         "model_not_found",
         "cache_missing",
+        "runtime_unavailable",
         "oom",
+    }
+)
+
+_SAFE_WORKER_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "ValueError",
+        "RuntimeError",
+        "FileNotFoundError",
+        "MemoryError",
+        "ModuleNotFoundError",
+        "ImportError",
+        "OSError",
+        "PermissionError",
+        "JSONDecodeError",
+        "TypeError",
+        "KeyError",
     }
 )
 
 
 class EmbeddingWorkerError(RuntimeError):
     """Sanitized local inference/transport failure."""
+
+    def __init__(self, code: str, *, error_type: str | None = None) -> None:
+        self.code = code
+        self.error_type = error_type
+        message = f"{code}:{error_type}" if (error_type and code == "inference_failed") else code
+        super().__init__(message)
 
 
 def file_stamp(path: str) -> list[int]:
@@ -153,8 +178,11 @@ class EmbeddingProcess:
                 "--threads", str(self.threads), "--parent-pid", str(os.getpid()),
             ]
             # No API keys, proxy settings, tracing destinations or telemetry.
-            env = {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "SYSTEMROOT")
-                   if key in os.environ}
+            env = {
+                key: os.environ[key]
+                for key in ("HOME", "PATH", "TMPDIR", "SYSTEMROOT", "XDG_CACHE_HOME")
+                if key in os.environ
+            }
             env.update({
                 "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                 "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
@@ -204,9 +232,15 @@ class EmbeddingProcess:
             raise EmbeddingWorkerError("invalid_reply")
         if reply.get("ok") is not True:
             err_code = reply.get("error")
+            raw_type = reply.get("error_type")
+            safe_type = (
+                raw_type
+                if isinstance(raw_type, str) and raw_type in _SAFE_WORKER_ERROR_TYPES
+                else None
+            )
             if isinstance(err_code, str) and err_code in _SAFE_WORKER_ERRORS:
-                raise EmbeddingWorkerError(err_code)
-            raise EmbeddingWorkerError("inference_failed")
+                raise EmbeddingWorkerError(err_code, error_type=safe_type)
+            raise EmbeddingWorkerError("inference_failed", error_type=safe_type)
         return reply
 
     def _accept_revision(self, revision: dict) -> None:

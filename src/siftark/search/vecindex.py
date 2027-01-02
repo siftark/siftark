@@ -42,7 +42,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from tempfile import SpooledTemporaryFile
 from typing import Any
@@ -69,6 +69,7 @@ __all__ = [
 
 #: 向量表名（v3 迁移创建的 vec0 虚表）
 VEC_TABLE = "vec_docs"
+_VEC_GENERATION_KEY = "vec_generation"
 PENDING_VEC_DELETES_PREFIX = "pending_vec_deletes:"
 _PENDING_VEC_DELETES_OVERFLOW_KEY = "pending_vec_deletes_overflow"
 _MAX_PENDING_VEC_DELETES = 4096
@@ -301,6 +302,7 @@ def index_documents(
             packed.seek(0)
             for doc_id in ids:
                 _store_vector(conn, doc_id, packed.read(EMBEDDING_DIM * 4))
+            _bump_vec_generation(conn)
             conn.commit()
         except BaseException:
             if started_tx and conn.in_transaction:
@@ -362,6 +364,7 @@ def prepare_capture_vectors(
             packed.seek(0)
             for doc_id in ids:
                 _store_vector(conn, doc_id, packed.read(EMBEDDING_DIM * 4))
+            _bump_vec_generation(conn)
             return len(ids)
 
         yield publish
@@ -462,6 +465,19 @@ def _drain_deleted_vectors(conn: sqlite3.Connection, capture_id: str) -> None:
     conn.execute("DELETE FROM catalog_meta WHERE key = ?", (key,))
 
 
+def _bump_vec_generation(conn: sqlite3.Connection) -> None:
+    """Increment monotonic vector generation counter in catalog_meta (no-op if absent/read-only)."""
+    if not _table_exists(conn, "catalog_meta"):
+        return
+    with suppress(sqlite3.OperationalError):
+        conn.execute(
+            "INSERT INTO catalog_meta (key, value) VALUES (?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET "
+            "value = CAST(COALESCE(CAST(value AS INTEGER), 0) + 1 AS TEXT)",
+            (_VEC_GENERATION_KEY,),
+        )
+
+
 def _store_vector(conn: sqlite3.Connection, doc_id: str, vector: bytes) -> None:
     # sqlite-vec does not implement INSERT OR REPLACE.
     conn.execute("DELETE FROM vec_docs WHERE doc_id = ?", (doc_id,))
@@ -556,8 +572,41 @@ class _InMemoryVecIndex:
 _IN_MEMORY_CACHE_LOCK = threading.Lock()
 _IN_MEMORY_CACHE: weakref.WeakKeyDictionary[
     sqlite3.Connection,
-    tuple[tuple[object, ...], _InMemoryVecIndex],
+    tuple[tuple[object, ...], tuple[object, ...] | None, _InMemoryVecIndex],
 ] = weakref.WeakKeyDictionary()
+
+
+def _vec_content_signature(
+    conn: sqlite3.Connection,
+    db_id: tuple[object, ...],
+    schema_version: int,
+) -> tuple[object, ...] | None:
+    """Lightweight content/vector generation signature immune to unrelated table writes.
+
+    Returns ``None`` if shadow/content metadata cannot be read safely (caller falls
+    back to strict fast_key invalidation). Works identically on read-only connections.
+    """
+    try:
+        vec_sig: tuple[object, ...]
+        if _table_exists(conn, f"{VEC_TABLE}_rowids"):
+            row = conn.execute(
+                f"SELECT COUNT(*), MAX(rowid), MIN(rowid) FROM {VEC_TABLE}_rowids"
+            ).fetchone()
+            vec_sig = (int(row[0]), row[1], row[2])
+        else:
+            return None
+        doc_row = conn.execute("SELECT COUNT(*), MAX(rowid), MIN(rowid) FROM documents").fetchone()
+        doc_sig = (int(doc_row[0]), doc_row[1], doc_row[2])
+        vec_gen: str | None = None
+        if _table_exists(conn, "catalog_meta"):
+            gen_row = conn.execute(
+                "SELECT value FROM catalog_meta WHERE key = ?", (_VEC_GENERATION_KEY,)
+            ).fetchone()
+            if gen_row is not None:
+                vec_gen = str(gen_row[0])
+        return (db_id, schema_version, vec_sig, doc_sig, vec_gen)
+    except sqlite3.Error:
+        return None
 
 
 def _db_identity(conn: sqlite3.Connection) -> tuple[object, ...]:
@@ -747,23 +796,38 @@ def query_vec_in_memory(
             conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
         )
 
+    db_id = _db_identity(conn)
     data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
     schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-    cache_key = (_db_identity(conn), data_version, schema_version, conn.total_changes)
+    fast_key = (db_id, data_version, schema_version, conn.total_changes)
 
     with _IN_MEMORY_CACHE_LOCK:
         cached = _IN_MEMORY_CACHE.get(conn)
-    if cached is not None and cached[0] == cache_key:
-        index = cached[1]
+    index: _InMemoryVecIndex | None = None
+    if cached is not None and cached[0] == fast_key:
+        index = cached[2]
     else:
-        loaded = _load_in_memory_index(conn, np)
-        if loaded is None:
-            return _fallback_query_vec(
-                conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
-            )
-        with _IN_MEMORY_CACHE_LOCK:
-            _IN_MEMORY_CACHE[conn] = (cache_key, loaded)
-        index = loaded
+        content_sig = _vec_content_signature(conn, db_id, schema_version)
+        if (
+            cached is not None
+            and content_sig is not None
+            and cached[1] is not None
+            and cached[1] == content_sig
+        ):
+            # Unrelated tables (agent_runs/usage_ledger/read_status) changed,
+            # but vec_docs and documents are untouched: reuse the float16 matrix!
+            index = cached[2]
+            with _IN_MEMORY_CACHE_LOCK:
+                _IN_MEMORY_CACHE[conn] = (fast_key, content_sig, index)
+        else:
+            loaded = _load_in_memory_index(conn, np)
+            if loaded is None:
+                return _fallback_query_vec(
+                    conn, provider, stripped, top_k=top_k, allowed_capture_ids=allowed_capture_ids
+                )
+            with _IN_MEMORY_CACHE_LOCK:
+                _IN_MEMORY_CACHE[conn] = (fast_key, content_sig, loaded)
+            index = loaded
 
     n = len(index.doc_ids)
     if n == 0:

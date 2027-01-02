@@ -22,6 +22,7 @@ import atexit
 import hashlib
 import json
 import math
+import re
 import threading
 import weakref
 from collections import OrderedDict
@@ -55,11 +56,45 @@ __all__ = [
     "OmlxLlmProvider",
     "DeepSeekLlmProvider",
     "default_llm_provider",
+    "estimate_tokens",
     "is_local_loopback_llm",
     "is_loopback_llm_url",
     "provider_is_local_loopback",
     "stream_completion",
+    "strip_thinking_tags",
 ]
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>[\s\S]*?</think>", re.IGNORECASE)
+_THINK_OPEN_RE = re.compile(r"<think\b[^>]*>[\s\S]*$", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative CJK-aware token estimate (avoids 3-4x UTF-8 byte overcounting)."""
+    if not text:
+        return 0
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    non_ascii = len(text) - ascii_chars
+    return math.ceil(non_ascii * 0.75 + ascii_chars / 4.0)
+
+
+def strip_thinking_tags(text: str) -> str:
+    """Strip ``<think>...</think>`` reasoning blocks emitted by local reasoning models.
+
+    Handles standard paired blocks, multiple blocks, template-prefixed outputs
+    that only include a closing ``</think>``, and unclosed trailing ``<think>``
+    blocks. Returns text unchanged when no think tag is present.
+    """
+    if not text or ("<think" not in text.lower() and "</think>" not in text.lower()):
+        return text
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        matches = list(_THINK_CLOSE_RE.finditer(cleaned))
+        if matches:
+            cleaned = cleaned[matches[-1].end() :]
+    if "<think" in cleaned.lower():
+        cleaned = _THINK_OPEN_RE.sub("", cleaned)
+    return cleaned.strip()
 
 _DEFAULT_MAKE_PINNED_CLIENT = make_pinned_client
 _POOL_MAX_ENTRIES = 16
@@ -897,7 +932,7 @@ class OmlxLlmProvider:
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
         content = message.get("content") if isinstance(message, dict) else None
         if isinstance(content, str):
-            return content
+            return strip_thinking_tags(content)
         if isinstance(content, list):  # 分段 content（多模态兼容形态）
             parts = [
                 item.get("text")
@@ -905,7 +940,7 @@ class OmlxLlmProvider:
                 if isinstance(item, dict) and item.get("type") == "text"
             ]
             if parts and all(isinstance(p, str) for p in parts):
-                return "".join(parts)
+                return strip_thinking_tags("".join(parts))
         raise LlmError("decode_error", detail="message content unusable")
 
     # ------------------------------------------------------------------
@@ -1107,6 +1142,9 @@ class DeepSeekLlmProvider:
             # No implicit "none" for a separate verifier or translation request.
             if effort is not None or thinking_mode:
                 payload["reasoning_effort"] = (effort or "low") if thinking_mode else "none"
+        elif self.wire == "compatible":
+            if thinking_mode and effort is not None:
+                payload["reasoning_effort"] = effort
         elif thinking_mode:
             raise LlmError("model_forbidden")
         if max_tokens is not None:
@@ -1125,12 +1163,16 @@ class DeepSeekLlmProvider:
                 force = require_tool and not thinking_mode
                 payload["tool_choice"] = "required" if force else "auto"
                 payload["parallel_tool_calls"] = False
-        # A conservative local bound avoids sending oversized inputs. This is
-        # UTF-8 payload bytes plus framing, not a claimed provider token count.
-        # Actual cumulative usage is checked from the provider's usage fields.
-        allowance = max_tokens or (65_536 if thinking_mode else 8_192)
-        input_bound = len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) + 512
+        # Conservative CJK-aware token estimate avoids sending oversized inputs
+        # without falsely penalizing 3-byte UTF-8 Chinese text on 32K/64K models.
+        # Actual cumulative usage is still checked from the provider's usage fields.
         options = self.policy.llm.options
+        default_allowance = min(
+            options.review_max_tokens if thinking_mode else options.answer_max_tokens,
+            65_536 if thinking_mode else 8_192,
+        )
+        allowance = max_tokens or default_allowance
+        input_bound = estimate_tokens(json.dumps(payload, ensure_ascii=False)) + 256
         if input_bound > min(options.max_input_tokens, options.context_window - allowance):
             raise LlmError("input_limit")
         if on_request is not None:

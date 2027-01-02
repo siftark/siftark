@@ -203,7 +203,7 @@ async def test_mcp_instructions_and_ask_error_category(session, service, seeder,
     from siftark.summarize.llm import LlmError
 
     server = build_server(service)
-    assert "19" in (server.instructions or "")
+    assert "21" in (server.instructions or "")
     assert "[来源N]" in (server.instructions or "")
 
     seeder(text="错误分类回归唯一词", title="错误分类")
@@ -272,8 +272,8 @@ async def test_mcp_search_single_connection_batched_kind_and_root_redaction(
     payload = await _call(session, "search_library", {"query": "批量类型测试关键词"})
     assert payload["total"] >= 2
     assert conn_opens == 1
-    assert len(kind_queries) == 1
-    assert "IN (" in kind_queries[0]
+    # KeywordHit now carries d.kind directly -> zero redundant kind lookup SQL round-trips!
+    assert len(kind_queries) == 0
     raw = json.dumps(payload, ensure_ascii=False)
     assert str(service.cfg.library_root) not in raw
     assert all("kind" in h for h in payload["hits"])

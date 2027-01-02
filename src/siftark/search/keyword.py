@@ -156,6 +156,7 @@ class KeywordHit:
     channel: str
     origin: str = "source"
     locator: str | None = None
+    kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -313,11 +314,12 @@ def _clean_opt_title(value: str | None) -> str | None:
 
 
 def _snippet_from_clean(cleaned: str, candidates: Sequence[str]) -> str:
-    """命中位置前后共 ≤ SNIPPET_MAX_CHARS 字符的窗口（对已脱敏文本切片）。"""
+    """命中位置前后共 ≤ SNIPPET_MAX_CHARS 字符的窗口（对已脱敏文本切片后再二次脱敏）。"""
     pos = _snippet_locate(cleaned, candidates)
     start = max(0, pos - 60)
     end = min(len(cleaned), pos + 140)
-    return cleaned[start:end][:SNIPPET_MAX_CHARS]
+    window = cleaned[start:end][:SNIPPET_MAX_CHARS]
+    return _sanitize_text(window)[:SNIPPET_MAX_CHARS]
 
 
 def _snippet(text: str, candidates: Sequence[str]) -> str:
@@ -343,6 +345,81 @@ def _short_tokens(query: str) -> list[str]:
 def _ci_contains(haystack: str, needle: str) -> bool:
     """大小写不敏感的包含判断（对齐 SQLite LIKE 的 ASCII 不敏感口径）。"""
     return needle.lower() in haystack.lower()
+
+
+def _ci_contains_all(haystack: str, needles: Sequence[str]) -> bool:
+    """大小写不敏感的多词全包含判断（AND 语义）。"""
+    low = haystack.lower()
+    return all(n.lower() in low for n in needles)
+
+
+def _query_tokens(query: str) -> list[str]:
+    """按空白拆出全部有效 token（去边缘包裹符、保序去重）。"""
+    tokens: list[str] = []
+    for raw in query.split():
+        token = _trim_token(raw)
+        if token and _has_significant(token) and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def _and_like_clause(column: str, tokens: Sequence[str]) -> tuple[str, list[str]]:
+    """构造 ``col LIKE ? ESCAPE '\\' AND ...`` 固定占位符片段与绑定参数。"""
+    clause = " AND ".join(f"{column} LIKE ? {_SQL_ESCAPE}" for _ in tokens)
+    params = [f"%{_escape_like(tok)}%" for tok in tokens]
+    return clause, params
+
+
+_QUOTE_CHARS = frozenset('"\'“”‘’「」『』《》')
+
+
+def _is_cjk_char(ch: str) -> bool:
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _CJK_RANGES)
+
+
+def _cjk_only_run(token: str) -> bool:
+    return bool(token) and all(_is_cjk_char(ch) for ch in token)
+
+
+def _unspaced_cjk_non_overlapping(token: str) -> list[str]:
+    """把 ≥5 字无空格 CJK 词切为 2 字非重叠段（奇数长度末段取末 2 字）。"""
+    segs: list[str] = []
+    n = len(token)
+    i = 0
+    while i + 2 <= n:
+        seg = token[i : i + 2]
+        if seg not in segs:
+            segs.append(seg)
+        i += 2
+    if n % 2 == 1:
+        tail = token[-2:]
+        if tail not in segs:
+            segs.append(tail)
+    return segs
+
+
+def _unspaced_cjk_bigrams(token: str) -> list[str]:
+    return [token[i : i + 2] for i in range(len(token) - 1)]
+
+
+def _cjk_phrase_matches(text: str, cjk_tokens: Sequence[str], other_tokens: Sequence[str]) -> int:
+    """校验候选文本是否满足无空格 CJK 短语回退条件，返回命中 bigram 数（0=不匹配）。"""
+    low = text.lower()
+    if any(tok.lower() not in low for tok in other_tokens):
+        return 0
+    score = 0
+    for tok in cjk_tokens:
+        unique_chars = set(tok)
+        if not all(ch in text for ch in unique_chars):
+            return 0
+        bigrams = _unspaced_cjk_bigrams(tok)
+        matched = sum(1 for bg in bigrams if bg in text)
+        min_needed = (len(bigrams) + 1) // 2  # ceil((L - 1) / 2)
+        if matched < min_needed:
+            return 0
+        score += matched
+    return score
 
 
 def _filter_sql(filters: Mapping[str, str]) -> tuple[str, list[str]]:
@@ -442,7 +519,7 @@ SELECT d.doc_id, d.capture_id, d.text, d.ord, {{origin_select}},
 FROM documents d
 JOIN captures c ON c.capture_id = d.capture_id
 JOIN resources r ON r.resource_id = c.resource_id
-WHERE d.text LIKE ? {_SQL_ESCAPE} {{extra_where}}
+WHERE ({{like_where}}) {{extra_where}}
 ORDER BY r.resource_id, d.ord IS NULL, d.ord, d.doc_id
 """
 
@@ -451,20 +528,20 @@ SELECT r.resource_id, {SOURCE_TITLE_SQL} AS title, r.author, r.platform, r.conte
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
         ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM resources r
-WHERE (r.title LIKE ? {_SQL_ESCAPE} OR r.author LIKE ? {_SQL_ESCAPE})
+WHERE (({{title_where}}) OR ({{author_where}}))
   {{extra_where}}
 ORDER BY r.resource_id
 """
 
-_TAG_SQL = f"""
+_TAG_SQL = """
 SELECT n.resource_id, n.body,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
         ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM user_notes n
 JOIN resources r ON r.resource_id = n.resource_id
-WHERE n.kind = 'tag' {{tag_status_where}} AND n.body LIKE ? {_SQL_ESCAPE}
-  {{extra_where}}
+WHERE n.kind = 'tag' {tag_status_where} AND ({tag_where})
+  {extra_where}
 ORDER BY n.resource_id, n.note_id
 """
 
@@ -522,7 +599,7 @@ def _user_meta_schema_ready(conn: sqlite3.Connection) -> tuple[bool, bool]:
 #: （created_at/note_id 降序，与 notes.latest_note 同判据）。agent 建议行
 #: （author='agent'/status≠'active'）永不进检索（契约 §2.2 agent_suggestion
 #: 默认不进检索）
-_NOTE_SQL = f"""
+_NOTE_SQL = """
 SELECT n.note_id, n.resource_id, n.body,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
@@ -530,23 +607,23 @@ SELECT n.note_id, n.resource_id, n.body,
 FROM user_notes n
 JOIN resources r ON r.resource_id = n.resource_id
 WHERE n.kind = 'note' AND n.author = 'user' AND n.status = 'active'
-  AND n.body LIKE ? {_SQL_ESCAPE}
-  {{extra_where}}
+  AND ({note_where})
+  {extra_where}
 ORDER BY n.resource_id, n.created_at DESC, n.note_id DESC
 """
 
 #: 个人命名通道（R03-T09，origins 归属 user_title）：title_override 单值列
 #: （last-write-wins——被覆盖的旧命名无处可查，不进任何通道）；仅覆盖值
 #: 参与本通道，来源原始标题仍走 _METADATA_SQL（V12：改名后原标题可命中）
-_TITLE_OVERRIDE_SQL = f"""
+_TITLE_OVERRIDE_SQL = """
 SELECT us.resource_id, us.title_override,
        r.title, r.platform, r.content_type,
        (SELECT c.coverage_mode FROM captures c WHERE c.resource_id = r.resource_id
         ORDER BY c.captured_at DESC, c.capture_id DESC LIMIT 1) AS coverage_mode
 FROM resource_user_state us
 JOIN resources r ON r.resource_id = us.resource_id
-WHERE us.title_override LIKE ? {_SQL_ESCAPE}
-  {{extra_where}}
+WHERE ({title_override_where})
+  {extra_where}
 ORDER BY us.resource_id
 """
 
@@ -556,7 +633,7 @@ def _body_rows(
     *,
     engine: str,
     match_expr: str,
-    like_pattern: str,
+    like_tokens: Sequence[str],
     short_tokens: Sequence[str] = (),
     extra_where: str,
     extra_params: list[str],
@@ -574,10 +651,83 @@ def _body_rows(
             _FTS_BODY_SQL.format(extra_where=extra_where, origin_select=origin_select),
             (match_expr, *extra_params, *short_params),
         ).fetchall()
+    like_where, like_params = _and_like_clause("d.text", like_tokens)
     return conn.execute(
-        _LIKE_BODY_SQL.format(extra_where=extra_where, origin_select=origin_select),
-        (like_pattern, *extra_params),
+        _LIKE_BODY_SQL.format(
+            like_where=like_where,
+            extra_where=extra_where,
+            origin_select=origin_select,
+        ),
+        (*like_params, *extra_params),
     ).fetchall()
+
+
+def _unspaced_cjk_fallback_rows(
+    conn: sqlite3.Connection,
+    stripped: str,
+    *,
+    extra_where: str,
+    extra_params: list[str],
+) -> tuple[list[sqlite3.Row], list[str]]:
+    """无空格长 CJK 查询（len ≥ 5，无引号锚定）在 FTS 零命中时的 2-gram 拆分回退。"""
+    if any(ch in _QUOTE_CHARS for ch in stripped):
+        return [], []
+    tokens = _query_tokens(stripped)
+    long_cjk = [tok for tok in tokens if _cjk_only_run(tok) and len(tok) >= 5]
+    if not long_cjk:
+        return [], []
+    other_tokens = [tok for tok in tokens if tok not in long_cjk]
+    # 1) 非重叠 2-gram AND（如「纸燕本地搜索」→ ['纸燕', '本地', '搜索']）
+    and_parts: list[str] = list(other_tokens)
+    for tok in long_cjk:
+        for seg in _unspaced_cjk_non_overlapping(tok):
+            if seg not in and_parts:
+                and_parts.append(seg)
+    rows = _body_rows(
+        conn,
+        engine="like",
+        match_expr="",
+        like_tokens=and_parts,
+        extra_where=extra_where,
+        extra_params=extra_params,
+    )
+    if rows:
+        return rows, and_parts
+
+    # 2) 词界跨 2-gram 兜底（如「纸燕知识库检索」含 3 字词「知识库」）：
+    # SQL 先用每段首尾 2 字 AND 收窄候选，再用字符全覆盖 + 半数以上 bigram 命中过滤。
+    edge_parts: list[str] = list(other_tokens)
+    for tok in long_cjk:
+        for edge in (tok[:2], tok[-2:]):
+            if edge not in edge_parts:
+                edge_parts.append(edge)
+    candidates = _body_rows(
+        conn,
+        engine="like",
+        match_expr="",
+        like_tokens=edge_parts,
+        extra_where=extra_where,
+        extra_params=extra_params,
+    )
+    scored: list[tuple[int, sqlite3.Row]] = []
+    for row in candidates:
+        overlap = _cjk_phrase_matches(str(row["text"] or ""), long_cjk, other_tokens)
+        if overlap > 0:
+            scored.append((overlap, row))
+    if not scored:
+        return [], []
+    scored.sort(
+        key=lambda item: (
+            -item[0],
+            str(item[1]["resource_id"]),
+            item[1]["ord"] is None,
+            item[1]["ord"] if item[1]["ord"] is not None else 0,
+            str(item[1]["doc_id"]),
+        )
+    )
+    bigrams = [bg for t in long_cjk for bg in _unspaced_cjk_bigrams(t)]
+    snippet_terms = list(dict.fromkeys([*other_tokens, *bigrams]))
+    return [row for _, row in scored], snippet_terms
 
 
 @dataclass(frozen=True)
@@ -611,11 +761,11 @@ class _KeywordCandidateOutcome:
     selected_ids: frozenset[str] | None = None
 
 
-def _metadata_candidate(row: sqlite3.Row, query: str) -> _KeywordCandidate | None:
+def _metadata_candidate(row: sqlite3.Row, match_tokens: Sequence[str]) -> _KeywordCandidate | None:
     """标题/作者命中行 → 轻量候选（标题优先；都不含原词返回 None）。"""
-    if row["title"] is not None and _ci_contains(row["title"], query):
+    if row["title"] is not None and _ci_contains_all(row["title"], match_tokens):
         kind, raw_value = "title", row["title"]
-    elif row["author"] is not None and _ci_contains(row["author"], query):
+    elif row["author"] is not None and _ci_contains_all(row["author"], match_tokens):
         kind, raw_value = "author", row["author"]
     else:
         return None
@@ -718,19 +868,35 @@ def _hydrate_keyword_candidate(
     conn: sqlite3.Connection, candidate: _KeywordCandidate
 ) -> KeywordHit:
     """Hydrate and redact a single selected keyword candidate."""
+    doc_kind: str | None = None
     if candidate.kind == "body":
         assert candidate.row is not None
         snippet = _snippet_from_clean(safe_document_text(conn, candidate.row), candidate.candidates)
+        try:
+            raw_kind = candidate.row["kind"]
+        except (KeyError, IndexError):
+            raw_kind = None
+        doc_kind = str(raw_kind) if raw_kind else "paragraph"
     elif candidate.kind == "note":
-        snippet = f"笔记：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        snippet = _sanitize_text(
+            f"笔记：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        )[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "user_title":
-        snippet = f"个人命名：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        snippet = _sanitize_text(
+            f"个人命名：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        )[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "title":
-        snippet = _sanitize_text(candidate.raw_value or "")[:SNIPPET_MAX_CHARS]
+        snippet = _sanitize_text(
+            _sanitize_text(candidate.raw_value or "")[:SNIPPET_MAX_CHARS]
+        )[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "author":
-        snippet = f"作者：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        snippet = _sanitize_text(
+            f"作者：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        )[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "tag":
-        snippet = f"标签：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        snippet = _sanitize_text(
+            f"标签：{_sanitize_text(candidate.raw_value or '')}"[:SNIPPET_MAX_CHARS]
+        )[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "published_at":
         snippet = f"发布于 {candidate.raw_value}"[:SNIPPET_MAX_CHARS]
     elif candidate.kind == "captured_at":
@@ -751,6 +917,7 @@ def _hydrate_keyword_candidate(
         channel=candidate.channel,
         origin=candidate.origin,
         locator=candidate.locator,
+        kind=doc_kind,
     )
 
 
@@ -821,14 +988,20 @@ def _search_keyword_candidates(
         docs_params = [*extra_params, selected_json]
 
     # 通道判定 + 程序化降级：fts 通道但拆不出 ≥3 字符 token（如「ab cd」
-    # 总长 ≥3 却全是短 token）→ 整体降级 LIKE，杜绝空 MATCH 表达式
+    # 「架构 设计」总长 ≥3 却全是短 token）→ 整体降级 LIKE，杜绝空 MATCH 表达式
     channel = _pick_channel(stripped)
     match_expr = _fts_match_expr(stripped) if channel == "fts" else None
     engine = "fts" if match_expr is not None else "like"
     short_tokens = _short_tokens(stripped) if engine == "fts" else []
+    split_tokens = _query_tokens(stripped)
+    # 多词查询（如「架构 设计」）按 token 做 AND-LIKE；单词保持原串（保留 % / _ 边界兼容）
+    like_tokens: list[str] = split_tokens if len(split_tokens) >= 2 else [stripped]
 
     candidates_tuple = tuple(
-        [stripped] + sorted([*_match_tokens(stripped), *short_tokens], key=len, reverse=True)
+        dict.fromkeys(
+            [stripped]
+            + sorted([*_match_tokens(stripped), *short_tokens, *like_tokens], key=len, reverse=True)
+        )
     )
     like_pattern = f"%{_escape_like(stripped)}%"
 
@@ -836,11 +1009,26 @@ def _search_keyword_candidates(
         conn,
         engine=engine,
         match_expr=match_expr or "",
-        like_pattern=like_pattern,
+        like_tokens=like_tokens,
         short_tokens=short_tokens,
         extra_where=docs_where,
         extra_params=docs_params,
     )
+    if engine == "fts" and not rows:
+        fb_rows, fb_terms = _unspaced_cjk_fallback_rows(
+            conn,
+            stripped,
+            extra_where=docs_where,
+            extra_params=docs_params,
+        )
+        if fb_rows:
+            rows = fb_rows
+            engine = "like"
+            candidates_tuple = tuple(
+                dict.fromkeys(
+                    [stripped, *sorted(fb_terms, key=len, reverse=True), *candidates_tuple]
+                )
+            )
 
     hits: list[_KeywordCandidate] = []
     per_resource: dict[str, int] = {}
@@ -895,48 +1083,62 @@ def _search_keyword_candidates(
         """该资源是否已被正文命中或元数据族占位（先到先占，每资源一条）。"""
         return rid in body_resources or rid in meta_by_resource
 
+    meta_tokens = like_tokens
     if wants_note and note_schema_ready:
+        note_where, note_params = _and_like_clause("n.body", meta_tokens)
         for row in conn.execute(
-            _NOTE_SQL.format(extra_where=res_where),
-            (like_pattern, *scope_params),
+            _NOTE_SQL.format(note_where=note_where, extra_where=res_where),
+            (*note_params, *scope_params),
         ).fetchall():
             rid = row["resource_id"]
             if _claim(rid):
                 continue
             meta_by_resource[rid] = _note_candidate(row)
     if wants_title and title_schema_ready:
+        ut_where, ut_params = _and_like_clause("us.title_override", meta_tokens)
         for row in conn.execute(
-            _TITLE_OVERRIDE_SQL.format(extra_where=res_where),
-            (like_pattern, *scope_params),
+            _TITLE_OVERRIDE_SQL.format(title_override_where=ut_where, extra_where=res_where),
+            (*ut_params, *scope_params),
         ).fetchall():
             rid = row["resource_id"]
             if _claim(rid):
                 continue
             meta_by_resource[rid] = _user_title_candidate(row)
     if wants_source:
+        title_where, title_params = _and_like_clause("r.title", meta_tokens)
+        author_where, author_params = _and_like_clause("r.author", meta_tokens)
         for row in conn.execute(
-            _METADATA_SQL.format(extra_where=res_where),
-            (like_pattern, like_pattern, *scope_params),
+            _METADATA_SQL.format(
+                title_where=title_where,
+                author_where=author_where,
+                extra_where=res_where,
+            ),
+            (*title_params, *author_params, *scope_params),
         ).fetchall():
             rid = row["resource_id"]
             if _claim(rid):
                 continue
-            cand = _metadata_candidate(row, stripped)
+            cand = _metadata_candidate(row, meta_tokens)
             if cand is not None:
                 meta_by_resource[rid] = cand
     if wants_note:
         tag_status_where = (
             "AND n.author = 'user' AND n.status = 'active'" if note_schema_ready else ""
         )
+        tag_where, tag_params = _and_like_clause("n.body", meta_tokens)
         for row in conn.execute(
-            _TAG_SQL.format(extra_where=res_where, tag_status_where=tag_status_where),
-            (like_pattern, *scope_params),
+            _TAG_SQL.format(
+                extra_where=res_where,
+                tag_status_where=tag_status_where,
+                tag_where=tag_where,
+            ),
+            (*tag_params, *scope_params),
         ).fetchall():
             rid = row["resource_id"]
             if _claim(rid):
                 continue
             meta_by_resource[rid] = _tag_candidate(row)
-    if wants_source:
+    if wants_source and any(ch.isdigit() for ch in stripped):
         for row in conn.execute(
             _DATE_SQL.format(extra_where=res_where),
             (like_pattern, like_pattern, *scope_params),
