@@ -1,4 +1,5 @@
 use crate::bridge::{Bridge, Reply};
+use crate::i18n::{self, UiLocale};
 use crate::protocol::*;
 use gpui::*;
 use gpui_component::{
@@ -8,7 +9,7 @@ use gpui_component::{
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -31,15 +32,81 @@ mod replies;
 mod updates;
 pub use reading::{FirstPassage, ReadingSet};
 
+const MAX_SWR_PAGE_CACHE: usize = 5;
+const MAX_SPLIT_ARTICLE_CACHE: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SwrPageKey {
+    route: Route,
+    locale: UiLocale,
+    shelf_unread: bool,
+    shelf_pinned: bool,
+    shelf_tag: Option<String>,
+    shelf_sort: &'static str,
+    shelf_order: &'static str,
+    activity_filter: ActivityFilter,
+}
+
+struct SwrPageEntry {
+    key: SwrPageKey,
+    cursor: String,
+    data: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitCacheKey {
+    rid: String,
+    capture: Option<String>,
+    doc: Option<String>,
+    cursor: Option<String>,
+    locale: UiLocale,
+}
+
+struct SplitCacheEntry {
+    key: SplitCacheKey,
+    cursor: String,
+    data: Value,
+}
+
+#[derive(Clone)]
+pub(super) enum OptimisticRollback {
+    None,
+    Mark {
+        rid: String,
+        field: &'static str,
+        prev_enabled: bool,
+        prev_nav_unread: usize,
+        prev_nav_pinned: usize,
+    },
+    Bookmark {
+        capture: String,
+        prev_bookmark: Option<String>,
+    },
+    RemoveTag {
+        rid: String,
+        tag: String,
+        prev_index: Option<usize>,
+    },
+}
+
 #[derive(Clone)]
 enum Pending {
     Nav,
     CheckUpdates,
-    Theme(ColorScheme),
+    Theme {
+        prev: ColorScheme,
+        target: ColorScheme,
+    },
+    SetLanguage {
+        prev: UiLocale,
+        target: UiLocale,
+    },
     Load,
     SplitArticle {
         rid: String,
         capture: Option<String>,
+        doc: Option<String>,
+        cursor: Option<String>,
         req_id: u64,
     },
     SplitVault {
@@ -50,7 +117,7 @@ enum Pending {
     },
     PollCompanion,
     ReadThrough(u64, Route),
-    Change(&'static str, u64),
+    Change(&'static str, u64, OptimisticRollback),
     Ask(u64, String, String),
     Capture(u64),
     Deliver(Delivery),
@@ -95,7 +162,9 @@ pub struct Desk {
     current: u64,
     detail_req: u64,
     vault_req: u64,
+    lang_req: u64,
     epoch: u64,
+    pub locale: UiLocale,
     pub nav: Nav,
     pub route: Route,
     pub page: Page,
@@ -196,18 +265,23 @@ pub struct Desk {
     pub unplaced: bool,
     pub player: Rc<RefCell<crate::player::PlayerController>>,
     pub notice: Option<String>,
+    translation_notice_active: bool,
     pub connected: bool,
     pub show_connection: bool,
     pub scroll: ScrollHandle,
     pub focus: FocusHandle,
     pub sample: bool,
     pub image_cache: Entity<crate::image_cache::BoundedLruImageCache>,
+    window_active: bool,
+    page_cache: VecDeque<SwrPageEntry>,
+    split_cache: VecDeque<SplitCacheEntry>,
     _subscriptions: Vec<Subscription>,
     bridge_task: Option<Task<()>>,
     poll: Option<Task<()>>,
     nav_poll: Option<Task<()>>,
     embedding_poll: Option<Task<()>>,
     debounce: Option<Task<()>>,
+    card_step_debounce: Option<Task<()>>,
     drafts: HashMap<String, String>,
     draft_key: String,
     note_drafts: HashMap<(String, Option<String>), String>,
@@ -215,22 +289,63 @@ pub struct Desk {
 }
 
 impl Desk {
+    #[inline(always)]
+    pub const fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        i18n::t(self.locale, zh, en)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sample = crate::bridge::sample_mode();
-        let (bridge, replies) = Bridge::connect();
-        Self::build(bridge, replies, sample, true, window, cx)
+        let locale = crate::bridge::initial_locale();
+        let (bridge, replies) = Bridge::connect(locale);
+        Self::build(bridge, replies, sample, locale, true, window, cx)
     }
 
     #[cfg(all(test, feature = "ui-test"))]
     pub(crate) fn new_detached(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (bridge, replies) = Bridge::disconnected();
-        Self::build(bridge, replies, true, false, window, cx)
+        Self::build(bridge, replies, true, UiLocale::ZhCn, false, window, cx)
+    }
+
+    fn composer_placeholder(locale: UiLocale, sample: bool) -> &'static str {
+        if sample {
+            i18n::t(
+                locale,
+                "搜体验库原文和笔记，问答示例见左侧最近对话…",
+                "Search sample texts & notes; see Recent Chats for Q&A examples…",
+            )
+        } else {
+            i18n::t(locale, "向纸燕提问…", "Ask Siftark…")
+        }
+    }
+
+    pub(super) fn search_placeholder(locale: UiLocale, route: &Route) -> &'static str {
+        if matches!(route, Route::History(..)) {
+            i18n::t(
+                locale,
+                "搜索问题、回答和资料范围",
+                "Search questions, answers, and scopes",
+            )
+        } else if matches!(route, Route::Notebook(..)) {
+            i18n::t(
+                locale,
+                "搜索摘录、笔记或文章标题",
+                "Search clippings, notes, or titles",
+            )
+        } else {
+            i18n::t(
+                locale,
+                "搜索标题、正文和笔记",
+                "Search titles, content, and notes",
+            )
+        }
     }
 
     fn build(
         bridge: Bridge,
         replies: async_channel::Receiver<Reply>,
         sample: bool,
+        locale: UiLocale,
         connect_on_start: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -240,52 +355,120 @@ impl Desk {
         let input = |hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(hint))
         };
-        let search = input("搜索标题、正文和笔记", window, cx);
-        let address = input("粘贴链接或分享文字", window, cx);
-        let source = input("粘贴公开 RSS 或 Atom 地址", window, cx);
-        let lines =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("每行一条链接，最多 20 条…"));
-        let purpose = input("为什么收藏它？（选填）", window, cx);
-        let new_topic = input("新专题名称", window, cx);
-        let topic_rename_input = input("输入新名称", window, cx);
-        let title_input = input("自定义标题", window, cx);
-        let tag_input = input("新标签", window, cx);
-        let note = cx.new(|cx| TextareaState::new(window, cx).placeholder("记下你的想法…"));
-        let note_edit = cx.new(|cx| TextareaState::new(window, cx).placeholder("编辑笔记内容…"));
-        let response =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("用自己的话写下你记得的意思…"));
+        let search = input(
+            i18n::t(
+                locale,
+                "搜索标题、正文和笔记",
+                "Search titles, content, and notes",
+            ),
+            window,
+            cx,
+        );
+        let address = input(
+            i18n::t(locale, "粘贴链接或分享文字", "Paste a link or shared text"),
+            window,
+            cx,
+        );
+        let source = input(
+            i18n::t(
+                locale,
+                "粘贴公开 RSS 或 Atom 地址",
+                "Paste a public RSS or Atom feed URL",
+            ),
+            window,
+            cx,
+        );
+        let lines = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(i18n::t(
+                locale,
+                "每行一条链接，最多 20 条…",
+                "One URL per line, up to 20…",
+            ))
+        });
+        let purpose = input(
+            i18n::t(
+                locale,
+                "为什么收藏它？（选填）",
+                "Why save this? (optional)",
+            ),
+            window,
+            cx,
+        );
+        let new_topic = input(i18n::t(locale, "新专题名称", "New topic name"), window, cx);
+        let topic_rename_input = input(i18n::t(locale, "输入新名称", "Enter new name"), window, cx);
+        let title_input = input(i18n::t(locale, "自定义标题", "Custom title"), window, cx);
+        let tag_input = input(i18n::t(locale, "新标签", "New tag"), window, cx);
+        let note = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(i18n::t(
+                locale,
+                "记下你的想法…",
+                "Write down your thoughts…",
+            ))
+        });
+        let note_edit = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(i18n::t(
+                locale,
+                "编辑笔记内容…",
+                "Edit note…",
+            ))
+        });
+        let response = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(i18n::t(
+                locale,
+                "用自己的话写下你记得的意思…",
+                "Write what you recall in your own words…",
+            ))
+        });
         let tx_endpoint_input = input("http://127.0.0.1:8000/v1", window, cx);
         let tx_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("可选 API Key")
+                .placeholder(i18n::t(locale, "可选 API Key", "Optional API Key"))
                 .masked(true)
         });
         let search_url_input = input("https://searx.example.com", window, cx);
         let search_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API Key（留空保留已有或用环境变量）")
+                .placeholder(i18n::t(
+                    locale,
+                    "API Key（留空保留已有或用环境变量）",
+                    "API Key (leave blank to keep existing or use env var)",
+                ))
                 .masked(true)
         });
-        let hf_endpoint_input = input("可选镜像（例如 https://hf-mirror.com）", window, cx);
-        let price_input = input("输入/百万", window, cx);
-        let price_output = input("输出/百万", window, cx);
-        let price_cache = input("缓存/百万", window, cx);
+        let hf_endpoint_input = input(
+            i18n::t(
+                locale,
+                "可选镜像（例如 https://hf-mirror.com）",
+                "Optional mirror (e.g. https://hf-mirror.com)",
+            ),
+            window,
+            cx,
+        );
+        let price_input = input(i18n::t(locale, "输入/百万", "Input / 1M"), window, cx);
+        let price_output = input(i18n::t(locale, "输出/百万", "Output / 1M"), window, cx);
+        let price_cache = input(i18n::t(locale, "缓存/百万", "Cache / 1M"), window, cx);
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .submit_on_enter(true)
-                .placeholder(if sample {
-                    "搜体验库原文和笔记，问答示例见左侧最近对话…"
-                } else {
-                    "向纸燕提问…"
-                })
+                .placeholder(Self::composer_placeholder(locale, sample))
                 .auto_grow(1, 5)
         });
         let subscriptions = vec![
-            cx.observe_window_activation(window, |s, w, _| {
+            cx.observe_window_activation(window, |s, w, cx| {
                 // Browser extensions and background jobs write while the window is behind another app.
-                // Refresh lists, Activity, and Article in place, leaving scroll and drafts intact.
-                if w.is_window_active() && !s.sample && !s.busy() && s.connected {
-                    s.silent_refresh_current();
+                // Pause timers while occluded/inactive; refresh immediately upon activation.
+                let active = w.is_window_active();
+                s.window_active = active;
+                if active {
+                    if !s.sample && s.connected {
+                        if !s.busy() {
+                            s.silent_refresh_current();
+                        }
+                        s.schedule_nav_poll(cx);
+                    }
+                } else {
+                    s.nav_poll = None;
+                    s.poll = None;
                 }
             }),
             cx.observe_window_appearance(window, |s, w, cx| {
@@ -334,6 +517,20 @@ impl Desk {
                     s.act(Act::AddTopic(None), w, cx)
                 }
             }),
+            cx.subscribe_in(
+                &topic_rename_input,
+                window,
+                |s, _, event: &InputEvent, w, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        s.act(Act::SaveRenameTopic, w, cx)
+                    }
+                },
+            ),
+            cx.subscribe_in(&title_input, window, |s, _, event: &InputEvent, w, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    s.act(Act::Metadata("title"), w, cx)
+                }
+            }),
             cx.subscribe_in(&tag_input, window, |s, _, event: &InputEvent, w, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     s.act(Act::Metadata("tag"), w, cx)
@@ -357,14 +554,20 @@ impl Desk {
             None
         };
         let image_cache = crate::image_cache::BoundedLruImageCache::new(cx);
+        let nav = Nav {
+            ui_language: locale,
+            ..Nav::default()
+        };
         let mut s = Self {
             bridge,
             pending: HashMap::new(),
             current: 0,
             detail_req: 0,
             vault_req: 0,
+            lang_req: 0,
             epoch: 0,
-            nav: Nav::default(),
+            locale,
+            nav,
             route: Route::Today(0, 0),
             page: Page::Loading,
             split_selected: None,
@@ -466,18 +669,23 @@ impl Desk {
             unplaced: false,
             player: Rc::new(RefCell::new(crate::player::PlayerController::default())),
             notice: None,
+            translation_notice_active: false,
             connected: true,
             show_connection: false,
             scroll: ScrollHandle::new(),
             focus,
             sample,
             image_cache,
+            window_active: true,
+            page_cache: VecDeque::new(),
+            split_cache: VecDeque::new(),
             _subscriptions: subscriptions,
             bridge_task,
             poll: None,
             nav_poll: None,
             embedding_poll: None,
             debounce: None,
+            card_step_debounce: None,
             drafts: HashMap::new(),
             draft_key: "topic/".into(),
         };
@@ -487,6 +695,323 @@ impl Desk {
             s.schedule_nav_poll(cx);
         }
         s
+    }
+
+    pub(super) fn sync_input_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.locale;
+        let search_hint = Self::search_placeholder(locale, &self.route);
+        self.search
+            .update(cx, |i, cx| i.set_placeholder(search_hint, window, cx));
+        self.address.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(locale, "粘贴链接或分享文字", "Paste a link or shared text"),
+                window,
+                cx,
+            )
+        });
+        self.collect.source.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "粘贴公开 RSS 或 Atom 地址",
+                    "Paste a public RSS or Atom feed URL",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.collect.lines.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "每行一条链接，最多 20 条…",
+                    "One URL per line, up to 20…",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.purpose.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "为什么收藏它？（选填）",
+                    "Why save this? (optional)",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.new_topic.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "新专题名称", "New topic name"), window, cx)
+        });
+        self.topic_rename_input.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "输入新名称", "Enter new name"), window, cx)
+        });
+        self.title_input.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "自定义标题", "Custom title"), window, cx)
+        });
+        self.tag_input.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "新标签", "New tag"), window, cx)
+        });
+        self.note.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(locale, "记下你的想法…", "Write down your thoughts…"),
+                window,
+                cx,
+            )
+        });
+        self.note_edit.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "编辑笔记内容…", "Edit note…"), window, cx)
+        });
+        self.response.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "用自己的话写下你记得的意思…",
+                    "Write what you recall in your own words…",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.tx_key_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(locale, "可选 API Key", "Optional API Key"),
+                window,
+                cx,
+            )
+        });
+        self.search_key_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "API Key（留空保留已有或用环境变量）",
+                    "API Key (leave blank to keep existing or use env var)",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.hf_endpoint_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                i18n::t(
+                    locale,
+                    "可选镜像（例如 https://hf-mirror.com）",
+                    "Optional mirror (e.g. https://hf-mirror.com)",
+                ),
+                window,
+                cx,
+            )
+        });
+        self.price_input.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "输入/百万", "Input / 1M"), window, cx)
+        });
+        self.price_output.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "输出/百万", "Output / 1M"), window, cx)
+        });
+        self.price_cache.update(cx, |i, cx| {
+            i.set_placeholder(i18n::t(locale, "缓存/百万", "Cache / 1M"), window, cx)
+        });
+        self.composer.update(cx, |i, cx| {
+            i.set_placeholder(Self::composer_placeholder(locale, self.sample), window, cx)
+        });
+        match &self.ai.editor {
+            Some(Editor::Provider { name, key, .. }) => {
+                name.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        i18n::t(locale, "例如  我的模型服务", "e.g. My Model Provider"),
+                        window,
+                        cx,
+                    )
+                });
+                key.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        i18n::t(
+                            locale,
+                            "只保存在这台电脑（本地回环服务可留空）",
+                            "Stored locally only (leave blank for loopback)",
+                        ),
+                        window,
+                        cx,
+                    )
+                });
+            }
+            Some(Editor::Model {
+                name,
+                model,
+                context,
+                output,
+                ..
+            }) => {
+                name.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        i18n::t(
+                            locale,
+                            "显示名称（留空使用 ID）",
+                            "Display name (defaults to ID)",
+                        ),
+                        window,
+                        cx,
+                    )
+                });
+                model.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        i18n::t(locale, "供应商提供的完整模型 ID", "Full provider model ID"),
+                        window,
+                        cx,
+                    )
+                });
+                context.update(cx, |i, cx| {
+                    i.set_placeholder(i18n::t(locale, "上下文", "Context"), window, cx)
+                });
+                output.update(cx, |i, cx| {
+                    i.set_placeholder(i18n::t(locale, "最大输出", "Max output"), window, cx)
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn apply_locale(&mut self, locale: UiLocale, window: &mut Window, cx: &mut Context<Self>) {
+        self.locale = locale;
+        self.nav.ui_language = locale;
+        self.bridge.set_locale(locale);
+        cx.set_menus(i18n::app_menus(locale));
+        window.set_window_title(i18n::window_title(locale));
+        self.sync_input_placeholders(window, cx);
+        self.invalidate_caches();
+    }
+
+    pub(super) fn invalidate_caches(&mut self) {
+        self.page_cache.clear();
+        self.split_cache.clear();
+    }
+
+    pub(super) fn evict_split_article(&mut self, rid: &str) {
+        self.split_cache.retain(|entry| entry.key.rid != rid);
+    }
+
+    pub(super) fn swr_key_for(&self, route: &Route) -> Option<SwrPageKey> {
+        if !route.is_swr_cacheable() {
+            return None;
+        }
+        Some(SwrPageKey {
+            route: route.clone(),
+            locale: self.locale,
+            shelf_unread: if matches!(route, Route::Shelf(..)) {
+                self.shelf_unread
+            } else {
+                false
+            },
+            shelf_pinned: if matches!(route, Route::Shelf(..)) {
+                self.shelf_pinned
+            } else {
+                false
+            },
+            shelf_tag: if matches!(route, Route::Shelf(..)) {
+                self.shelf_tag.clone()
+            } else {
+                None
+            },
+            shelf_sort: if matches!(route, Route::Shelf(..)) {
+                self.shelf_sort
+            } else {
+                "created"
+            },
+            shelf_order: if matches!(route, Route::Shelf(..)) {
+                self.shelf_order
+            } else {
+                "desc"
+            },
+            activity_filter: if matches!(route, Route::Activity(_)) {
+                self.activity_filter
+            } else {
+                ActivityFilter::Active
+            },
+        })
+    }
+
+    pub(super) fn lookup_swr_page(&mut self, route: &Route) -> Option<Page> {
+        let key = self.swr_key_for(route)?;
+        let pos = self
+            .page_cache
+            .iter()
+            .position(|entry| entry.key == key && entry.cursor == self.update_cursor)?;
+        let entry = self.page_cache.remove(pos)?;
+        let parsed = Page::parse(route, entry.data.clone()).ok();
+        self.page_cache.push_back(entry);
+        parsed
+    }
+
+    pub(super) fn remember_swr_page(&mut self, route: &Route, data: Value) {
+        let Some(key) = self.swr_key_for(route) else {
+            return;
+        };
+        self.page_cache.retain(|entry| entry.key != key);
+        self.page_cache.push_back(SwrPageEntry {
+            key,
+            cursor: self.update_cursor.clone(),
+            data,
+        });
+        while self.page_cache.len() > MAX_SWR_PAGE_CACHE {
+            self.page_cache.pop_front();
+        }
+    }
+
+    fn split_cache_key(&self, target: &Target, cursor: &Option<String>) -> SplitCacheKey {
+        SplitCacheKey {
+            rid: target.id.clone(),
+            capture: target.capture.clone(),
+            doc: target.doc.clone(),
+            cursor: cursor.clone(),
+            locale: self.locale,
+        }
+    }
+
+    pub(super) fn has_cached_split_article(
+        &self,
+        target: &Target,
+        cursor: &Option<String>,
+    ) -> bool {
+        let key = self.split_cache_key(target, cursor);
+        self.split_cache
+            .iter()
+            .any(|entry| entry.key == key && entry.cursor == self.update_cursor)
+    }
+
+    pub(super) fn lookup_split_article(
+        &mut self,
+        target: &Target,
+        cursor: &Option<String>,
+    ) -> Option<Article> {
+        let key = self.split_cache_key(target, cursor);
+        let pos = self
+            .split_cache
+            .iter()
+            .position(|entry| entry.key == key && entry.cursor == self.update_cursor)?;
+        let entry = self.split_cache.remove(pos)?;
+        let parsed = serde_json::from_value::<Article>(entry.data.clone()).ok();
+        self.split_cache.push_back(entry);
+        parsed
+    }
+
+    pub(super) fn remember_split_article(
+        &mut self,
+        target: &Target,
+        cursor: &Option<String>,
+        data: Value,
+    ) {
+        let key = self.split_cache_key(target, cursor);
+        self.split_cache.retain(|entry| entry.key != key);
+        self.split_cache.push_back(SplitCacheEntry {
+            key,
+            cursor: self.update_cursor.clone(),
+            data,
+        });
+        while self.split_cache.len() > MAX_SPLIT_ARTICLE_CACHE {
+            self.split_cache.pop_front();
+        }
     }
 
     fn spawn_bridge_reader(
@@ -507,9 +1032,15 @@ impl Desk {
                 s.connected = false;
                 s.pending.clear();
                 if !matches!(s.page, Page::Error(_)) {
-                    s.page = Page::Error(
-                        "本机服务已退出，请重新打开纸燕。未完成的操作不会自动重发。".into(),
+                    let base = s.t(
+                        "本机服务已退出，请重新打开纸燕。未完成的操作不会自动重发。",
+                        "Local service exited unexpectedly. Please reopen Siftark. Unfinished actions will not be retried automatically.",
                     );
+                    let msg = match s.bridge.stderr_summary() {
+                        Some(tail) => format!("{base}\n\n{tail}"),
+                        None => base.to_owned(),
+                    };
+                    s.page = Page::Error(msg);
                 }
                 cx.notify();
             });
@@ -527,15 +1058,20 @@ impl Desk {
         self.nav_poll = None;
         self.embedding_poll = None;
         self.debounce = None;
+        self.card_step_debounce = None;
         self.bridge_task = None;
         self.pending.clear();
+        self.invalidate_caches();
         self.player.borrow_mut().stop();
-        let (bridge, replies) = Bridge::connect_with(sample, root_override);
+        let (bridge, replies) = Bridge::connect_with(sample, root_override, self.locale);
         self.bridge = bridge;
         self.bridge_task = Some(Self::spawn_bridge_reader(replies, window, cx));
         self.sample = sample;
         self.connected = true;
-        self.nav = Nav::default();
+        self.nav = Nav {
+            ui_language: self.locale,
+            ..Nav::default()
+        };
         self.panel = None;
         self.preview = None;
         self.exported = None;
@@ -560,6 +1096,7 @@ impl Desk {
         self.upgrading_vault = false;
         self.last_focus = None;
         self.sample_partial_error = false;
+        self.translation_notice_active = false;
         self.ai.editor = None;
         self.ai.reset_turn();
         self.ai.clear_choices();
@@ -600,15 +1137,7 @@ impl Desk {
         self.response
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.composer.update(cx, |input, cx| {
-            input.set_placeholder(
-                if sample {
-                    "搜体验库原文和笔记，问答示例见左侧最近对话…"
-                } else {
-                    "向纸燕提问…"
-                },
-                window,
-                cx,
-            );
+            input.set_placeholder(Self::composer_placeholder(self.locale, sample), window, cx);
             input.set_value("", window, cx);
         });
         self.intent = if sample { "site_entry" } else { "page" };
@@ -681,6 +1210,7 @@ impl Desk {
                     | Page::Notebook(_)
                     | Page::Activity(_)
                     | Page::Article(_)
+                    | Page::Chat(_)
             )
         {
             self.load();
@@ -717,11 +1247,15 @@ impl Desk {
     }
 
     pub(super) fn schedule_nav_poll(&mut self, cx: &mut Context<Self>) {
-        if self.sample {
+        if self.sample || !self.window_active {
             self.nav_poll = None;
             return;
         }
-        let wait = if self.has_active_work() {
+        // Consolidate timers: when an active per-view poll is already running at 900ms,
+        // keep update probing gentler so two timers never stack back-to-back.
+        let wait = if self.poll.is_some() {
+            Duration::from_millis(2500)
+        } else if self.has_active_work() {
             Duration::from_millis(900)
         } else {
             Duration::from_millis(2000)
@@ -729,7 +1263,11 @@ impl Desk {
         self.nav_poll = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |s, cx| {
-                if !s.sample && s.connected && !s.busy() {
+                if !s.window_active || s.sample {
+                    s.nav_poll = None;
+                    return;
+                }
+                if s.connected && !s.busy() {
                     let already_checking = s
                         .pending
                         .values()
@@ -869,6 +1407,7 @@ impl Desk {
         }
     }
     pub(super) fn clear_split(&mut self) {
+        self.card_step_debounce = None;
         self.split_selected = None;
         self.split_cursor = None;
         self.split_article = SplitDetail::Idle;
@@ -879,6 +1418,38 @@ impl Desk {
         self.vault_req = 0;
         self.resume_detail_scroll = None;
         self.detail_scroll = ScrollHandle::new();
+    }
+    pub(super) fn open_split_article(
+        &mut self,
+        target: Target,
+        cursor: Option<String>,
+        keep_scroll: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cached) = self.lookup_split_article(&target, &cursor) {
+            self.detail_req = 0;
+            self.split_selected = Some(target);
+            self.split_cursor = cursor;
+            if !keep_scroll {
+                self.detail_scroll = ScrollHandle::new();
+            }
+            let again = self.apply_split_article_ready(cached, window, cx);
+            if again && self.window_active {
+                self.poll = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+                    let _ = this.update(cx, |s, _| {
+                        if s.window_active && matches!(s.page, Page::Shelf(_)) {
+                            s.reload_split_article();
+                        }
+                    });
+                }));
+            }
+            return;
+        }
+        self.load_split_article(target, cursor, keep_scroll, false);
     }
     pub(super) fn load_split_article(
         &mut self,
@@ -898,6 +1469,8 @@ impl Desk {
             Pending::SplitArticle {
                 rid: target.id.clone(),
                 capture: target.capture.clone(),
+                doc: target.doc.clone(),
+                cursor: cursor.clone(),
                 req_id: 0,
             },
         );
@@ -963,7 +1536,7 @@ impl Desk {
                 Pending::Ask(..)
                     | Pending::Capture(_)
                     | Pending::Change(..)
-                    | Pending::Theme(_)
+                    | Pending::Theme { .. }
                     | Pending::ReadThrough(..)
             )
         })
@@ -1118,6 +1691,8 @@ impl Desk {
             Pending::SplitArticle {
                 rid: "r6-b04-video-b".into(),
                 capture: Some("r6-b04-cap-b-v1".into()),
+                doc: None,
+                cursor: None,
                 req_id,
             },
         );
@@ -1126,6 +1701,9 @@ impl Desk {
                 id: req_id,
                 error: None,
                 data: Some(video_json),
+                code: None,
+                fatal: false,
+                sample_partial: false,
             },
             w,
             cx,
@@ -1177,6 +1755,9 @@ impl Desk {
                     "page": 1,
                     "pages": 1
                 })),
+                code: None,
+                fatal: false,
+                sample_partial: false,
             },
             w,
             cx,
@@ -1258,6 +1839,9 @@ impl Desk {
                     "page": 1,
                     "pages": 1
                 })),
+                code: None,
+                fatal: false,
+                sample_partial: false,
             },
             w,
             cx,
@@ -1283,6 +1867,9 @@ impl Desk {
                 id: ask_id,
                 error: None,
                 data: Some(json!({"session_id": "sess-from-a"})),
+                code: None,
+                fatal: false,
+                sample_partial: false,
             },
             w,
             cx,
@@ -1312,6 +1899,7 @@ impl Desk {
         self.note_drafts = orig_note_drafts;
         self.last_focus = orig_last_focus;
         self.poll = orig_poll;
+        self.invalidate_caches();
         self.composer
             .update(cx, |i, cx| i.set_value(orig_composer, w, cx));
     }

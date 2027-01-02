@@ -1,6 +1,7 @@
 mod assets;
 mod bridge;
 mod desk;
+mod i18n;
 mod image_cache;
 mod player;
 mod protocol;
@@ -87,43 +88,8 @@ fn main() {
                 }
             })
             .detach();
-            cx.set_menus([
-                Menu {
-                    disabled: false,
-                    name: "纸燕".into(),
-                    items: vec![
-                        MenuItem::action("AI 与用量…", OpenSettings),
-                        MenuItem::action("退出纸燕", Quit),
-                    ],
-                },
-                Menu {
-                    disabled: false,
-                    name: "资料".into(),
-                    items: vec![
-                        MenuItem::action("新建收藏", AddClip),
-                        MenuItem::action("批量收藏", AddBatch),
-                        MenuItem::action("新对话", NewChat),
-                        MenuItem::action("全部对话", ChatHistory),
-                        MenuItem::action("搜索收藏", FindClips),
-                        MenuItem::action("今日选读", Today),
-                        MenuItem::action("全部收藏", Library),
-                        MenuItem::action("摘录本", Notebook),
-                        MenuItem::action("订阅收件", FeedInbox),
-                        MenuItem::action("浏览器剪藏", BrowserClips),
-                        MenuItem::action("整理进度", OpenActivity),
-                    ],
-                },
-                Menu {
-                    disabled: false,
-                    name: "显示".into(),
-                    items: vec![
-                        MenuItem::action("后退", Back),
-                        MenuItem::action("前进", Forward),
-                        MenuItem::action("显示或隐藏侧栏", ToggleSidebar),
-                        MenuItem::action("刷新", Refresh),
-                    ],
-                },
-            ]);
+            let initial_locale = bridge::initial_locale();
+            cx.set_menus(i18n::app_menus(initial_locale));
             let dimensions = size(px(1190.), px(800.));
             let bounds = Bounds::centered(None, dimensions, cx);
             cx.open_window(
@@ -131,7 +97,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(810.), px(590.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("纸燕 · Siftark".into()),
+                        title: Some(i18n::window_title(initial_locale).into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(17.), px(19.))),
                     }),

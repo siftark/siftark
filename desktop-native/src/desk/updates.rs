@@ -91,6 +91,7 @@ impl Desk {
     }
 
     pub(super) fn receive_feed(&mut self, url: String, epoch: u64, reply: Reply) {
+        let locale = self.locale;
         let index = reply
             .data
             .and_then(|v| serde_json::from_value::<FeedIndex>(v).ok());
@@ -101,9 +102,14 @@ impl Desk {
             // mix it with this group's refreshed entries.
             self.collect.updates.errors.insert(
                 url,
-                reply
-                    .error
-                    .unwrap_or_else(|| "无法识别返回的目录。".to_owned()),
+                reply.error.unwrap_or_else(|| {
+                    crate::i18n::t(
+                        locale,
+                        "无法识别返回的目录。",
+                        "Unrecognized feed response.",
+                    )
+                    .to_owned()
+                }),
             );
         }
         if epoch != self.epoch {
@@ -111,7 +117,13 @@ impl Desk {
         }
         if self.collect.updates.pending.is_empty() {
             if self.collect.updates.stopping {
-                self.notice = Some("已停止检查。已读取的目录仍可查看。".into());
+                self.notice = Some(
+                    self.t(
+                        "已停止检查。已读取的目录仍可查看。",
+                        "Stopped checking feeds. Already-fetched feeds remain available.",
+                    )
+                    .into(),
+                );
             }
         } else {
             self.next_source();

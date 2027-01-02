@@ -1,5 +1,6 @@
 //! Window-local drafts. Only stable IDs cross into chat requests.
 use super::*;
+use crate::i18n::{self, UiLocale};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum AiTab {
@@ -125,15 +126,20 @@ pub fn is_loopback_base_url(raw: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
-pub fn effort_label(id: &str) -> &'static str {
-    match id {
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "max" => "最高",
-        _ => "关闭",
+pub const fn effort_label_for(locale: UiLocale, id: &str) -> &'static str {
+    match id.as_bytes() {
+        b"low" => i18n::t(locale, "低", "Low"),
+        b"medium" => i18n::t(locale, "中", "Medium"),
+        b"high" => i18n::t(locale, "高", "High"),
+        b"max" => i18n::t(locale, "最高", "Max"),
+        _ => i18n::t(locale, "关闭", "Off"),
     }
 }
+
+pub fn effort_label(id: &str) -> &'static str {
+    effort_label_for(UiLocale::ZhCn, id)
+}
+
 pub fn wire_levels(wire: &str) -> &'static [&'static str] {
     match wire {
         "deepseek" => &["off", "low", "high", "max"],
@@ -258,11 +264,18 @@ impl Desk {
         }
         use AiAction::*;
         if self.busy() && !matches!(action, Close) {
-            self.notice = Some("正在处理上一项操作，请稍后再试。".into());
+            self.notice = Some(
+                self.t(
+                    "正在处理上一项操作，请稍后再试。",
+                    "Another operation is still in progress. Please wait.",
+                )
+                .into(),
+            );
             return;
         }
         let version = self.book().revision.clone();
         self.notice = None;
+        self.translation_notice_active = false;
         match action {
             Close => {
                 self.ai.editor = None;
@@ -277,8 +290,13 @@ impl Desk {
                     && tab != AiTab::Transcription
                     && self.tx_dirty
                 {
-                    self.notice =
-                        Some("「视频与转写」有未保存修改，已暂留草稿；切回可继续保存。".into());
+                    self.notice = Some(
+                        self.t(
+                            "「视频与转写」有未保存修改，已暂留草稿；切回可继续保存。",
+                            "Unsaved changes in Video & Transcription were kept as a draft; switch back to save.",
+                        )
+                        .into(),
+                    );
                 }
                 if !matches!(self.route, Route::Settings(_)) {
                     self.pending_ai_tab = Some(tab);
@@ -365,7 +383,13 @@ impl Desk {
                     return;
                 };
                 if !(p.enabled && (p.has_key || p.allow_local_http) && m.enabled && m.tools) {
-                    self.notice = Some("请先启用连接、填写密钥并核对工具能力。".into());
+                    self.notice = Some(
+                        self.t(
+                            "请先启用连接、填写密钥并核对工具能力。",
+                            "Enable this provider, add an API key, and verify tool support first.",
+                        )
+                        .into(),
+                    );
                     return;
                 }
                 let mut choice = self.choice();
@@ -391,18 +415,27 @@ impl Desk {
                     self.ai.x_vault = !self.ai.x_vault
                 }
                 "calc" if self.book().calc => self.ai.calc = !self.ai.calc,
-                _ => self.notice = Some("请先在 Agent 权限中允许此操作。".into()),
+                _ => {
+                    self.notice = Some(
+                        self.t(
+                            "请先在 Agent 权限中允许此操作。",
+                            "Allow this capability in Agent Permissions first.",
+                        )
+                        .into(),
+                    )
+                }
             },
             Provider(pid) => {
                 self.ai.provider = pid;
                 self.ai.editor = None;
             }
             EditProvider(id) => {
+                let locale = self.locale;
                 let p = self.book().providers.iter().find(|p| p.id == id);
                 self.ai.editor = Some(Editor::Provider {
                     name: input(
                         p.map_or("", |p| &p.name),
-                        "例如  我的模型服务",
+                        i18n::t(locale, "例如  我的模型服务", "e.g. My Model Provider"),
                         false,
                         w,
                         cx,
@@ -414,7 +447,17 @@ impl Desk {
                         w,
                         cx,
                     ),
-                    key: input("", "只保存在这台电脑（本地回环服务可留空）", true, w, cx),
+                    key: input(
+                        "",
+                        i18n::t(
+                            locale,
+                            "只保存在这台电脑（本地回环服务可留空）",
+                            "Stored locally only (leave blank for loopback)",
+                        ),
+                        true,
+                        w,
+                        cx,
+                    ),
                     enabled: p.is_none_or(|p| p.enabled),
                     unbind: false,
                     allow_local_http: p.is_some_and(|p| p.allow_local_http),
@@ -431,6 +474,7 @@ impl Desk {
                     self.ai.provider = p.id.clone();
                     self.ai_action(Tab(AiTab::Models), w, cx);
                 }
+                let locale = self.locale;
                 let Some(p) = self.supplier() else { return };
                 let draft = p
                     .models
@@ -450,10 +494,38 @@ impl Desk {
                     });
                 self.ai.editor = Some(Editor::Model {
                     pid: p.id.clone(),
-                    name: input(&draft.name, "显示名称（留空使用 ID）", false, w, cx),
-                    model: input(&draft.model, "供应商提供的完整模型 ID", false, w, cx),
-                    context: input(&draft.context.to_string(), "上下文", false, w, cx),
-                    output: input(&draft.output.to_string(), "最大输出", false, w, cx),
+                    name: input(
+                        &draft.name,
+                        i18n::t(
+                            locale,
+                            "显示名称（留空使用 ID）",
+                            "Display name (defaults to ID)",
+                        ),
+                        false,
+                        w,
+                        cx,
+                    ),
+                    model: input(
+                        &draft.model,
+                        i18n::t(locale, "供应商提供的完整模型 ID", "Full provider model ID"),
+                        false,
+                        w,
+                        cx,
+                    ),
+                    context: input(
+                        &draft.context.to_string(),
+                        i18n::t(locale, "上下文", "Context"),
+                        false,
+                        w,
+                        cx,
+                    ),
+                    output: input(
+                        &draft.output.to_string(),
+                        i18n::t(locale, "最大输出", "Max output"),
+                        false,
+                        w,
+                        cx,
+                    ),
                     draft,
                 });
                 self.ai.editing_revision = version;
@@ -470,6 +542,7 @@ impl Desk {
                 _ => {}
             },
             LocalPreset(kind) => {
+                let locale = self.locale;
                 if let Some(Editor::Provider {
                     name,
                     url,
@@ -478,9 +551,18 @@ impl Desk {
                 }) = &mut self.ai.editor
                 {
                     let (preset_name, preset_url) = match kind {
-                        "ollama" => ("Ollama (本地)", "http://127.0.0.1:11434/v1"),
-                        "lmstudio" => ("LM Studio (本地)", "http://127.0.0.1:1234/v1"),
-                        "omlx" => ("oMLX (本地)", "http://127.0.0.1:8000/v1"),
+                        "ollama" => (
+                            i18n::t(locale, "Ollama (本地)", "Ollama (Local)"),
+                            "http://127.0.0.1:11434/v1",
+                        ),
+                        "lmstudio" => (
+                            i18n::t(locale, "LM Studio (本地)", "LM Studio (Local)"),
+                            "http://127.0.0.1:1234/v1",
+                        ),
+                        "omlx" => (
+                            i18n::t(locale, "oMLX (本地)", "oMLX (Local)"),
+                            "http://127.0.0.1:8000/v1",
+                        ),
                         _ => return,
                     };
                     name.update(cx, |i, cx| i.set_value(preset_name.to_owned(), w, cx));
@@ -532,7 +614,8 @@ impl Desk {
                             "test_connection",
                             json!({"mid":mid,"version":version,"confirmed":true}),
                         );
-                        self.notice = Some("正在测试此连接…".into());
+                        self.notice =
+                            Some(self.t("正在测试此连接…", "Testing this connection…").into());
                     }
                 }
             }
@@ -559,7 +642,13 @@ impl Desk {
                 allow_local_http,
             }) => {
                 if read(name).is_empty() || read(url).is_empty() {
-                    self.notice = Some("请填写供应商名称和接口地址。".into());
+                    self.notice = Some(
+                        self.t(
+                            "请填写供应商名称和接口地址。",
+                            "Enter both provider name and base URL.",
+                        )
+                        .into(),
+                    );
                     return;
                 }
                 self.change(
@@ -585,7 +674,13 @@ impl Desk {
                 item.context = read(context).parse().unwrap_or_default();
                 item.output = read(output).parse().unwrap_or_default();
                 if item.model.is_empty() || item.model.chars().count() > 256 {
-                    self.notice = Some("请填写完整的模型 ID，最多 256 个字符。".into());
+                    self.notice = Some(
+                        self.t(
+                            "请填写完整的模型 ID，最多 256 个字符。",
+                            "Enter a valid model ID (up to 256 characters).",
+                        )
+                        .into(),
+                    );
                     return;
                 }
                 if !(2048..=16777216).contains(&item.context)
@@ -593,8 +688,11 @@ impl Desk {
                     || item.output > item.context - 1024
                 {
                     self.notice = Some(
-                        "容量无效。上下文至少 2048，预留最大输出后需保留 1024 个输入 Token。"
-                            .into(),
+                        self.t(
+                            "容量无效。上下文至少 2048，预留最大输出后需保留 1024 个输入 Token。",
+                            "Invalid token limits. Context must be at least 2048 with 1024 input tokens reserved after max output.",
+                        )
+                        .into(),
                     );
                     return;
                 }

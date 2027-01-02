@@ -1,6 +1,7 @@
 //! Explicit feed requests and a single-flight queue. Only the selected rows can
 //! become captures. A failed or interrupted request is never reissued on its own.
 use super::*;
+use crate::i18n::UiLocale;
 use std::collections::VecDeque;
 
 #[derive(Clone, PartialEq)]
@@ -129,7 +130,13 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         if self.collecting() || !self.collect.lines.read(cx).value().trim().is_empty() {
-            self.notice = Some("上一批链接还在“批量收藏”中。当前输入已保留。".into());
+            self.notice = Some(
+                self.t(
+                    "上一批链接还在“批量收藏”中。当前输入已保留。",
+                    "A previous batch of links is still open in Batch Collect. Your input was preserved.",
+                )
+                .into(),
+            );
             return;
         }
         self.collect
@@ -175,19 +182,32 @@ impl Desk {
         if matches!(action, Collect::StopGroup) && self.updating_group() {
             self.collect.updates.pending.clear();
             self.collect.updates.stopping = true;
-            self.notice = Some("读完当前来源后停止。".into());
+            self.notice = Some(
+                self.t(
+                    "读完当前来源后停止。",
+                    "Will stop after finishing the current feed.",
+                )
+                .into(),
+            );
             return;
         }
         if matches!(action, Collect::Stop) {
             self.collect.queue.clear();
             self.collect.pausing = true;
-            self.notice = Some("当前这条处理完就暂停，其余勾选保留。".into());
+            self.notice = Some(
+                self.t(
+                    "当前这条处理完就暂停，其余勾选保留。",
+                    "Will pause after the current link finishes; remaining selections stay checked.",
+                )
+                .into(),
+            );
             return;
         }
         if self.collecting() {
             return;
         }
         self.notice = None;
+        self.translation_notice_active = false;
         match action {
             Collect::Plan => {
                 let text = self.collect.lines.read(cx).value();
@@ -255,7 +275,13 @@ impl Desk {
                     _ => self.collect.source.read(cx).value().trim().to_owned(),
                 };
                 if url.is_empty() {
-                    self.notice = Some("先粘贴 RSS 或 Atom 订阅地址。".into());
+                    self.notice = Some(
+                        self.t(
+                            "先粘贴 RSS 或 Atom 订阅地址。",
+                            "Paste an RSS or Atom feed URL first.",
+                        )
+                        .into(),
+                    );
                     return;
                 }
                 self.request(
@@ -331,7 +357,13 @@ impl Desk {
             return;
         }
         let data = reply.data.unwrap_or_default();
-        self.notice = Some("本机数据与客户端版本不一致。".into());
+        self.notice = Some(
+            self.t(
+                "本机数据与客户端版本不一致。",
+                "Local service data format does not match this client version.",
+            )
+            .into(),
+        );
         match delivery {
             Delivery::Plan => {
                 if let Ok(mut plan) = serde_json::from_value::<LinkPlan>(data) {
@@ -366,6 +398,7 @@ impl Desk {
             Delivery::Follow => {
                 let message = data["message"].as_str().map(str::to_owned);
                 if let Ok(list) = serde_json::from_value::<SourceList>(data) {
+                    self.invalidate_caches();
                     if matches!(self.route, Route::Inbox(_) | Route::Updates(_)) {
                         self.current = 0;
                         self.page = Page::Inbox(list);
@@ -378,6 +411,7 @@ impl Desk {
     }
 
     fn complete_job(&mut self, job: Job, reply: Reply) {
+        let locale = self.locale;
         let Some(row) = self.collect.item(&job) else {
             return;
         };
@@ -403,13 +437,17 @@ impl Desk {
                     item.selected = false;
                 }
             }
+            self.invalidate_caches();
             self.refresh_nav();
         } else {
-            row.result = Some(
-                reply
-                    .error
-                    .unwrap_or_else(|| "状态未知，请先检查收藏。".into()),
-            );
+            row.result = Some(reply.error.unwrap_or_else(|| {
+                crate::i18n::t(
+                    locale,
+                    "状态未知，请先检查收藏。",
+                    "Status unknown. Please check your library first.",
+                )
+                .into()
+            }));
         }
         if let Job::Feed(url, i) = &job
             && (matches!(&self.route,Route::Inbox(Some(active)) if active==url)
@@ -425,12 +463,19 @@ impl Desk {
                 self.start_job(Job::Batch(next));
             } else if self.collect.pausing {
                 self.collect.pausing = false;
-                self.notice = Some(format!(
-                    "已暂停，还有 {} 条待收藏。",
-                    self.collect.selected()
-                ));
+                let remaining = self.collect.selected();
+                self.notice = Some(match self.locale {
+                    UiLocale::ZhCn => format!("已暂停，还有 {remaining} 条待收藏。"),
+                    UiLocale::EnUs => format!("Paused. {remaining} selected links remaining."),
+                });
             } else if self.route != Route::Batch {
-                self.notice = Some("本批处理结束，可在批量收藏中查看逐条结果。".into())
+                self.notice = Some(
+                    self.t(
+                        "本批处理结束，可在批量收藏中查看逐条结果。",
+                        "Batch finished. Open Batch Collect to review per-link results.",
+                    )
+                    .into(),
+                )
             }
         }
     }

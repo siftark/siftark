@@ -1,7 +1,9 @@
 //! Navigation and view models. Each page accepts only its own response.
+use crate::i18n::UiLocale;
 use crate::protocol::*;
 use serde_json::{Value, json};
-#[derive(Clone, Debug, PartialEq)]
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Filter {
     All,
     Unread,
@@ -9,7 +11,7 @@ pub enum Filter {
     Topic(String),
 }
 
-#[derive(Clone, Debug, Copy, PartialEq)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq)]
 pub enum SearchMode {
     Keyword,
     Semantic,
@@ -58,7 +60,7 @@ pub enum AskScope {
     Session(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Today(u32, usize),
     Notebook(String, &'static str, usize),
@@ -95,6 +97,17 @@ impl Route {
             Self::Shelf(Filter::Topic(t), ..) | Self::Search(_, Some(t), ..) => Some(t),
             _ => None,
         }
+    }
+    pub(super) fn is_swr_cacheable(&self) -> bool {
+        matches!(
+            self,
+            Self::Today(..)
+                | Self::Shelf(..)
+                | Self::Notebook(..)
+                | Self::Inbox(_)
+                | Self::Browser(..)
+                | Self::Activity(_)
+        )
     }
     pub(super) fn request(&self) -> Option<(&'static str, Value)> {
         Some(match self {
@@ -212,6 +225,8 @@ pub enum Act {
     ToggleSide,
     Theme,
     SetTheme(ColorScheme),
+    #[allow(dead_code)]
+    SetLanguage(UiLocale),
     SetLimits(Option<Limits>),
     Locate(Target),
     SelectCard(Target),
@@ -313,6 +328,7 @@ pub enum Act {
     SetSearchReadFilter(Option<&'static str>),
     SetSearchTagFilter(Option<String>),
     CardStep(i32),
+    OpenSelectedCard,
     CloseOrQuit,
     Escape,
 }

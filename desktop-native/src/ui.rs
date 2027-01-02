@@ -290,6 +290,11 @@ struct Ui<'a, 'b> {
     stream_w: f32,
 }
 impl Ui<'_, '_> {
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(super) const fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        self.d.t(zh, en)
+    }
     pub(super) fn vault_label(&self) -> &str {
         let raw = self.d.nav.features.vault_label.trim();
         if raw.is_empty() { "归档资料" } else { raw }
@@ -993,6 +998,7 @@ impl Render for Desk {
                 match event.keystroke.key.as_str() {
                     "j" | "down" => s.act(Act::CardStep(1), w, cx),
                     "k" | "up" => s.act(Act::CardStep(-1), w, cx),
+                    "enter" => s.act(Act::OpenSelectedCard, w, cx),
                     _ => {}
                 }
             }))

@@ -11,6 +11,12 @@ pub(super) struct MockPlayer {
     pub(super) embed_rules: Vec<EmbedRule>,
     #[allow(dead_code)]
     pub(super) destroyed_count: usize,
+    #[allow(dead_code)]
+    pub(super) load_count: usize,
+    #[allow(dead_code)]
+    pub(super) seek_count: usize,
+    #[allow(dead_code)]
+    pub(super) last_seek_secs: Option<u32>,
 }
 
 impl MockPlayer {
@@ -24,8 +30,17 @@ impl MockPlayer {
         _cx: &mut App,
         url: &str,
         seek_nonce: u64,
+        seek_secs: Option<u32>,
     ) -> AnyElement {
+        let already_loaded = self.loaded_url.is_some();
         if self.loaded_url.as_deref() != Some(url) || self.loaded_nonce != seek_nonce {
+            if already_loaded && let Some(secs) = seek_secs {
+                self.seek_count += 1;
+                self.last_seek_secs = Some(secs);
+            } else {
+                self.load_count += 1;
+                self.last_seek_secs = None;
+            }
             self.loaded_url = Some(url.to_owned());
             self.loaded_nonce = seek_nonce;
         }
