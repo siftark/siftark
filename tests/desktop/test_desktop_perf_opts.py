@@ -215,10 +215,16 @@ def test_prefers_contain_cache_and_thumbnail_lifecycle(tmp_path):
             assert count == 1
             assert not (root / "cache" / "thumbs").exists()
 
-            # Normal mode creates <=720px WEBP under cache/thumbs/.
-            thumb, contain, count = media_preview.resolve_card_media(db, root, rid, cid)
+            # Normal mode returns original immediately on first paint and builds <=720px WEBP
+            # in the background, serving the cached WEBP on subsequent hits.
+            first_thumb, contain, count = media_preview.resolve_card_media(db, root, rid, cid)
             assert count == 1
             assert contain is False
+            assert first_thumb == str(src_path)
+            assert media_preview.wait_for_thumbnails(timeout=5.0)
+            thumb, contain2, count2 = media_preview.resolve_card_media(db, root, rid, cid)
+            assert count2 == 1
+            assert contain2 is False
             assert thumb is not None and thumb.endswith("_720.webp")
             thumb_path = Path(thumb)
             assert thumb_path.is_relative_to(root / "cache" / "thumbs")
@@ -232,6 +238,9 @@ def test_prefers_contain_cache_and_thumbnail_lifecycle(tmp_path):
             )
             small_thumb, _, _ = media_preview.resolve_card_media(db, root, s_rid, s_cid)
             assert small_thumb == str(s_path)
+            assert media_preview.wait_for_thumbnails(timeout=5.0)
+            small_thumb2, _, _ = media_preview.resolve_card_media(db, root, s_rid, s_cid)
+            assert small_thumb2 == str(s_path)
 
             # Read-only / mkdir OSError falls back cleanly to original.
             r_rid, r_cid, r_path = _insert_capture_with_image(
@@ -239,7 +248,10 @@ def test_prefers_contain_cache_and_thumbnail_lifecycle(tmp_path):
             )
             with patch.object(Path, "mkdir", side_effect=OSError("read-only")):
                 ro_thumb, _, _ = media_preview.resolve_card_media(db, root, r_rid, r_cid)
+                assert media_preview.wait_for_thumbnails(timeout=5.0)
+                ro_thumb2, _, _ = media_preview.resolve_card_media(db, root, r_rid, r_cid)
             assert ro_thumb == str(r_path)
+            assert ro_thumb2 == str(r_path)
 
         # Symlinked cache/thumbs dir is rejected cleanly.
         w_sym = _make_workspace(tmp_path / "symvault")

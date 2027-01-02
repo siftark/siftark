@@ -9,6 +9,7 @@ from pydantic import Field
 
 from siftark.application.collection import CollectionError, check_links
 from siftark.application.workspace import Workspace
+from siftark.i18n import tr
 from siftark.policy import NetworkGuard
 from siftark.service import subscriptions as lists
 
@@ -17,19 +18,25 @@ EXAMPLE = "https://journal.example/feed.xml"
 
 def _example_feed() -> dict:
     return {
-        "title": "城市来信 · 示例",
+        "title": tr("城市来信 · 示例", "City Letters · Sample"),
         "skipped": 0,
         "items": [
             {
                 "url": "https://journal.example/tide",
-                "title": "在潮水退去以后",
-                "summary": "河岸边小小的石阶，记录着水位每天的变化。",
+                "title": tr("在潮水退去以后", "After the Tide Recedes"),
+                "summary": tr(
+                    "河岸边小小的石阶，记录着水位每天的变化。",
+                    "Small stone steps along the river record daily shifts in the water level.",
+                ),
                 "date": "",
             },
             {
                 "url": "https://journal.example/clock",
-                "title": "把钟放在书桌背后",
-                "summary": "时间从视线里移开后，阅读的节奏会发生什么变化？",
+                "title": tr("把钟放在书桌背后", "Putting the Clock Behind the Desk"),
+                "summary": tr(
+                    "时间从视线里移开后，阅读的节奏会发生什么变化？",
+                    "How does the pace of reading change once the clock is out of sight?",
+                ),
                 "date": "",
             },
         ],
@@ -50,7 +57,13 @@ def preview_feed(workspace: Workspace, url: Address) -> dict:
 
     if workspace.sample:
         if url != EXAMPLE:
-            raise CollectionError("体验库只演示内置订阅，不读取外部目录。")
+            raise CollectionError(
+                tr(
+                    "体验库只演示内置订阅，不读取外部目录。",
+                    "Sample library only previews the built-in feed "
+                    "and does not fetch external feeds.",
+                )
+            )
         feed = _example_feed()
     else:
         service = workspace.service
@@ -76,26 +89,53 @@ def follow_feed(
 ) -> dict:
     feed = lists.source(url, title)
     if workspace.sample and url != EXAMPLE:
-        raise CollectionError("体验库只演示内置订阅，不读取外部目录。")
+        raise CollectionError(
+            tr(
+                "体验库只演示内置订阅，不读取外部目录。",
+                "Sample library only previews the built-in feed and does not fetch external feeds.",
+            )
+        )
     if follow:
         count, _ = lists.update(workspace.service, [feed])
-        message = "已订阅。点刷新时才会查看新文章。" if count else "已在订阅中。"
+        message = (
+            tr(
+                "已订阅。点刷新时才会查看新文章。",
+                "Subscribed. New posts are fetched only when you refresh.",
+            )
+            if count
+            else tr("已在订阅中。", "Already subscribed.")
+        )
     else:
         lists.update(workspace.service, [], remove=url)
-        message = "已移出订阅。已收藏的文章仍然保留。"
+        message = tr(
+            "已移出订阅。已收藏的文章仍然保留。",
+            "Unsubscribed. Previously saved articles remain in your library.",
+        )
     return {**subscriptions(workspace), "message": message}
 
 
 def import_feeds(workspace: Workspace, file: str) -> dict:
     if workspace.sample:
-        raise CollectionError("请在完整版中导入个人订阅清单。")
+        raise CollectionError(
+            tr(
+                "请在完整版中导入个人订阅清单。",
+                "Import personal OPML feed lists in your main library.",
+            )
+        )
     items, skipped = lists.import_file(file)
     if not items:
-        raise CollectionError("清单里没有可用的公开订阅。原清单未更改。")
+        raise CollectionError(
+            tr(
+                "清单里没有可用的公开订阅。原清单未更改。",
+                "No valid public feeds found in this list. Existing subscriptions were unchanged.",
+            )
+        )
     count, _ = lists.update(workspace.service, items)
     return {
         **subscriptions(workspace),
-        "message": (
-            f"新增 {count} 个订阅，重复 {len(items) - count} 个，跳过 {skipped} 个。未联网。"
+        "message": tr(
+            f"新增 {count} 个订阅，重复 {len(items) - count} 个，跳过 {skipped} 个。未联网。",
+            f"Added {count} feeds, {len(items) - count} duplicates, {skipped} skipped. "
+            "Offline import.",
         ),
     }

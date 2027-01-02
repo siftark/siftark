@@ -5,16 +5,20 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import queue
 import re
 import sqlite3
 import tempfile
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 
 from siftark.objects.layout import UnsafePathError, reject_symlinked_ancestors
 from siftark.plugins import get_vault_provider
 from siftark.service.image_admission import (
+    AdmittedImage,
     capture_display_images,
     safe_registered_artifact_path,
 )
@@ -25,6 +29,8 @@ _MAX_AVATAR_DIM = 512
 _MAX_CACHE_ENTRIES = 512
 _THUMB_MAX_EDGE = 720
 _THUMB_QUALITY = 82
+_THUMB_MAX_WORKERS = 2
+_THUMB_QUEUE_MAX = 64
 _MIN_CARD_EDGE = 96
 _MAX_CARD_ASPECT = 3.5
 _MIN_SCRAPED_BYTES = 4096
@@ -36,6 +42,13 @@ _avatar_cache: OrderedDict[tuple[str, str], tuple[int, int, str | None]] = Order
 _contain_cache: OrderedDict[tuple[str, int, int, str], bool] = OrderedDict()
 _thumb_cache: OrderedDict[tuple[str, str, int, int], str | None] = OrderedDict()
 _admit_dim_cache: OrderedDict[tuple[str, int, int, str, bool], bool] = OrderedDict()
+_thumb_inflight: set[tuple[str, str, int, int]] = set()
+_thumb_cond = threading.Condition(_cache_lock)
+_thumb_queue: queue.Queue[tuple[Path, Path, Path, Path, tuple[str, str, int, int]]] = queue.Queue(
+    maxsize=_THUMB_QUEUE_MAX
+)
+_thumb_pool_lock = threading.Lock()
+_thumb_threads: list[threading.Thread] = []
 
 
 def clear_avatar_cache() -> None:
@@ -228,8 +241,134 @@ def _prefers_contain(path: Path, kind: str) -> bool:
     return prefers
 
 
+def wait_for_thumbnails(timeout: float = 5.0) -> bool:
+    """Wait until queued background thumbnail generations drain (used by tests)."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _thumb_cond:
+        while _thumb_inflight:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _thumb_cond.wait(remaining)
+        return True
+
+
+def _build_card_thumbnail_sync(
+    src: Path,
+    root_resolved: Path,
+    thumb_path: Path,
+    thumbs_dir: Path,
+    cache_key: tuple[str, str, int, int],
+) -> None:
+    tmp_name: str | None = None
+    try:
+        cache_dir = thumbs_dir.parent
+        if cache_dir.is_symlink() or thumbs_dir.is_symlink() or thumb_path.is_symlink():
+            return
+        if cache_dir.exists() or thumbs_dir.exists() or thumb_path.exists():
+            reject_symlinked_ancestors(root_resolved, thumb_path)
+        if thumb_path.is_file():
+            thumb_st = thumb_path.stat()
+            if thumb_st.st_size > 0 and thumb_path.is_relative_to(root_resolved):
+                with _cache_lock:
+                    _thumb_cache[cache_key] = str(thumb_path)
+                    _thumb_cache.move_to_end(cache_key)
+                    while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
+                        _thumb_cache.popitem(last=False)
+                return
+
+        from PIL import Image, ImageOps
+
+        with Image.open(src) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return
+            if max(w, h) <= _THUMB_MAX_EDGE:
+                with _cache_lock:
+                    _thumb_cache[cache_key] = None
+                    _thumb_cache.move_to_end(cache_key)
+                    while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
+                        _thumb_cache.popitem(last=False)
+                return
+            if getattr(img, "is_animated", False):
+                img.seek(0)
+            work = img.copy()
+        with contextlib.suppress(Exception):
+            work = ImageOps.exif_transpose(work)
+        has_alpha = "A" in work.mode or "transparency" in work.info
+        if work.mode not in (("RGBA",) if has_alpha else ("RGB",)):
+            work = work.convert("RGBA" if has_alpha else "RGB")
+        work.thumbnail((_THUMB_MAX_EDGE, _THUMB_MAX_EDGE), Image.Resampling.LANCZOS)
+
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        reject_symlinked_ancestors(root_resolved, thumbs_dir)
+        if thumbs_dir.is_symlink() or not thumbs_dir.is_relative_to(root_resolved):
+            return
+        if thumb_path.is_symlink():
+            return
+        fd, tmp_name = tempfile.mkstemp(dir=thumbs_dir, prefix=".tmp-", suffix=".webp")
+        with os.fdopen(fd, "wb") as fh:
+            work.save(fh, format="WEBP", quality=_THUMB_QUALITY, method=4)
+            fh.flush()
+        os.replace(tmp_name, thumb_path)
+        tmp_name = None
+        result = str(thumb_path)
+        with _cache_lock:
+            _thumb_cache[cache_key] = result
+            _thumb_cache.move_to_end(cache_key)
+            while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
+                _thumb_cache.popitem(last=False)
+    except Exception:  # noqa: BLE001 — read-only FS, decode error, or bomb falls back to original
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+
+def _thumb_worker() -> None:
+    while True:
+        src, root_resolved, thumb_path, thumbs_dir, cache_key = _thumb_queue.get()
+        try:
+            _build_card_thumbnail_sync(src, root_resolved, thumb_path, thumbs_dir, cache_key)
+        finally:
+            with _thumb_cond:
+                _thumb_inflight.discard(cache_key)
+                _thumb_cond.notify_all()
+            _thumb_queue.task_done()
+
+
+def _schedule_card_thumbnail(
+    src: Path,
+    root_resolved: Path,
+    thumb_path: Path,
+    thumbs_dir: Path,
+    cache_key: tuple[str, str, int, int],
+) -> None:
+    with _thumb_cond:
+        if cache_key in _thumb_inflight:
+            return
+        _thumb_inflight.add(cache_key)
+    try:
+        _thumb_queue.put_nowait((src, root_resolved, thumb_path, thumbs_dir, cache_key))
+    except queue.Full:
+        with _thumb_cond:
+            _thumb_inflight.discard(cache_key)
+            _thumb_cond.notify_all()
+        return
+    with _thumb_pool_lock:
+        alive = [t for t in _thumb_threads if t.is_alive()]
+        _thumb_threads[:] = alive
+        while len(_thumb_threads) < _THUMB_MAX_WORKERS:
+            worker = threading.Thread(
+                target=_thumb_worker,
+                name=f"card-thumb-{len(_thumb_threads)}",
+                daemon=True,
+            )
+            worker.start()
+            _thumb_threads.append(worker)
+
+
 def _ensure_card_thumbnail(src: Path, root: Path) -> str:
-    """Lazily build and cache a <=720px WEBP thumbnail; fall back cleanly to original."""
+    """Serve cached <=720px WEBP thumb immediately, or build in background & return original."""
     try:
         root_resolved = root.resolve()
         st = src.stat()
@@ -244,11 +383,7 @@ def _ensure_card_thumbnail(src: Path, root: Path) -> str:
     try:
         if cache_dir.is_symlink() or thumbs_dir.is_symlink() or thumb_path.is_symlink():
             return str(src)
-        if (
-            cache_dir.exists()
-            or thumbs_dir.exists()
-            or thumb_path.exists()
-        ):
+        if cache_dir.exists() or thumbs_dir.exists() or thumb_path.exists():
             reject_symlinked_ancestors(root_resolved, thumb_path)
         if thumb_path.is_file():
             thumb_st = thumb_path.stat()
@@ -265,57 +400,8 @@ def _ensure_card_thumbnail(src: Path, root: Path) -> str:
             if cached is None:
                 return str(src)
 
-    tmp_name: str | None = None
-    try:
-        from PIL import Image, ImageOps
-
-        with Image.open(src) as img:
-            w, h = img.size
-            if w <= 0 or h <= 0:
-                return str(src)
-            if max(w, h) <= _THUMB_MAX_EDGE:
-                with _cache_lock:
-                    _thumb_cache[cache_key] = None
-                    _thumb_cache.move_to_end(cache_key)
-                    while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
-                        _thumb_cache.popitem(last=False)
-                return str(src)
-            if getattr(img, "is_animated", False):
-                img.seek(0)
-            work = img.copy()
-        with contextlib.suppress(Exception):
-            work = ImageOps.exif_transpose(work)
-        has_alpha = "A" in work.mode or "transparency" in work.info
-        if work.mode not in (("RGBA",) if has_alpha else ("RGB",)):
-            work = work.convert("RGBA" if has_alpha else "RGB")
-        work.thumbnail((_THUMB_MAX_EDGE, _THUMB_MAX_EDGE), Image.Resampling.LANCZOS)
-
-        thumbs_dir.mkdir(parents=True, exist_ok=True)
-        reject_symlinked_ancestors(root_resolved, thumbs_dir)
-        if thumbs_dir.is_symlink() or not thumbs_dir.is_relative_to(root_resolved):
-            return str(src)
-        if thumb_path.is_symlink():
-            return str(src)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=thumbs_dir, prefix=".tmp-", suffix=".webp"
-        )
-        with os.fdopen(fd, "wb") as fh:
-            work.save(fh, format="WEBP", quality=_THUMB_QUALITY, method=4)
-            fh.flush()
-        os.replace(tmp_name, thumb_path)
-        tmp_name = None
-        result = str(thumb_path)
-        with _cache_lock:
-            _thumb_cache[cache_key] = result
-            _thumb_cache.move_to_end(cache_key)
-            while len(_thumb_cache) > _MAX_CACHE_ENTRIES:
-                _thumb_cache.popitem(last=False)
-        return result
-    except Exception:  # noqa: BLE001 — read-only FS, decode error, or bomb falls back to original
-        if tmp_name is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-        return str(src)
+    _schedule_card_thumbnail(src, root_resolved, thumb_path, thumbs_dir, cache_key)
+    return str(src)
 
 
 def _passes_card_filter(path: Path, kind: str, *, is_scraped: bool) -> bool:
@@ -363,6 +449,7 @@ def resolve_card_media(
     use_thumb: bool = True,
     is_video: bool = False,
     adapter: str | None = None,
+    pictures: Sequence[AdmittedImage] | None = None,
 ) -> tuple[str | None, bool, int]:
     """Return (thumbnail_path, use_contain, image_count) from admitted capture images only."""
     if not cid:
@@ -378,13 +465,16 @@ def resolve_card_media(
             if not is_video and row["content_type"] == "video":
                 is_video = True
     is_scraped = (adapter or "") in _SCRAPED_ADAPTERS
-    pictures = sorted(
-        capture_display_images(db, root, rid, cid),
+    raw_pictures = (
+        capture_display_images(db, root, rid, cid) if pictures is None else pictures
+    )
+    ordered = sorted(
+        raw_pictures,
         key=lambda img: 0 if img.kind == "video_cover" else 1,
     )
     valid = [
         img
-        for img in pictures
+        for img in ordered
         if not img.is_svg
         and img.abs_path.is_file()
         and _passes_card_filter(img.abs_path, img.kind, is_scraped=is_scraped)

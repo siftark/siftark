@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from siftark.i18n import tr
 from siftark.service import ClipService
 
 
@@ -33,8 +34,11 @@ def export_payload(service: ClipService, body: ExportIn) -> tuple[int, dict[str,
         return 400, {
             "error": {
                 "category": "bad_scope",
-                "message": "导出范围不能为空",
-                "next_action": "选择资源/capture/专题之一",
+                "message": tr("导出范围不能为空", "Export scope cannot be empty."),
+                "next_action": tr(
+                    "选择资源/capture/专题之一",
+                    "Select a resource, snapshot, or topic to export.",
+                ),
             }
         }
     with service.catalog_connection() as conn:
@@ -63,8 +67,8 @@ def export_payload(service: ClipService, body: ExportIn) -> tuple[int, dict[str,
             return 404, {
                 "error": {
                     "category": "not_found",
-                    "message": f"专题不存在: {exc}",
-                    "next_action": "确认专题 ID",
+                    "message": tr(f"专题不存在: {exc}", f"Topic not found: {exc}"),
+                    "next_action": tr("确认专题 ID", "Check the topic ID and try again."),
                 }
             }
         except ValueError as exc:
@@ -72,7 +76,9 @@ def export_payload(service: ClipService, body: ExportIn) -> tuple[int, dict[str,
                 "error": {
                     "category": "bad_scope",
                     "message": str(exc),
-                    "next_action": "缩小导出范围后重试",
+                    "next_action": tr(
+                        "缩小导出范围后重试", "Narrow the export scope and try again."
+                    ),
                 }
             }
     from siftark.jobs.ulid import new_ulid

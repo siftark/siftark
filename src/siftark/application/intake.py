@@ -8,6 +8,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from siftark.contracts.import_formats import IMPORT_SUFFIXES
+from siftark.i18n import tr
 from siftark.identity import IdentityError
 from siftark.service import ClipService
 from siftark.service.results import ImportFileError
@@ -34,16 +35,20 @@ def capture_payload(service: ClipService, body: CaptureIn) -> tuple[int, dict[st
         return 400, {
             "error": {
                 "category": "bad_intent",
-                "message": "保存意图只支持 site_entry/page/report（文件直链自动按文件登记）",
-                "next_action": "重新选择保存意图",
+                "message": tr(
+                    "保存意图只支持 site_entry/page/report（文件直链自动按文件登记）",
+                    "Save intent must be site_entry, page, or report "
+                    "(direct file links register automatically).",
+                ),
+                "next_action": tr("重新选择保存意图", "Choose a valid save intent."),
             }
         }
     if not url:
         return 400, {
             "error": {
                 "category": "bad_url",
-                "message": "URL 不能为空",
-                "next_action": "粘贴链接后重试",
+                "message": tr("URL 不能为空", "URL cannot be empty."),
+                "next_action": tr("粘贴链接后重试", "Paste a link and try again."),
             }
         }
     if body.as_site or intent == "site_entry":
@@ -54,8 +59,8 @@ def capture_payload(service: ClipService, body: CaptureIn) -> tuple[int, dict[st
             return 400, {
                 "error": {
                     "category": "bad_url",
-                    "message": f"无法识别链接：{exc}",
-                    "next_action": "检查链接是否完整",
+                    "message": tr(f"无法识别链接：{exc}", f"Unrecognized link: {exc}"),
+                    "next_action": tr("检查链接是否完整", "Check that the URL is complete."),
                 }
             }
         return 200, {
@@ -65,7 +70,10 @@ def capture_payload(service: ClipService, body: CaptureIn) -> tuple[int, dict[st
             "save_intent": "site_entry",
             "reused": saved.reused,
             "state": "completed",
-            "next_action": "网站入口已登记（可在收藏页整理；不会自动抓取站点）",
+            "next_action": tr(
+                "网站入口已登记（可在收藏页整理；不会自动抓取站点）",
+                "Site entry saved (the site will not be crawled automatically).",
+            ),
         }
     try:
         # R03-T18：report=时点报告意图（落 save_intent；快照版本在资料卡
@@ -77,8 +85,11 @@ def capture_payload(service: ClipService, body: CaptureIn) -> tuple[int, dict[st
         return 400, {
             "error": {
                 "category": "bad_url",
-                "message": f"无法识别链接：{exc}",
-                "next_action": "检查链接是否完整（支持短链与分享文案）",
+                "message": tr(f"无法识别链接：{exc}", f"Unrecognized link: {exc}"),
+                "next_action": tr(
+                    "检查链接是否完整（支持短链与分享文案）",
+                    "Check that the URL is complete.",
+                ),
             }
         }
     payload: dict[str, Any] = {
@@ -93,32 +104,62 @@ def capture_payload(service: ClipService, body: CaptureIn) -> tuple[int, dict[st
         # 意图回执只报显式选择；普通提交的最终意图由读侧按 content_type
         # 推断（文件直链 probing 后才定型，此处不预判）
         payload["save_intent"] = "report"
-        payload["next_action"] = "已按时点报告收藏：快照版本在资料卡查看，刷新快照用「重新获取」"
+        payload["next_action"] = tr(
+            "已按时点报告收藏：快照版本在资料卡查看，刷新快照用「重新获取」",
+            "Saved as a point-in-time report snapshot. Use Refetch to capture a newer snapshot.",
+        )
     return 200, payload
 
 
-_IMPORT_ERROR_ACTIONS = {
-    "file_not_found": "确认文件还在原位置后重试",
-    "unsupported_format": (
-        f"文件类型不支持：文章支持 {'/'.join(IMPORT_SUFFIXES['file'])}，"
-        f"媒体支持 {'/'.join(IMPORT_SUFFIXES['video'])}，"
-        f"图片支持 {'/'.join(IMPORT_SUFFIXES['image'])}"
-    ),
-    "empty_file": "文件是空的，不入库（禁占位空文件）",
-    "too_large": "文件超过大小上限（文章/图片 20MB / 媒体 2GB）",
-    "copy_failed": "复制入库失败（磁盘空间或权限），请检查后重试",
-    # R14-T01 图片解码验证失败类别（C2：如实反馈，不包装成功）
-    "decode_failed": "图片无法完整解码（截断、损坏、伪格式或解码超限），未入库",
-    "animated_image": "动图首版不支持独立收藏（仅接受静态图片，单帧 GIF/WebP 可以）",
-    "dimensions_exceeded": "图片尺寸超上限（宽高各 ≤12000px、总像素 ≤4800 万），未入库",
-    "invalid_source_url": (
-        "来源链接必须是带域名的 http(s) 网址且不带敏感查询参数"
-        "（token=/password= 等），或留空按图片内容去重"
-    ),
-    "manifest_rejected": (
-        "图片登记清单未通过合规校验，已取消并清理未入库文件；请检查来源链接后重试"
-    ),
-}
+def _import_error_action(reason: str) -> str:
+    return {
+        "file_not_found": tr(
+            "确认文件还在原位置后重试", "Verify the file still exists and try again."
+        ),
+        "unsupported_format": tr(
+            f"文件类型不支持：文章支持 {'/'.join(IMPORT_SUFFIXES['file'])}，"
+            f"媒体支持 {'/'.join(IMPORT_SUFFIXES['video'])}，"
+            f"图片支持 {'/'.join(IMPORT_SUFFIXES['image'])}",
+            f"Unsupported file type. Documents: {'/'.join(IMPORT_SUFFIXES['file'])}; "
+            f"Media: {'/'.join(IMPORT_SUFFIXES['video'])}; "
+            f"Images: {'/'.join(IMPORT_SUFFIXES['image'])}.",
+        ),
+        "empty_file": tr(
+            "文件是空的，不入库（禁占位空文件）", "File is empty and cannot be imported."
+        ),
+        "too_large": tr(
+            "文件超过大小上限（文章/图片 20MB / 媒体 2GB）",
+            "File exceeds size limit (20 MB for documents/images, 2 GB for media).",
+        ),
+        "copy_failed": tr(
+            "复制入库失败（磁盘空间或权限），请检查后重试",
+            "Failed to copy file into the library. Check disk space and permissions.",
+        ),
+        "decode_failed": tr(
+            "图片无法完整解码（截断、损坏、伪格式或解码超限），未入库",
+            "Image could not be decoded cleanly (corrupted, truncated, or unsupported) "
+            "and was not imported.",
+        ),
+        "animated_image": tr(
+            "动图首版不支持独立收藏（仅接受静态图片，单帧 GIF/WebP 可以）",
+            "Animated images are not supported as standalone imports (static images only).",
+        ),
+        "dimensions_exceeded": tr(
+            "图片尺寸超上限（宽高各 ≤12000px、总像素 ≤4800 万），未入库",
+            "Image dimensions exceed limits (max 12,000 px per side, 48M pixels total).",
+        ),
+        "invalid_source_url": tr(
+            "来源链接必须是带域名的 http(s) 网址且不带敏感查询参数"
+            "（token=/password= 等），或留空按图片内容去重",
+            "Source URL must be a valid http(s) URL without sensitive query parameters, "
+            "or left blank.",
+        ),
+        "manifest_rejected": tr(
+            "图片登记清单未通过合规校验，已取消并清理未入库文件；请检查来源链接后重试",
+            "Image manifest failed validation and was discarded. "
+            "Check the source URL and try again.",
+        ),
+    }.get(reason, tr("请检查文件后重试", "Check the file and try again."))
 
 
 def _resolve_capture_id(service: ClipService, job_id: str | None) -> str | None:
@@ -130,15 +171,12 @@ def _resolve_capture_id(service: ClipService, job_id: str | None) -> str | None:
 
 
 def _import_error(exc: ImportFileError) -> tuple[int, dict]:
-    # category 用裸类别（exc.reason）——str(exc) 带 "manual import rejected: "
-    # 前缀，会让 _IMPORT_ERROR_ACTIONS 查不中而落到泛化提示（R14-T01 起
-    # 图片解码失败/动图/超尺寸依赖这些明确 next_action）
     reason = exc.reason
     return 422, {
         "error": {
             "category": reason,
-            "message": f"导入失败：{reason}",
-            "next_action": _IMPORT_ERROR_ACTIONS.get(reason, "请检查文件后重试"),
+            "message": tr(f"导入失败：{reason}", f"Import failed: {reason}"),
+            "next_action": _import_error_action(reason),
         }
     }
 
@@ -155,8 +193,11 @@ def import_file_payload(
         return 400, {
             "error": {
                 "category": "bad_url",
-                "message": f"无法识别来源链接：{exc}",
-                "next_action": "粘贴该内容的原始链接（定身份用）",
+                "message": tr(f"无法识别来源链接：{exc}", f"Unrecognized source URL: {exc}"),
+                "next_action": tr(
+                    "粘贴该内容的原始链接（定身份用）",
+                    "Paste the original URL for this content.",
+                ),
             }
         }
     return 200, {
@@ -215,8 +256,11 @@ def import_video_payload(
         return 400, {
             "error": {
                 "category": "bad_url",
-                "message": f"无法识别来源链接：{exc}",
-                "next_action": "粘贴该内容的原始链接（定身份用）",
+                "message": tr(f"无法识别来源链接：{exc}", f"Unrecognized source URL: {exc}"),
+                "next_action": tr(
+                    "粘贴该内容的原始链接（定身份用）",
+                    "Paste the original URL for this content.",
+                ),
             }
         }
     except ValueError as exc:  # platform 覆盖非法等
@@ -224,7 +268,10 @@ def import_video_payload(
             "error": {
                 "category": "bad_request",
                 "message": str(exc),
-                "next_action": "请检查平台名称或留空以自动识别来源",
+                "next_action": tr(
+                    "请检查平台名称或留空以自动识别来源",
+                    "Check the platform ID or leave it blank for automatic detection.",
+                ),
             }
         }
     return 200, {

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from siftark.application.markdown import _LINK_RE, _unescaped_codespans
 from siftark.application.reading import source_layout, source_markdown
+from siftark.i18n import tr
 from siftark.objects.layout import UnsafePathError, reject_symlinked_ancestors
 from siftark.service import translation
 from siftark.service.image_admission import (
@@ -33,7 +35,9 @@ class _CaptureIllustrationCache:
     ref_cache: dict[str, AdmittedImage | None] = field(default_factory=dict)
 
 
-_ILLUS_CACHE: OrderedDict[tuple, _CaptureIllustrationCache] = OrderedDict()
+_ILLUS_CACHE: weakref.WeakKeyDictionary[
+    sqlite3.Connection, OrderedDict[tuple, _CaptureIllustrationCache]
+] = weakref.WeakKeyDictionary()
 
 
 def clear_illustrations_cache() -> None:
@@ -43,26 +47,19 @@ def clear_illustrations_cache() -> None:
 
 
 def _cache_key(db: sqlite3.Connection, root: Path, rid: str, cid: str) -> tuple | None:
+    is_persistent_ro = bool(getattr(db, "_siftark_persistent_ro", False))
+    if not is_persistent_ro and getattr(db, "in_transaction", False):
+        return None
     try:
-        db_file = ""
-        for row in db.execute("PRAGMA database_list"):
-            if row[1] == "main":
-                db_file = str(row[2] or "")
-                break
+        weakref.ref(db)
+    except TypeError:
+        return None
+    try:
         dv = int(db.execute("PRAGMA data_version").fetchone()[0])
         total_changes = int(getattr(db, "total_changes", 0))
-        sig = db.execute(
-            """SELECT
-                 (SELECT count(*) FROM artifacts WHERE capture_id=?),
-                 (SELECT coalesce(sum(bytes), 0) FROM artifacts WHERE capture_id=?),
-                 (SELECT coalesce(max(artifact_id), '') FROM artifacts WHERE capture_id=?),
-                 (SELECT count(*) FROM documents WHERE capture_id=?),
-                 (SELECT coalesce(max(doc_id), '') FROM documents WHERE capture_id=?)""",
-            (cid, cid, cid, cid, cid),
-        ).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
         return None
-    return (str(root), rid, cid, db_file, dv, total_changes, tuple(sig))
+    return (str(root), rid, cid, dv, total_changes)
 
 
 def _image_spans(text: str):
@@ -90,9 +87,11 @@ def illustrations(
     cached: _CaptureIllustrationCache | None = None
     if cache_key is not None:
         with _ILLUS_LOCK:
-            cached = _ILLUS_CACHE.get(cache_key)
-            if cached is not None:
-                _ILLUS_CACHE.move_to_end(cache_key)
+            conn_cache = _ILLUS_CACHE.get(db)
+            if conn_cache is not None:
+                cached = conn_cache.get(cache_key)
+                if cached is not None:
+                    conn_cache.move_to_end(cache_key)
     if cached is None:
         pictures = tuple(
             img for img in capture_display_images(db, root, rid, cid) if img.kind != "video_cover"
@@ -107,10 +106,14 @@ def illustrations(
                 source_blocks=None,
             )
             with _ILLUS_LOCK:
-                _ILLUS_CACHE[cache_key] = cached
-                _ILLUS_CACHE.move_to_end(cache_key)
-                while len(_ILLUS_CACHE) > _MAX_ILLUS_CACHE:
-                    _ILLUS_CACHE.popitem(last=False)
+                conn_cache = _ILLUS_CACHE.get(db)
+                if conn_cache is None:
+                    conn_cache = OrderedDict()
+                    _ILLUS_CACHE[db] = conn_cache
+                conn_cache[cache_key] = cached
+                conn_cache.move_to_end(cache_key)
+                while len(conn_cache) > _MAX_ILLUS_CACHE:
+                    conn_cache.popitem(last=False)
     else:
         pictures = cached.pictures
         if not cached.markdown_loaded and not docs:
@@ -155,7 +158,11 @@ def illustrations(
     def figure(token: str) -> dict:
         match = _LINK_RE.fullmatch(token)
         if not match:
-            return {"path": None, "caption": "", "status": "图片标记不完整"}
+            return {
+                "path": None,
+                "caption": "",
+                "status": tr("图片标记不完整", "Incomplete image reference"),
+            }
         ref = match["url"]
         if ref not in lookup:
             img = assets.get(ref)
@@ -180,7 +187,10 @@ def illustrations(
                 seen.add(img.abs_path)
                 lookup[ref] = _asset(img, root_resolved)
             else:
-                lookup[ref] = {"path": None, "status": "图片未保存在本机"}
+                lookup[ref] = {
+                    "path": None,
+                    "status": tr("图片未保存在本机", "Image not saved locally"),
+                }
         caption = " · ".join(dict.fromkeys(filter(None, (match["text"], match["title"]))))
         return {**lookup[ref], "caption": caption[:500]}
 
@@ -225,7 +235,7 @@ def illustrations(
 def _asset(img: AdmittedImage, root_resolved: Path) -> dict:
     path = status = None
     if img.is_svg:
-        status = "SVG 原件不在阅读区内显示"
+        status = tr("SVG 原件不在阅读区内显示", "SVG files are not rendered inline in the reader")
     else:
         target = img.abs_path
         try:
@@ -237,9 +247,9 @@ def _asset(img: AdmittedImage, root_resolved: Path) -> dict:
             ):
                 path = str(target)
             elif not target.exists() and not target.is_symlink():
-                status = "本机图片文件缺失"
+                status = tr("本机图片文件缺失", "Local image file is missing")
             else:
-                status = "本机图片路径不可用"
+                status = tr("本机图片路径不可用", "Local image path is unavailable")
         except (OSError, UnsafePathError, ValueError):
-            status = "本机图片路径不可用"
+            status = tr("本机图片路径不可用", "Local image path is unavailable")
     return {"path": path, "status": status, "caption": ""}

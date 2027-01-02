@@ -26,6 +26,7 @@ from siftark.contracts.records import (
     X_TEXT_ONLY,
     capture_missing_labels,
 )
+from siftark.i18n import current_locale, tr
 from siftark.identity.parsers import x_status_label
 from siftark.service.capture_select import (
     SelectedCapture,
@@ -197,8 +198,8 @@ def _capture_progress_fraction(state: str) -> float | None:
 def _format_chunk_progress(done: int, total: int) -> tuple[str, float | None]:
     if total > 0:
         ratio = round(max(0.05, min(0.99, done / total)), 3)
-        return f"转写中 {done}/{total}", ratio
-    return "转写中", None
+        return tr(f"转写中 {done}/{total}", f"Transcribing {done}/{total}"), ratio
+    return tr("转写中", "Transcribing"), None
 
 
 def batch_stage_progress(
@@ -289,22 +290,18 @@ def batch_stage_progress(
     summary_cids: set[str] = set()
     if cids:
         for row in conn.execute(
-            "SELECT capture_id, coalesce(origin, '__null__') AS org, COUNT(*) AS n "
+            "SELECT capture_id, coalesce(origin, '__null__') AS org, "
+            "COUNT(*) AS n, MAX(start_ms IS NOT NULL) AS has_tc "
             "FROM documents WHERE capture_id IN (SELECT value FROM json_each(?)) "
             "AND (derivation_id IS NULL OR derivation_id IN ("
             "  SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1)) "
             "GROUP BY capture_id, org",
             (cids_json,),
         ).fetchall():
-            origins_by_cid.setdefault(row["capture_id"], {})[row["org"]] = int(row["n"])
-        for row in conn.execute(
-            "SELECT DISTINCT capture_id FROM documents "
-            "WHERE capture_id IN (SELECT value FROM json_each(?)) AND start_ms IS NOT NULL "
-            "AND (derivation_id IS NULL OR derivation_id IN ("
-            "  SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1))",
-            (cids_json,),
-        ).fetchall():
-            timecode_cids.add(row["capture_id"])
+            cid_key = row["capture_id"]
+            origins_by_cid.setdefault(cid_key, {})[row["org"]] = int(row["n"])
+            if row["has_tc"]:
+                timecode_cids.add(cid_key)
         for row in conn.execute(
             "SELECT DISTINCT capture_id, kind FROM artifacts "
             "WHERE capture_id IN (SELECT value FROM json_each(?)) "
@@ -534,28 +531,38 @@ def batch_stage_progress(
                 if is_bg or _live_lease(cap_job) or age < CAPTURE_CONNECT_SECONDS:
                     out[rid] = _make(
                         "working",
-                        "解析中" if not is_bg else "解析排队中",
+                        tr("解析中", "Fetching")
+                        if not is_bg
+                        else tr("解析排队中", "Queued to Fetch"),
                         1,
                         None,
-                        "正在后台队列等待解析视频信息。" if is_bg else "正在开始获取内容。",
+                        tr(
+                            "正在后台队列等待解析视频信息。",
+                            "Queued in the background to fetch video info.",
+                        )
+                        if is_bg
+                        else tr("正在开始获取内容。", "Starting to fetch content."),
                     )
                 else:
                     out[rid] = _make(
                         "waiting",
-                        "待获取",
+                        tr("待获取", "Pending Fetch"),
                         1,
                         None,
-                        "链接已保存，尚未开始获取正文。",
+                        tr(
+                            "链接已保存，尚未开始获取正文。",
+                            "Link saved; content has not been fetched yet.",
+                        ),
                         "retry_stage",
                         retry_stage="capture",
                     )
             else:
                 out[rid] = _make(
                     "working",
-                    "解析中",
+                    tr("解析中", "Fetching"),
                     1,
                     _capture_progress_fraction(st),
-                    "正在从来源读取并保存内容。",
+                    tr("正在从来源读取并保存内容。", "Reading and saving content from the source."),
                 )
             continue
 
@@ -565,9 +572,15 @@ def batch_stage_progress(
         ):
             lbl, pct = _format_chunk_progress(chunk_done, chunk_total)
             detail = (
-                f"正在本机转写（第 {chunk_done}/{chunk_total} 段）。"
+                tr(
+                    f"正在本机转写（第 {chunk_done}/{chunk_total} 段）。",
+                    f"Transcribing locally (segment {chunk_done}/{chunk_total}).",
+                )
                 if chunk_total > 0
-                else "正在本机转写音频，完成后会自动更新文字稿。"
+                else tr(
+                    "正在本机转写音频，完成后会自动更新文字稿。",
+                    "Transcribing audio locally. The transcript will update automatically.",
+                )
             )
             out[rid] = _make("working", lbl, 2, pct, detail)
             continue
@@ -575,16 +588,25 @@ def batch_stage_progress(
         if (active_action and active_action["state"] in ("confirmed", "queued")) or (
             asr_job and asr_job["state"] == "queued"
         ):
-            out[rid] = _make("working", "待转写", 2, None, "已加入本地转写队列，等待执行。")
+            out[rid] = _make(
+                "working",
+                tr("待转写", "Queued for ASR"),
+                2,
+                None,
+                tr("已加入本地转写队列，等待执行。", "Queued for local transcription."),
+            )
             continue
 
         if active_action and active_action["state"] == "pending_confirmation":
             out[rid] = _make(
                 "waiting",
-                "待确认",
+                tr("待确认", "Needs Approval"),
                 2,
                 None,
-                "本地转写请求等待你确认。",
+                tr(
+                    "本地转写请求等待你确认。",
+                    "Local transcription request is awaiting your approval.",
+                ),
                 "confirm",
             )
             continue
@@ -593,21 +615,42 @@ def batch_stage_progress(
         if cap_job and cap_job["state"] in _FAILED_TASK_JOB_STATES:
             out[rid] = _make(
                 "failed",
-                "失败",
+                tr("失败", "Failed"),
                 1,
                 None,
-                "本次获取未完成，可以重试或重新解析。",
+                tr(
+                    "本次获取未完成，可以重试或重新解析。",
+                    "Capture did not finish. You can retry or re-fetch.",
+                ),
                 "reparse_video" if is_video else "retry_stage",
                 retry_stage="" if is_video else "capture",
             )
             continue
 
         if cap_job and cap_job["state"] == "needs_login":
-            out[rid] = _make("waiting", "需登录", 1, None, "请在原网页登录后导入文件。")
+            out[rid] = _make(
+                "waiting",
+                tr("需登录", "Login Required"),
+                1,
+                None,
+                tr(
+                    "请在原网页登录后导入文件。",
+                    "Sign in on the original page, then import the saved file.",
+                ),
+            )
             continue
 
         if cap_job and cap_job["state"] in ("needs_client", "needs_file"):
-            out[rid] = _make("waiting", "待导入", 1, None, "需要从客户端或本地文件导入内容。")
+            out[rid] = _make(
+                "waiting",
+                tr("待导入", "Needs Import"),
+                1,
+                None,
+                tr(
+                    "需要从客户端或本地文件导入内容。",
+                    "Import content from the browser extension or a local file.",
+                ),
+            )
             continue
 
         # 4. ASR failure (suppressed once the selected capture has verified transcript rows)
@@ -617,24 +660,37 @@ def batch_stage_progress(
         ):
             if can_asr and local_ready:
                 asr_action = "start_local_transcription"
-                asr_detail = "上次本地转写失败，可以重试本地转写。"
+                asr_detail = tr(
+                    "上次本地转写失败，可以重试本地转写。",
+                    "The previous local transcription failed. You can retry it.",
+                )
             elif can_asr:
                 asr_action = "configure"
-                asr_detail = "上次本地转写失败，请先检查本机转写服务设置。"
+                asr_detail = tr(
+                    "上次本地转写失败，请先检查本机转写服务设置。",
+                    "The previous local transcription failed. Check local ASR settings first.",
+                )
             else:
                 asr_action = "configure"
-                asr_detail = "上次转写失败，当前平台暂不支持自动本地转写，请导入字幕或媒体文件。"
-            out[rid] = _make("failed", "失败", 2, None, asr_detail, asr_action)
+                asr_detail = tr(
+                    "上次转写失败，当前平台暂不支持自动本地转写，请导入字幕或媒体文件。",
+                    "Previous transcription failed. Automatic local ASR is unsupported for this "
+                    "platform; import subtitles or a media file.",
+                )
+            out[rid] = _make("failed", tr("失败", "Failed"), 2, None, asr_detail, asr_action)
             continue
 
         # 5. Legacy video clip needing standard reparse
         if needs_reparse:
             out[rid] = _make(
                 "waiting",
-                "待重新解析",
+                tr("待重新解析", "Needs Re-fetch"),
                 1,
                 None,
-                "当前仅保存了网页可见文字，建议重新解析为标准视频。",
+                tr(
+                    "当前仅保存了网页可见文字，建议重新解析为标准视频。",
+                    "Only visible page text was saved. Re-fetch as a standard video capture.",
+                ),
                 "reparse_video",
             )
             continue
@@ -650,12 +706,19 @@ def batch_stage_progress(
             )
             out[rid] = _make(
                 "waiting",
-                "待转写",
+                tr("待转写", "Needs Transcript"),
                 2,
                 None,
-                "尚未取得字幕或转写稿，可开始本地转写或导入字幕。"
+                tr(
+                    "尚未取得字幕或转写稿，可开始本地转写或导入字幕。",
+                    "No subtitles or transcript yet. Start local transcription "
+                    "or import subtitles.",
+                )
                 if can_asr
-                else "尚未取得字幕或转写稿，可导入字幕或本地媒体文件。",
+                else tr(
+                    "尚未取得字幕或转写稿，可导入字幕或本地媒体文件。",
+                    "No subtitles or transcript yet. Import subtitles or a local media file.",
+                ),
                 act_kind,
             )
             continue
@@ -666,34 +729,60 @@ def batch_stage_progress(
             st = sum_job["state"]
             if st == "queued":
                 if ai_wait:
-                    out[rid] = _make("waiting", "待配置 AI", sum_step, None, ai_wait[1])
+                    out[rid] = _make(
+                        "waiting", tr("待配置 AI", "Needs AI Setup"), sum_step, None, ai_wait[1]
+                    )
                 elif _live_lease(sum_job):
-                    out[rid] = _make("working", "摘要中", sum_step, None, "正在提炼要点。")
+                    out[rid] = _make(
+                        "working",
+                        tr("摘要中", "Summarizing"),
+                        sum_step,
+                        None,
+                        tr("正在提炼要点。", "Generating key takeaways."),
+                    )
                 elif paused:
-                    out[rid] = _make("waiting", "已暂停", sum_step, None, "备份期间暂停整理。")
+                    out[rid] = _make(
+                        "waiting",
+                        tr("已暂停", "Paused"),
+                        sum_step,
+                        None,
+                        tr("备份期间暂停整理。", "Processing paused during backup."),
+                    )
                 elif worker_running:
-                    out[rid] = _make("waiting", "摘要排队", sum_step, None, "等待自动生成要点。")
+                    out[rid] = _make(
+                        "waiting",
+                        tr("摘要排队", "Summary Queued"),
+                        sum_step,
+                        None,
+                        tr("等待自动生成要点。", "Waiting to generate summary automatically."),
+                    )
                 else:
                     out[rid] = _make(
                         "waiting",
-                        "待摘要",
+                        tr("待摘要", "Pending Summary"),
                         sum_step,
                         None,
-                        "自动整理尚未启动。",
+                        tr("自动整理尚未启动。", "Automatic processing has not started yet."),
                         "retry_stage",
                         retry_stage="summarize",
                     )
                 continue
             if st in _RUNNING_TASK_JOB_STATES:
-                out[rid] = _make("working", "摘要中", sum_step, None, "正在提炼要点。")
+                out[rid] = _make(
+                    "working",
+                    tr("摘要中", "Summarizing"),
+                    sum_step,
+                    None,
+                    tr("正在提炼要点。", "Generating key takeaways."),
+                )
                 continue
             if st in _FAILED_TASK_JOB_STATES:
                 out[rid] = _make(
                     "failed",
-                    "失败",
+                    tr("失败", "Failed"),
                     sum_step,
                     None,
-                    "摘要未生成成功，可以重试。",
+                    tr("摘要未生成成功，可以重试。", "Summary generation failed. You can retry."),
                     "retry_stage",
                     retry_stage="summarize",
                 )
@@ -702,15 +791,21 @@ def batch_stage_progress(
         if tr_job and tr_job["state"] != "completed":
             st = tr_job["state"]
             if st in _RUNNING_TASK_JOB_STATES:
-                out[rid] = _make("working", "翻译中", total_steps, None, "正在生成中文译文。")
+                out[rid] = _make(
+                    "working",
+                    tr("翻译中", "Translating"),
+                    total_steps,
+                    None,
+                    tr("正在生成中文译文。", "Generating reading translation."),
+                )
                 continue
             if st in _FAILED_TASK_JOB_STATES:
                 out[rid] = _make(
                     "failed",
-                    "失败",
+                    tr("失败", "Failed"),
                     total_steps,
                     None,
-                    "翻译未完成，可以重试。",
+                    tr("翻译未完成，可以重试。", "Translation did not finish. You can retry."),
                     "retry_stage",
                     retry_stage="translate",
                 )
@@ -719,15 +814,24 @@ def batch_stage_progress(
         if idx_job and idx_job["state"] != "completed":
             st = idx_job["state"]
             if st in _RUNNING_TASK_JOB_STATES:
-                out[rid] = _make("working", "索引中", total_steps, None, "正在更新检索索引。")
+                out[rid] = _make(
+                    "working",
+                    tr("索引中", "Indexing"),
+                    total_steps,
+                    None,
+                    tr("正在更新检索索引。", "Updating search index."),
+                )
                 continue
             if st in _FAILED_TASK_JOB_STATES:
                 out[rid] = _make(
                     "failed",
-                    "失败",
+                    tr("失败", "Failed"),
                     total_steps,
                     None,
-                    "检索索引更新失败，可以重试。",
+                    tr(
+                        "检索索引更新失败，可以重试。",
+                        "Search indexing failed. You can retry.",
+                    ),
                     "retry_stage",
                     retry_stage="index",
                 )
@@ -739,7 +843,9 @@ def batch_stage_progress(
             "",
             total_steps,
             None,
-            "已完成整理。" if (cid and cid in summary_cids) else "已可阅读。",
+            tr("已完成整理。", "Processing complete.")
+            if (cid and cid in summary_cids)
+            else tr("已可阅读。", "Ready to read."),
             "",
             is_active=False,
         )
@@ -813,31 +919,26 @@ def count_active_tasks(conn: sqlite3.Connection, *, sample: bool = False) -> int
             unique_cids = list(dict.fromkeys(awaiting_cids))
             cids_json = json.dumps(unique_cids)
             origins_by_cid: dict[str, dict[str, int]] = {}
+            tc_cids: set[str] = set()
             for r in conn.execute(
-                "SELECT capture_id, coalesce(origin, '__null__') AS org, COUNT(*) AS n "
+                "SELECT capture_id, coalesce(origin, '__null__') AS org, "
+                "COUNT(*) AS n, MAX(start_ms IS NOT NULL) AS has_tc "
                 "FROM documents WHERE capture_id IN (SELECT value FROM json_each(?)) "
                 "AND (derivation_id IS NULL OR derivation_id IN ("
                 "  SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1)) "  # noqa: E501
                 "GROUP BY capture_id, org",
                 (cids_json,),
             ).fetchall():
-                origins_by_cid.setdefault(r["capture_id"], {})[r["org"]] = int(r["n"])
+                cid_key = r["capture_id"]
+                origins_by_cid.setdefault(cid_key, {})[r["org"]] = int(r["n"])
+                if r["has_tc"]:
+                    tc_cids.add(cid_key)
             art_cids = {
                 r["capture_id"]
                 for r in conn.execute(
                     "SELECT DISTINCT capture_id FROM artifacts "
                     "WHERE capture_id IN (SELECT value FROM json_each(?)) "
                     "AND kind IN ('subtitle_raw','transcript_raw','transcript_readable')",
-                    (cids_json,),
-                ).fetchall()
-            }
-            tc_cids = {
-                r["capture_id"]
-                for r in conn.execute(
-                    "SELECT DISTINCT capture_id FROM documents "
-                    "WHERE capture_id IN (SELECT value FROM json_each(?)) "
-                    "AND start_ms IS NOT NULL AND (derivation_id IS NULL OR derivation_id IN ("
-                    "  SELECT derivation_id FROM derived_sets WHERE kind='extraction' AND is_current=1))",  # noqa: E501
                     (cids_json,),
                 ).fetchall()
             }
@@ -880,7 +981,10 @@ def count_active_tasks(conn: sqlite3.Connection, *, sample: bool = False) -> int
 def ai_wait_reason(service: Any) -> tuple[str, str] | None:
     llm = service.policy.llm
     if llm is None:
-        return "needs_ai", "正文已保存。设置 AI 后，会自动生成摘要。"
+        return "needs_ai", tr(
+            "正文已保存。设置 AI 后，会自动生成摘要。",
+            "Content saved. Configure AI to generate summaries automatically.",
+        )
     from siftark.policy.chat import valid_model_id
     from siftark.policy.secrets import secret_is_available
     from siftark.summarize.llm import is_local_loopback_llm
@@ -888,10 +992,62 @@ def ai_wait_reason(service: Any) -> tuple[str, str] | None:
     is_local = is_local_loopback_llm(service.policy)
     key_ok = (is_local and not llm.key_ref) or secret_is_available(llm.key_ref)
     if not valid_model_id(llm.model) or not key_ok:
-        return "needs_ai", "正文已保存。请先完善 AI 设置，摘要会自动继续。"
+        return "needs_ai", tr(
+            "正文已保存。请先完善 AI 设置，摘要会自动继续。",
+            "Content saved. Complete AI settings and summaries will resume automatically.",
+        )
     if not is_local and not service.policy.permissions_default.cloud_processing:
-        return "needs_ai", "正文已保存。请在 AI 设置中允许云端处理，摘要会自动继续。"
+        return "needs_ai", tr(
+            "正文已保存。请在 AI 设置中允许云端处理，摘要会自动继续。",
+            "Content saved. Enable cloud processing in AI settings for summaries to continue.",
+        )
     return None
+
+
+def _localized_summary_failure_guide(category: object) -> str | None:
+    if current_locale() != "en-US":
+        from siftark.agent.failures import summary_failure_guide
+
+        return summary_failure_guide(category)
+    cat = str(category or "")
+    if cat == "citation_failed":
+        return (
+            "Summary did not pass source citation checks and was not published. "
+            "You can try again."
+        )
+    guides = {
+        "context_limit": (
+            "The article and prompt exceeded the input context limit. Check context limits "
+            "in AI Settings and try again."
+        ),
+        "input_limit": (
+            "The article and prompt exceeded the input limit. Check AI Settings and try again."
+        ),
+        "input_budget": (
+            "Input exceeded the configured budget. Check AI Settings and try again."
+        ),
+        "output_truncated": (
+            "Summary generation or verification was truncated. Increase the output limit "
+            "in AI Settings and try again."
+        ),
+        "budget_exceeded": (
+            "This summary run reached the call limit. Adjust limits in AI Settings and try again."
+        ),
+        "tool_budget": (
+            "Reading steps reached the configured limit. Adjust tool limits in AI Settings."
+        ),
+        "evidence_unverified": (
+            "Some claims could not be verified against the source, so the summary was not "
+            "published. Read the original or try again."
+        ),
+        "key_invalid": "API key is invalid or unauthorized for this model. Check AI Settings.",
+        "key_missing": "API key is missing. Bind a valid key in AI Settings.",
+        "model_unavailable": "Model or endpoint is unavailable. Check AI Settings.",
+        "timeout": "AI request timed out. Please try again later.",
+        "rate_limited": "AI provider rate-limited this request. Please try again later.",
+        "permission_denied": "Cloud processing is not enabled. Check AI Settings.",
+    }
+    return guides.get(cat)
 
 
 def _live_lease(job: dict[str, Any]) -> bool:
@@ -913,26 +1069,37 @@ def _capture_status(result: dict[str, Any], latest: dict[str, Any], platform: st
     if state == "needs_login":
         result.update(
             status="needs_login",
-            label="需要登录",
-            message="请在原网页完成登录，再导入已保存的 HTML 或 Markdown 文件，即可继续整理。",
+            label=tr("需要登录", "Login Required"),
+            message=tr(
+                "请在原网页完成登录，再导入已保存的 HTML 或 Markdown 文件，即可继续整理。",
+                "Sign in on the original page, then import the saved HTML or Markdown file "
+                "to continue.",
+            ),
             action="import",
-            action_label="导入 HTML / Markdown 文件",
+            action_label=tr("导入 HTML / Markdown 文件", "Import HTML / Markdown"),
             tone="amber",
         )
     elif state == "awaiting_deep_read":
         result.update(
             status="needs_asr",
-            label="等待你的决定",
-            message="没有取得可用字幕。允许这条视频转写后，才能整理内容；也可以导入字幕或文字。",
+            label=tr("等待你的决定", "Awaiting Approval"),
+            message=tr(
+                "没有取得可用字幕。允许这条视频转写后，才能整理内容；也可以导入字幕或文字。",
+                "No subtitles were found. Authorize local transcription to process this video, "
+                "or import subtitles or text.",
+            ),
             action="approve",
-            action_label="选择转写方式",
+            action_label=tr("选择转写方式", "Choose Transcription"),
             tone="amber",
         )
     elif state in ("processing", "probing", "metadata_saved", "content_saved"):
         result.update(
             status="working",
-            label="正在获取内容",
-            message="正在从来源读取内容。完成后会自动更新结果。",
+            label=tr("正在获取内容", "Fetching Content"),
+            message=tr(
+                "正在从来源读取内容。完成后会自动更新结果。",
+                "Reading content from the source. Results will update automatically.",
+            ),
             tone="blue",
         )
     elif state == "queued":
@@ -946,39 +1113,57 @@ def _capture_status(result: dict[str, Any], latest: dict[str, Any], platform: st
         if _live_lease(latest) or age < CAPTURE_CONNECT_SECONDS:
             result.update(
                 status="working",
-                label="正在连接来源",
-                message="正在开始获取内容，结果会自动更新。",
+                label=tr("正在连接来源", "Connecting"),
+                message=tr(
+                    "正在开始获取内容，结果会自动更新。",
+                    "Starting to fetch content. Results will update automatically.",
+                ),
                 tone="blue",
             )
             return
         result.update(
             status="needs_retry",
-            label="尚未开始获取",
-            message="链接已保存，但还没有取得正文。点击重新获取，或导入已有文件。",
+            label=tr("尚未开始获取", "Not Fetched Yet"),
+            message=tr(
+                "链接已保存，但还没有取得正文。点击重新获取，或导入已有文件。",
+                "The link was saved, but its content has not been fetched yet. "
+                "Refetch or import a file.",
+            ),
             action="refetch",
-            action_label="重新获取",
+            action_label=tr("重新获取", "Refetch"),
             tone="amber",
         )
     else:
         result.update(
             status="unavailable",
-            label="暂未取得正文",
-            message="本次未取得可阅读的内容。可以重新获取，或导入已有文件。",
+            label=tr("暂未取得正文", "Content Unavailable"),
+            message=tr(
+                "本次未取得可阅读的内容。可以重新获取，或导入已有文件。",
+                "No readable content was retrieved. You can refetch or import a saved file.",
+            ),
             action="refetch",
-            action_label="重新获取",
+            action_label=tr("重新获取", "Refetch"),
             tone="amber",
         )
         if state == "needs_client" and plugin is not None and plugin.client_required_bookmark:
             result.update(
-                message="请在浏览器打开原页，用浏览器扩展保存可见正文与配图，或导入本地文件。",
+                message=tr(
+                    "请在浏览器打开原页，用浏览器扩展保存可见正文与配图，或导入本地文件。",
+                    "Open the original page in your browser and save visible content with the "
+                    "browser extension, or import a local file.",
+                ),
                 action="",
                 action_label="",
             )
         elif state in ("needs_client", "needs_file"):
             result.update(
-                message="这个来源需要从客户端导入。拖入已保存的视频、网页或文字文件即可继续。",
+                message=tr(
+                    "这个来源需要从客户端导入。拖入已保存的视频、网页或文字文件即可继续。",
+                    "This source requires local import. Drop a saved video, webpage, "
+                    "or text file to continue.",
+                ),
                 action="import",
-                action_label="选择文件",
+                action_label=tr("选择文件", "Choose File"),
             )
 
 
@@ -1004,7 +1189,11 @@ def resource_experience(
     r = dict(row)
     # R2-02：图片资源清单缺失/滞后（发布失败残留）在读侧触发本地补发布，
     # 使状态/动作即时准确（不等重开）；恢复幂等、纯本地、不重取原件。
-    if r.get("platform") == "image" and hasattr(service, "repair_image_manifest"):
+    if (
+        r.get("platform") == "image"
+        and not getattr(conn, "_siftark_persistent_ro", False)
+        and hasattr(service, "repair_image_manifest")
+    ):
         with contextlib.suppress(Exception):  # 读侧展示不被恢复失败阻断
             service.repair_image_manifest(conn, rid)
     jobs = [
@@ -1055,16 +1244,24 @@ def resource_experience(
         from siftark.plugins import get_platform_plugin
 
         plugin = get_platform_plugin(r["platform"])
+        locale = current_locale()
         fallback_label = (
-            "YouTube 视频"
+            tr("YouTube 视频", "YouTube Video")
             if r["platform"] == "youtube"
-            else (f"{plugin.label}内容" if plugin is not None else None)
+            else (
+                tr(
+                    f"{plugin.localized_label(locale)}内容",
+                    f"{plugin.localized_label(locale)} Item",
+                )
+                if plugin is not None
+                else None
+            )
         )
         title = (
             fallback_label
             or x_status_label(r.get("native_id") or "")
             or urlparse(r.get("native_id") or "").hostname
-            or "已收藏的链接"
+            or tr("已收藏的链接", "Saved Link")
         )
     result: dict[str, Any] = {
         "resource_id": rid,
@@ -1076,11 +1273,14 @@ def resource_experience(
         "summary_version": summary_version,
         "overview": brief.overview,
         "status": "saved",
-        "label": "链接已保存",
-        "message": "可以打开原链接，或导入已有文件。",
+        "label": tr("链接已保存", "Link Saved"),
+        "message": tr(
+            "可以打开原链接，或导入已有文件。",
+            "You can open the original link or import a saved file.",
+        ),
         "tone": "gray",
         "action": "open",
-        "action_label": "查看收藏",
+        "action_label": tr("查看收藏", "Open Item"),
         "history": jobs,
         "updated_at": (latest or {}).get("updated_at") or r["created_at"],
         "steps": [],
@@ -1116,19 +1316,29 @@ def resource_experience(
         # 内部身份串（local-image:…）绝不渲染为可点 URL
         if result["source_url"]:
             result["source_href"] = result["source_url"]
-            result["source_label"] = "来源链接"
+            result["source_label"] = tr("来源链接", "Source Link")
         else:
-            result["source_label"] = "本地导入"
+            result["source_label"] = tr("本地导入", "Local Import")
     intent = effective_save_intent(r.get("save_intent"), r.get("content_type"))
     if intent in ("site_entry", "file_register"):
         result.update(
             status="registered",
-            label="网站入口已保存" if intent == "site_entry" else "文件链接已登记",
-            message="打开网站后，可以单独收藏想保留的文章。"
+            label=tr("网站入口已保存", "Site Bookmark Saved")
             if intent == "site_entry"
-            else "文件链接已保存，尚未下载文件内容。",
+            else tr("文件链接已登记", "File Link Registered"),
+            message=tr(
+                "打开网站后，可以单独收藏想保留的文章。",
+                "Open the site to save individual articles you want to keep.",
+            )
+            if intent == "site_entry"
+            else tr(
+                "文件链接已保存，尚未下载文件内容。",
+                "File link saved; the file has not been downloaded.",
+            ),
             action="source",
-            action_label="打开网站" if intent == "site_entry" else "打开文件链接",
+            action_label=tr("打开网站", "Open Site")
+            if intent == "site_entry"
+            else tr("打开文件链接", "Open File Link"),
         )
     elif readable:
         if r.get("content_type") == "image":
@@ -1143,29 +1353,39 @@ def resource_experience(
             if availability == "missing_original":
                 result.update(
                     status="needs_content",
-                    label="图片本体缺失",
+                    label=tr("图片本体缺失", "Image File Missing"),
                     tone="amber",
-                    message="原图文件当前缺失，本地恢复无法补齐；收藏记录与元数据仍可阅读。",
+                    message=tr(
+                        "原图文件当前缺失，本地恢复无法补齐；收藏记录与元数据仍可阅读。",
+                        "The original image file is missing locally; metadata remains readable.",
+                    ),
                     action="read",
-                    action_label="阅读元数据",
+                    action_label=tr("阅读元数据", "View Metadata"),
                 )
             elif availability == "recovery_incomplete":
                 result.update(
                     status="needs_content",
-                    label="图片清单未恢复",
+                    label=tr("图片清单未恢复", "Image Manifest Incomplete"),
                     tone="amber",
-                    message="图片本体仍在，资源清单恢复未完成；重开或重试会再次尝试本地恢复。",
+                    message=tr(
+                        "图片本体仍在，资源清单恢复未完成；重开或重试会再次尝试本地恢复。",
+                        "The image file is intact, but its manifest recovery is incomplete.",
+                    ),
                     action="read",
-                    action_label="查看图片",
+                    action_label=tr("查看图片", "View Image"),
                 )
             else:
                 result.update(
                     status="ready",
-                    label="图片已保存",
+                    label=tr("图片已保存", "Image Saved"),
                     tone="green",
-                    message="图片已保存，可打开原图、加入专题或搜索标题找回。",
+                    message=tr(
+                        "图片已保存，可打开原图、加入专题或搜索标题找回。",
+                        "Image saved. You can view the original, file it into a topic, "
+                        "or search by title.",
+                    ),
                     action="read",
-                    action_label="查看图片",
+                    action_label=tr("查看图片", "View Image"),
                 )
         else:
             from siftark.service.resource_state import is_video_resource
@@ -1189,44 +1409,65 @@ def resource_experience(
                 if cap_adapter in LEGACY_BROWSER_ADAPTERS:
                     result.update(
                         status="needs_reparse",
-                        label="待重新解析",
+                        label=tr("待重新解析", "Needs Re-fetch"),
                         tone="amber",
-                        message=(
+                        message=tr(
                             "这条视频当前仅保存了网页可见文字，尚未取得字幕或转写稿。"
-                            "可以重新解析为标准视频。"
+                            "可以重新解析为标准视频。",
+                            "Only visible webpage text was saved for this video, with no subtitles "
+                            "or transcript. You can re-fetch it as a standard video.",
                         ),
                         action="reparse_video",
-                        action_label="重新解析为标准视频",
+                        action_label=tr("重新解析为标准视频", "Re-fetch Video"),
                     )
                 else:
                     result.update(
                         status="needs_asr",
-                        label="待转写",
+                        label=tr("待转写", "Needs Transcript"),
                         tone="amber",
-                        message=(
-                            "尚未取得可用字幕或转写稿。可以开始本地转写，或导入字幕与本地文件。"
+                        message=tr(
+                            "尚未取得可用字幕或转写稿。可以开始本地转写，或导入字幕与本地文件。",
+                            "No subtitles or transcript yet. Start local transcription or import "
+                            "subtitles or media.",
                         ),
                         action="approve",
-                        action_label="选择转写方式",
+                        action_label=tr("选择转写方式", "Choose Transcription"),
                     )
             else:
                 result.update(
                     status="ready",
-                    label="整理好了" if summary else "已可阅读",
+                    label=(
+                        tr("整理好了", "Summarized")
+                        if summary
+                        else tr("已可阅读", "Ready to Read")
+                    ),
                     tone="green",
-                    message="正文与摘要已保存，可以阅读、提问或加入专题。"
-                    if summary
-                    else "正文已保存，可以先阅读。",
+                    message=(
+                        tr(
+                            "正文与摘要已保存，可以阅读、提问或加入专题。",
+                            "Content and summary are saved. Ready to read, ask questions, "
+                            "or add to a topic.",
+                        )
+                        if summary
+                        else tr("正文已保存，可以先阅读。", "Content saved and ready to read.")
+                    ),
                     action="read",
-                    action_label="阅读要点" if summary else "开始阅读",
+                    action_label=(
+                        tr("阅读要点", "Read Summary") if summary else tr("开始阅读", "Read")
+                    ),
                 )
         asr_stage = next((j for j in real if j["capture_id"] == cid and j["kind"] == "asr"), None)
         if asr_stage and asr_stage["state"] in _RUNNING_TASK_JOB_STATES:
             result.update(
                 status="working",
-                label="待转写" if asr_stage["state"] == "queued" else "转写中",
+                label=tr("待转写", "Queued for ASR")
+                if asr_stage["state"] == "queued"
+                else tr("转写中", "Transcribing"),
                 tone="blue",
-                message="正在本机转写音频，完成后会自动更新文字稿。",
+                message=tr(
+                    "正在本机转写音频，完成后会自动更新文字稿。",
+                    "Transcribing audio locally. The transcript will update automatically.",
+                ),
             )
         elif (
             asr_stage
@@ -1235,11 +1476,14 @@ def resource_experience(
         ):
             result.update(
                 status="needs_asr",
-                label="转写失败",
+                label=tr("转写失败", "Transcription Failed"),
                 tone="amber",
-                message="上次本地转写失败，可以检查本机转写服务后重试。",
+                message=tr(
+                    "上次本地转写失败，可以检查本机转写服务后重试。",
+                    "The previous local transcription failed. Check local ASR settings and retry.",
+                ),
                 action="approve",
-                action_label="重试转写",
+                action_label=tr("重试转写", "Retry Transcription"),
             )
         stage = next((j for j in real if j["capture_id"] == cid and j["kind"] == "summarize"), None)
         if stage:
@@ -1247,51 +1491,92 @@ def resource_experience(
                 wait = ai_wait_reason(service)
                 if wait:
                     result.update(
-                        status=wait[0], message=wait[1], action="settings", action_label="设置 AI"
+                        status=wait[0],
+                        message=wait[1],
+                        action="settings",
+                        action_label=tr("设置 AI", "Configure AI"),
                     )
                 elif _live_lease(stage):
                     result.update(
                         status="working",
-                        label="正在提炼要点",
-                        message="正在提炼要点。正文已保存，你可以先阅读。",
+                        label=tr("正在提炼要点", "Summarizing"),
+                        message=tr(
+                            "正在提炼要点。正文已保存，你可以先阅读。",
+                            "Generating summary. Content is saved so you can start reading.",
+                        ),
                         tone="blue",
                     )
                 elif paused:
                     result.update(
                         status="waiting",
-                        message="备份期间暂停整理，完成后会自动继续。",
+                        message=tr(
+                            "备份期间暂停整理，完成后会自动继续。",
+                            "Processing paused during backup and will resume afterward.",
+                        ),
                         tone="gray",
                     )
                 elif worker_running:
                     result.update(
                         status="waiting",
-                        label="等待自动整理",
-                        message="等待前面的内容整理完成，随后自动生成要点。",
+                        label=tr("等待自动整理", "Queued for Summary"),
+                        message=tr(
+                            "等待前面的内容整理完成，随后自动生成要点。",
+                            "Waiting for earlier items to finish before generating a summary.",
+                        ),
                         tone="blue",
                     )
                 else:
                     result.update(
                         status="needs_worker",
-                        message="自动整理尚未启动，点击继续整理即可恢复。",
+                        message=tr(
+                            "自动整理尚未启动，点击继续整理即可恢复。",
+                            "Automatic processing is not running. Resume to continue.",
+                        ),
                         action="resume",
-                        action_label="继续整理",
+                        action_label=tr("继续整理", "Resume Processing"),
                         tone="amber",
                     )
             elif stage["state"] in ("retryable_failure", "unavailable"):
-                from siftark.agent.failures import summary_failure_guide
-
-                guide = summary_failure_guide(stage["last_error"])
+                guide = _localized_summary_failure_guide(stage["last_error"])
                 if stage["last_error"] == "citation_failed":
-                    guide = "摘要未通过原文引用检查，未发布新摘要。可以重新整理。"
+                    guide = tr(
+                        "摘要未通过原文引用检查，未发布新摘要。可以重新整理。",
+                        "Summary did not pass source citation checks and was not published. "
+                        "You can try again.",
+                    )
                 result.update(
                     status="summary_failed",
-                    label="摘要更新失败" if summary else "摘要未生成",
-                    message=(guide or "本次 AI 整理未完成，没有生成可用的新摘要。")
-                    + (f" 本次已尝试 {stage['cost_calls']} 次 AI 请求。"
-                       if stage["cost_calls"] else "")
-                    + (" 已有摘要与原文仍保留。" if summary else " 已保存的原文仍可阅读。"),
+                    label=tr("摘要更新失败", "Summary Update Failed")
+                    if summary
+                    else tr("摘要未生成", "Summary Failed"),
+                    message=(
+                        guide
+                        or tr(
+                            "本次 AI 整理未完成，没有生成可用的新摘要。",
+                            "AI summarization did not finish and no new summary was saved.",
+                        )
+                    )
+                    + (
+                        tr(
+                            f" 本次已尝试 {stage['cost_calls']} 次 AI 请求。",
+                            f" Tried {stage['cost_calls']} AI request(s).",
+                        )
+                        if stage["cost_calls"]
+                        else ""
+                    )
+                    + (
+                        tr(
+                            " 已有摘要与原文仍保留。",
+                            " The previous summary and original text are preserved.",
+                        )
+                        if summary
+                        else tr(
+                            " 已保存的原文仍可阅读。",
+                            " The saved original text remains readable.",
+                        )
+                    ),
                     action="summary",
-                    action_label="重试摘要",
+                    action_label=tr("重试摘要", "Retry Summary"),
                     tone="amber",
                 )
         tr_stage = next(
@@ -1303,9 +1588,12 @@ def resource_experience(
         ):
             result.update(
                 status="working",
-                label="翻译中",
+                label=tr("翻译中", "Translating"),
                 tone="blue",
-                message="正在生成中文译文，原文仍可继续阅读。",
+                message=tr(
+                    "正在生成中文译文，原文仍可继续阅读。",
+                    "Generating reading translation. You can keep reading the original.",
+                ),
             )
         quality = conn.execute(
             "SELECT q.extract,q.fetch,c.missing FROM captures c "
@@ -1313,12 +1601,23 @@ def resource_experience(
         ).fetchone()
         missing = capture_missing_labels(quality["missing"]) if quality else []
         if X_TEXT_ONLY in missing:
-            result["coverage_note"] = X_TEXT_NOTICE
+            result["coverage_note"] = tr(
+                X_TEXT_NOTICE,
+                "Only publicly visible X post text was saved. Open the original post for quotes, "
+                "replies, and media.",
+            )
             result["post_author"] = r["author"]
         elif BROWSER_SELECTION in missing:
-            result["coverage_note"] = "仅收录了你选中的文字。完整上下文请打开原网页。"
+            result["coverage_note"] = tr(
+                "仅收录了你选中的文字。完整上下文请打开原网页。",
+                "Only the selected text was clipped. Open the original page for full context.",
+            )
         elif "x_thread_unverified" in missing:
-            result["coverage_note"] = "已保存归档原文和附件。作者回复单列，串帖完整性未核实。"
+            result["coverage_note"] = tr(
+                "已保存归档原文和附件。作者回复单列，串帖完整性未核实。",
+                "Saved archived text and attachments. Author replies are listed separately; "
+                "thread completeness is unverified.",
+            )
             result["post_author"] = r["author"]
         elif "x_browser_detail" in missing or "x_browser_card" in missing:
             import json
@@ -1349,60 +1648,115 @@ def resource_experience(
             if snap:
                 saved_parts: list[str] = []
                 if int(snap.get("main_chars", 0)) > 0:
-                    saved_parts.append("正文")
+                    saved_parts.append(tr("正文", "body"))
                 if snap.get("has_quote") or int(snap.get("quote_chars", 0)) > 0:
-                    saved_parts.append("引用帖")
+                    saved_parts.append(tr("引用帖", "quoted post"))
                 img_saved = int(snap.get("image_saved", 0))
                 poster_saved = int(snap.get("video_poster_saved", 0))
                 if img_saved > poster_saved:
-                    saved_parts.append("配图")
+                    saved_parts.append(tr("配图", "images"))
                 if poster_saved > 0:
-                    saved_parts.append("视频封面")
+                    saved_parts.append(tr("视频封面", "video poster"))
                 if snap.get("reply_ids"):
-                    saved_parts.append("作者回复")
+                    saved_parts.append(tr("作者回复", "author replies"))
                 if int(snap.get("comment_count", 0)) > 0:
-                    saved_parts.append("可见评论（独立展示）")
+                    saved_parts.append(
+                        tr("可见评论（独立展示）", "visible comments (shown separately)")
+                    )
                 if saved_parts:
-                    notes.append(f"已保存{'、'.join(saved_parts)}。")
+                    sep = ", " if current_locale() == "en-US" else "、"
+                    notes.append(
+                        tr(
+                            f"已保存{sep.join(saved_parts)}。",
+                            f"Saved {sep.join(saved_parts)}.",
+                        )
+                    )
                 else:
-                    notes.append("已保存帖子快照。")
+                    notes.append(tr("已保存帖子快照。", "Saved post snapshot."))
                 if "x_browser_card" in missing:
-                    notes.append("未打开详情页，暂未采集评论和后续回复。")
+                    notes.append(
+                        tr(
+                            "未打开详情页，暂未采集评论和后续回复。",
+                            "Saved from feed card; comments and follow-up replies "
+                            "were not captured.",
+                        )
+                    )
             else:
                 notes.append(
-                    "已保存帖子快照。"
+                    tr("已保存帖子快照。", "Saved post snapshot.")
                     if "x_browser_detail" in missing
-                    else "已保存卡片快照；未打开详情页，暂未采集评论和后续回复。"
+                    else tr(
+                        "已保存卡片快照；未打开详情页，暂未采集评论和后续回复。",
+                        "Saved feed card snapshot; comments and follow-up replies "
+                        "were not captured.",
+                    )
                 )
             if "x_main_truncated" in missing:
-                notes.append("主帖可能尚未完全展开。")
+                notes.append(
+                    tr("主帖可能尚未完全展开。", "The main post may not have been fully expanded.")
+                )
             if "x_video_not_downloaded" in missing:
                 if int(snap.get("video_poster_saved", 0)) > 0:
-                    notes.append("视频仅保存封面，原视频请打开原帖观看。")
+                    notes.append(
+                        tr(
+                            "视频仅保存封面，原视频请打开原帖观看。",
+                            "Only the video poster was saved. Open the original post to watch.",
+                        )
+                    )
                 else:
-                    notes.append("原视频未下载，请打开原帖观看。")
+                    notes.append(
+                        tr(
+                            "原视频未下载，请打开原帖观看。",
+                            "Video was not downloaded. Open the original post to watch.",
+                        )
+                    )
             if "x_images_partial" in missing:
-                notes.append("部分配图暂未取得。")
+                notes.append(tr("部分配图暂未取得。", "Some images could not be saved."))
             if "x_payload_truncated" in missing:
-                notes.append("内容超出单包上限，部分内容已裁剪。")
+                notes.append(
+                    tr(
+                        "内容超出单包上限，部分内容已裁剪。",
+                        "Content exceeded the capture limit and was partially truncated.",
+                    )
+                )
             result["coverage_note"] = " ".join(notes)
             result["post_author"] = r["author"]
         elif BROWSER_POST in missing:
-            result["coverage_note"] = "仅保存当时已展开的帖子文字。引用帖、评论和媒体请看原帖。"
+            result["coverage_note"] = tr(
+                "仅保存当时已展开的帖子文字。引用帖、评论和媒体请看原帖。",
+                "Only expanded post text was saved. Open the original post for quotes, "
+                "comments, and media.",
+            )
             result["post_author"] = r["author"]
         elif BROWSER_PAGE in missing:
-            result["coverage_note"] = "已剪藏浏览时可见的正文。图片、附件和未加载内容请看原网页。"
+            result["coverage_note"] = tr(
+                "已剪藏浏览时可见的正文。图片、附件和未加载内容请看原网页。",
+                "Clipped visible page text. Open the original page for unloaded content "
+                "or attachments.",
+            )
         if quality and (quality[0] in ("partial", "failed") or quality[1] in ("partial", "failed")):
             result.update(
-                status="needs_content", label="正文获取不完整", tone="amber",
-                message="当前保存的内容有缺口。可以重新获取原文；取得完整正文后再整理摘要。",
-                action="refetch", action_label="重新获取原文",
+                status="needs_content",
+                label=tr("正文获取不完整", "Incomplete Content"),
+                tone="amber",
+                message=tr(
+                    "当前保存的内容有缺口。可以重新获取原文；取得完整正文后再整理摘要。",
+                    "Saved content is incomplete. Refetch the original before summarizing.",
+                ),
+                action="refetch",
+                action_label=tr("重新获取原文", "Refetch Content"),
             )
         if latest and (latest.get("idempotency_key") or "").startswith("acquisition-pending:"):
             result.update(
-                status="working", label="正在检查获取结果", tone="blue",
-                message="正文已保存，获取助手正在检查内容；完成后会自动整理要点。",
-                action="read", action_label="先阅读原文",
+                status="working",
+                label=tr("正在检查获取结果", "Checking Capture"),
+                tone="blue",
+                message=tr(
+                    "正文已保存，获取助手正在检查内容；完成后会自动整理要点。",
+                    "Content saved; verifying capture quality before summarizing.",
+                ),
+                action="read",
+                action_label=tr("先阅读原文", "Read Now"),
             )
         if (
             not capture_id
@@ -1411,10 +1765,13 @@ def resource_experience(
         ):
             result.update(
                 status="working",
-                label="来源更新中",
+                label=tr("来源更新中", "Updating Source"),
                 tone="blue",
                 action="read",
-                message="本次获取尚未结束。已经保存的版本可以继续阅读，更新结果会自动显示。",
+                message=tr(
+                    "本次获取尚未结束。已经保存的版本可以继续阅读，更新结果会自动显示。",
+                    "Update in progress. You can keep reading the saved version while it finishes.",
+                ),
             )
         elif (
             not capture_id
@@ -1428,10 +1785,13 @@ def resource_experience(
         ):
             result.update(
                 status="working",
-                label="解析排队中",
+                label=tr("解析排队中", "Queued to Fetch"),
                 tone="blue",
                 action="read",
-                message="已加入后台解析队列，正在获取视频信息与字幕。",
+                message=tr(
+                    "已加入后台解析队列，正在获取视频信息与字幕。",
+                    "Queued in the background to fetch video info and subtitles.",
+                ),
             )
     elif latest:
         _capture_status(result, latest, r["platform"])
@@ -1440,9 +1800,16 @@ def resource_experience(
         "AND coverage_mode='metadata_only' AND access_state='client_required'", (cid,)
     ).fetchone():
         result.update(
-            status="needs_content", label="已收链接 · 待补正文", tone="amber",
-            message="打开原帖并展开全文，再用扩展保存可见文字。也可以在这里尝试获取公开文字。",
-            action="retry_public_post", action_label="重新获取公开文字",
+            status="needs_content",
+            label=tr("已收链接 · 待补正文", "Link Saved · Needs Text"),
+            tone="amber",
+            message=tr(
+                "打开原帖并展开全文，再用扩展保存可见文字。也可以在这里尝试获取公开文字。",
+                "Open the original post and clip the visible text with the extension, "
+                "or try fetching public text here.",
+            ),
+            action="retry_public_post",
+            action_label=tr("重新获取公开文字", "Retry Public Text"),
         )
     if readable and latest and not capture_id:
         cap = conn.execute("SELECT captured_at FROM captures WHERE capture_id=?", (cid,)).fetchone()
@@ -1454,17 +1821,28 @@ def resource_experience(
             newer = False
         if newer and latest["state"] not in ("completed", "cancelled", "queued"):
             _capture_status(result, latest, r["platform"])
-            result["message"] = "已经保存的版本可以继续阅读。" + result["message"]
-            result["label"] = "更新中 · " + result["label"]
+            result["message"] = (
+                tr("已经保存的版本可以继续阅读。", "You can keep reading the saved version. ")
+                + result["message"]
+            )
+            result["label"] = tr("更新中 · ", "Updating · ") + result["label"]
     if result["status"] in ("needs_ai", "needs_worker"):
-        result["label"] = "摘要等待 AI 设置" if result["status"] == "needs_ai" else "摘要等待启动"
+        result["label"] = (
+            tr("摘要等待 AI 设置", "Summary Awaits AI Setup")
+            if result["status"] == "needs_ai"
+            else tr("摘要等待启动", "Summary Pending")
+        )
         result["tone"] = "amber"
     if result.get("coverage_note"):
-        result["message"] += result["coverage_note"]
+        sep = " " if current_locale() == "en-US" and result["message"] else ""
+        result["message"] += sep + result["coverage_note"]
     result["steps"] = [
-        {"label": "保存链接", "state": "done"},
-        {"label": "获取正文", "state": "done" if readable else "current"},
-        {"label": "提炼要点", "state": "done" if summary else "current" if readable else "pending"},
+        {"label": tr("保存链接", "Save Link"), "state": "done"},
+        {"label": tr("获取正文", "Fetch Content"), "state": "done" if readable else "current"},
+        {
+            "label": tr("提炼要点", "Summarize"),
+            "state": "done" if summary else "current" if readable else "pending",
+        },
     ]
     for p in brief.points:
         ms, ord_ = point_position(p)

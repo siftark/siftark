@@ -7,10 +7,11 @@ import queue
 import re
 import sqlite3
 import threading
+import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 from pydantic import Field
@@ -46,40 +47,58 @@ from siftark.desktop.sources import (
     source_meta_map,
     source_titles,
 )
+from siftark.export.public_text import safe_excerpt, sanitize_urls_in_text
+from siftark.i18n import current_locale, normalize_locale, resolve_localized, t, tr, use_locale
 from siftark.identity.parsers import x_status_label
-from siftark.plugins import get_platform_plugin, get_vault_provider, iter_platform_plugins
+from siftark.plugins import (
+    get_license_context,
+    get_platform_plugin,
+    get_sync_provider,
+    get_vault_provider,
+    iter_platform_plugins,
+    iter_workbench_actions,
+)
 from siftark.service import organize, progress, read_api, topics, translation
-from siftark.service.capture_select import select_captures
+from siftark.service.capture_select import SelectedCapture, select_captures
+from siftark.service.image_admission import batch_capture_display_images
 from siftark.usage.report import default_timezone, report
 
 PAGE_SIZE = 40
 PageNumber = Annotated[int, Field(ge=1, le=1_000_000)]
+_UNSET = object()
 
 _SOURCE_CACHE_LOCK = threading.Lock()
-_SOURCE_CACHE: OrderedDict[tuple, list[tuple[str, str]]] = OrderedDict()
+_SOURCE_CACHE: weakref.WeakKeyDictionary[
+    sqlite3.Connection, tuple[int, int, tuple[str, ...], list[tuple[str, str]]]
+] = weakref.WeakKeyDictionary()
 _REPAIR_CACHE_LOCK = threading.Lock()
 _REPAIR_CACHE: OrderedDict[tuple, int] = OrderedDict()
 _REPAIR_INFLIGHT: set[tuple] = set()
-_REPAIR_QUEUE: queue.Queue[tuple[Path, Path, str, str, tuple]] = queue.Queue(maxsize=32)
+_REPAIR_QUEUE: queue.Queue[tuple[weakref.ReferenceType[Any], Path, Path, str, str, tuple]] = (
+    queue.Queue(maxsize=32)
+)
 _REPAIR_THREADS: list[threading.Thread] = []
 _REPAIR_POOL_LOCK = threading.Lock()
 _REPAIR_MAX_WORKERS = 2
 _MAX_VIEW_CACHE = 256
 
 
+def _read_conn(service: Any):
+    conn_fn = getattr(service, "search_connection", None)
+    return conn_fn() if callable(conn_fn) else service.catalog_connection()
+
+
 def _repair_worker() -> None:
     while True:
-        root, catalog_path, rid, cid, repair_key = _REPAIR_QUEUE.get()
-        ro_db: sqlite3.Connection | None = None
+        svc_ref, root, catalog_path, rid, cid, repair_key = _REPAIR_QUEUE.get()
         try:
-            if not catalog_path.is_file():
+            svc = svc_ref()
+            if svc is None or not catalog_path.is_file():
                 continue
             from siftark.service.article_repair import preview_image_repair
 
-            uri = catalog_path.resolve().as_uri() + "?mode=ro"
-            ro_db = sqlite3.connect(uri, uri=True, timeout=1.0)
-            ro_db.row_factory = sqlite3.Row
-            preview = preview_image_repair(ro_db, root, rid, cid)
+            with _read_conn(svc) as ro_db:
+                preview = preview_image_repair(ro_db, root, rid, cid)
             count = preview.missing_images if preview.can_repair else 0
             with _REPAIR_CACHE_LOCK:
                 _REPAIR_CACHE[repair_key] = count
@@ -89,30 +108,32 @@ def _repair_worker() -> None:
         except Exception:  # noqa: BLE001 — background precheck never breaks article reads
             pass
         finally:
-            if ro_db is not None:
-                ro_db.close()
             with _REPAIR_CACHE_LOCK:
                 _REPAIR_INFLIGHT.discard(repair_key)
             _REPAIR_QUEUE.task_done()
 
 
 def _schedule_image_repair_check(
-    root: Path, catalog_path: Path, rid: str, cid: str, repair_key: tuple
+    service: Any, root: Path, catalog_path: Path, rid: str, cid: str, repair_key: tuple
 ) -> None:
     if not catalog_path.is_file():
+        return
+    try:
+        svc_ref = weakref.ref(service)
+    except TypeError:
         return
     with _REPAIR_CACHE_LOCK:
         if repair_key in _REPAIR_CACHE or repair_key in _REPAIR_INFLIGHT:
             return
         _REPAIR_INFLIGHT.add(repair_key)
     try:
-        _REPAIR_QUEUE.put_nowait((root, catalog_path, rid, cid, repair_key))
+        _REPAIR_QUEUE.put_nowait((svc_ref, root, catalog_path, rid, cid, repair_key))
     except queue.Full:
         with _REPAIR_CACHE_LOCK:
             _REPAIR_INFLIGHT.discard(repair_key)
         return
     with _REPAIR_POOL_LOCK:
-        alive = [t for t in _REPAIR_THREADS if t.is_alive()]
+        alive = [th for th in _REPAIR_THREADS if th.is_alive()]
         _REPAIR_THREADS[:] = alive
         while len(_REPAIR_THREADS) < _REPAIR_MAX_WORKERS:
             worker = threading.Thread(
@@ -124,68 +145,69 @@ def _schedule_image_repair_check(
             _REPAIR_THREADS.append(worker)
 
 
-def _display_names(db: sqlite3.Connection, resource_ids: Iterable[str]) -> dict[str, str]:
+def _display_names(
+    db: sqlite3.Connection,
+    resource_ids: Iterable[str],
+    *,
+    library_root: Path | None = None,
+) -> dict[str, str]:
     # A local rename must not rewrite a citation or enter the Agent's evidence.
     ids = list(dict.fromkeys(resource_ids))
     if not ids:
         return {}
-    return dict(
-        db.execute(
+    return {
+        rid: sanitize_urls_in_text(override, library_root)
+        for rid, override in db.execute(
             "SELECT resource_id, title_override FROM resource_user_state "
             "WHERE resource_id IN (SELECT value FROM json_each(?)) AND title_override IS NOT NULL",
             (json.dumps(ids),),
         )
-    )
+    }
 
 
-def source_label(url: str, platform: str) -> str:
+def source_label(url: str, platform: str, locale: str | None = None) -> str:
     try:
         host = urlsplit(url).hostname
     except ValueError:
         host = None
     if host:
         return host
+    effective = current_locale() if locale is None else normalize_locale(locale)
     builtin = {
-        "web": "网页",
-        "image": "本地图片",
+        "web": t(effective, "网页", "Web"),
+        "image": t(effective, "本地图片", "Local Image"),
         "youtube": "YouTube",
     }
     if platform in builtin:
         return builtin[platform]
     plugin = get_platform_plugin(platform)
-    return plugin.label if plugin is not None else platform
+    return plugin.localized_label(effective) if plugin is not None else platform
 
 
 def _classified_resources(db: sqlite3.Connection) -> list[tuple[str, str]]:
     vis = visible_where("r")
-    db_file = ""
-    try:
-        for row in db.execute("PRAGMA database_list"):
-            if row[1] == "main":
-                db_file = str(row[2] or "")
-                break
-    except sqlite3.Error:
-        db_file = ""
-    cache_key: tuple | None = None
-    if db_file:
+    is_persistent_ro = bool(getattr(db, "_siftark_persistent_ro", False))
+    can_cache = is_persistent_ro or not getattr(db, "in_transaction", False)
+    dv = -1
+    tc = 0
+    plugin_sig = tuple(p.id for p in iter_platform_plugins())
+    if can_cache:
         try:
-            dv = db.execute("PRAGMA data_version").fetchone()[0]
-            sig = db.execute(
-                f"""SELECT count(*), coalesce(max(r.created_at), ''),
-                           coalesce(max(r.resource_id), '')
-                    FROM resources r LEFT JOIN resource_user_state s USING(resource_id)
-                    WHERE s.removed_at IS NULL AND {vis}"""
-            ).fetchone()
-            plugin_sig = tuple(p.id for p in iter_platform_plugins())
-            cache_key = (db_file, dv, sig[0], sig[1], sig[2], plugin_sig)
-        except sqlite3.Error:
-            cache_key = None
-    if cache_key is not None:
+            weakref.ref(db)
+            dv = int(db.execute("PRAGMA data_version").fetchone()[0])
+            tc = int(getattr(db, "total_changes", 0))
+        except (TypeError, sqlite3.Error, ValueError):
+            can_cache = False
+    if can_cache:
         with _SOURCE_CACHE_LOCK:
-            cached = _SOURCE_CACHE.get(cache_key)
-            if cached is not None:
-                _SOURCE_CACHE.move_to_end(cache_key)
-                return cached
+            cached = _SOURCE_CACHE.get(db)
+            if (
+                cached is not None
+                and cached[0] == dv
+                and cached[1] == tc
+                and cached[2] == plugin_sig
+            ):
+                return cached[3]
     rows = db.execute(
         f"""SELECT r.resource_id, r.platform, r.content_type, r.native_id
             FROM resources r LEFT JOIN resource_user_state s USING(resource_id)
@@ -198,18 +220,15 @@ def _classified_resources(db: sqlite3.Connection) -> list[tuple[str, str]]:
         )
         for row in rows
     ]
-    if cache_key is not None:
+    if can_cache:
         with _SOURCE_CACHE_LOCK:
-            _SOURCE_CACHE[cache_key] = classified
-            _SOURCE_CACHE.move_to_end(cache_key)
-            while len(_SOURCE_CACHE) > 8:
-                _SOURCE_CACHE.popitem(last=False)
+            _SOURCE_CACHE[db] = (dv, tc, plugin_sig, classified)
     return classified
 
 
-def _source_counts(db: sqlite3.Connection) -> list[dict]:
+def _source_counts(db: sqlite3.Connection, locale: str | None = None) -> list[dict]:
     counts = Counter(kind for _rid, kind in _classified_resources(db))
-    titles = source_titles()
+    titles = source_titles(locale)
     return [
         {"id": key, "title": titles.get(key, key), "count": counts[key]}
         for key in all_sources()
@@ -222,19 +241,30 @@ def _matching_source_ids(db: sqlite3.Connection, source: SourceKind) -> tuple[st
 
 
 def _load_embedded_media(
-    db: sqlite3.Connection, root: Path, rid: str, cid: str | None
+    db: sqlite3.Connection,
+    root: Path,
+    rid: str,
+    cid: str | None,
+    *,
+    artifact_path: object = _UNSET,
 ) -> list[dict]:
     """Load embedded video/channels children tied to this capture or parent article."""
     from siftark.service.image_admission import safe_registered_artifact_path
 
+    locale = current_locale()
     if cid:
-        row = db.execute(
-            "SELECT path FROM artifacts WHERE capture_id=? AND kind='embedded_media' LIMIT 1",
-            (cid,),
-        ).fetchone()
-        if row:
+        rel_path: str | None
+        if artifact_path is not _UNSET:
+            rel_path = artifact_path if isinstance(artifact_path, str) else None
+        else:
+            row = db.execute(
+                "SELECT path FROM artifacts WHERE capture_id=? AND kind='embedded_media' LIMIT 1",
+                (cid,),
+            ).fetchone()
+            rel_path = row["path"] if row else None
+        if rel_path:
             target = safe_registered_artifact_path(
-                root, rid, cid, row["path"], require_capture_subtree=True
+                root, rid, cid, rel_path, require_capture_subtree=True
             )
             if target is not None:
                 try:
@@ -265,9 +295,12 @@ def _load_embedded_media(
                                 )
                                 plugin_ref = get_platform_plugin(platform)
                                 label = (
-                                    f"内嵌{plugin_ref.label}"
+                                    tr(
+                                        f"内嵌{plugin_ref.localized_label(locale)}",
+                                        f"Embedded {plugin_ref.localized_label(locale)}",
+                                    )
                                     if plugin_ref is not None
-                                    else "内嵌媒体"
+                                    else tr("内嵌媒体", "Embedded Media")
                                 )
                                 out.append(
                                     {
@@ -276,9 +309,16 @@ def _load_embedded_media(
                                         "native_ref": native_ref,
                                         "label": label,
                                         "note": (
-                                            "已独立收录，点击查看"
+                                            tr(
+                                                "已独立收录，点击查看",
+                                                "Saved separately — click to open",
+                                            )
                                             if has_cap
-                                            else "文章内嵌媒体引用，未自动下载"
+                                            else tr(
+                                                "文章内嵌媒体引用，未自动下载",
+                                                "Embedded media reference; "
+                                                "not downloaded automatically",
+                                            )
                                         ),
                                         "resource_id": child_id if has_cap else None,
                                         "has_capture": has_cap,
@@ -302,7 +342,14 @@ def _load_embedded_media(
     out_rows = []
     for row in rows:
         plugin_ref = get_platform_plugin(row["platform"])
-        lbl = f"内嵌{plugin_ref.label}" if plugin_ref is not None else "内嵌媒体"
+        lbl = (
+            tr(
+                f"内嵌{plugin_ref.localized_label(locale)}",
+                f"Embedded {plugin_ref.localized_label(locale)}",
+            )
+            if plugin_ref is not None
+            else tr("内嵌媒体", "Embedded Media")
+        )
         out_rows.append(
             {
                 "kind": row["platform"],
@@ -310,9 +357,12 @@ def _load_embedded_media(
                 "native_ref": row["native_id"],
                 "label": lbl,
                 "note": (
-                    "已独立收录，点击查看"
+                    tr("已独立收录，点击查看", "Saved separately — click to open")
                     if row["has_cap"]
-                    else "文章内嵌媒体引用，未自动下载"
+                    else tr(
+                        "文章内嵌媒体引用，未自动下载",
+                        "Embedded media reference; not downloaded automatically",
+                    )
                 ),
                 "resource_id": row["resource_id"] if row["has_cap"] else None,
                 "has_capture": bool(row["has_cap"]),
@@ -322,19 +372,27 @@ def _load_embedded_media(
 
 
 def _load_discussion_comments(
-    db: sqlite3.Connection, root: Path, rid: str, cid: str | None
+    db: sqlite3.Connection,
+    root: Path,
+    rid: str,
+    cid: str | None,
+    *,
+    artifact_path: object = _UNSET,
 ) -> list[dict]:
     if not cid:
         return []
-    row = db.execute(
-        "SELECT path FROM artifacts WHERE capture_id=? "
-        "AND kind IN ('x_discussion', 'post_discussion') "
-        "ORDER BY CASE kind WHEN 'x_discussion' THEN 0 ELSE 1 END, created_at DESC LIMIT 1",
-        (cid,),
-    ).fetchone()
-    if not row:
+    if artifact_path is not _UNSET:
+        rel = artifact_path if isinstance(artifact_path, str) else None
+    else:
+        row = db.execute(
+            "SELECT path FROM artifacts WHERE capture_id=? "
+            "AND kind IN ('x_discussion', 'post_discussion') "
+            "ORDER BY CASE kind WHEN 'x_discussion' THEN 0 ELSE 1 END, created_at DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        rel = row["path"] if row else None
+    if not rel:
         return []
-    rel = row["path"]
     from siftark.service.image_admission import safe_registered_artifact_path
 
     target = safe_registered_artifact_path(root, rid, cid, rel, require_capture_subtree=True)
@@ -360,7 +418,7 @@ def _load_discussion_comments(
         handle = item.get("handle") if isinstance(item.get("handle"), str) else ""
         url = item.get("url") if isinstance(item.get("url"), str) else ""
         author_name = item.get("author_name") if isinstance(item.get("author_name"), str) else ""
-        name = author_name or (f"@{handle}" if handle else "用户")
+        name = author_name or (f"@{handle}" if handle else tr("用户", "User"))
         comments.append(
             {
                 "id": cid_s,
@@ -397,21 +455,30 @@ def _time_precision(meta: object) -> str | None:
 
 
 def _load_repo_profile(
-    db: sqlite3.Connection, root: Path, rid: str, cid: str | None
+    db: sqlite3.Connection,
+    root: Path,
+    rid: str,
+    cid: str | None,
+    *,
+    artifact_path: object = _UNSET,
 ) -> dict | None:
     if not cid:
         return None
-    row = db.execute(
-        "SELECT path FROM artifacts WHERE capture_id=? AND kind='repository_profile' "
-        "ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
-        (cid,),
-    ).fetchone()
-    if not row or not isinstance(row["path"], str):
+    if artifact_path is not _UNSET:
+        rel_path = artifact_path if isinstance(artifact_path, str) else None
+    else:
+        row = db.execute(
+            "SELECT path FROM artifacts WHERE capture_id=? AND kind='repository_profile' "
+            "ORDER BY created_at DESC, artifact_id DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        rel_path = row["path"] if row and isinstance(row["path"], str) else None
+    if not rel_path:
         return None
     from siftark.service.image_admission import safe_registered_artifact_path
 
     target = safe_registered_artifact_path(
-        root, rid, cid, row["path"], require_capture_subtree=True
+        root, rid, cid, rel_path, require_capture_subtree=True
     )
     if target is None:
         return None
@@ -478,7 +545,8 @@ def _parse_missing(raw: str | None) -> tuple[str, ...]:
 
 def navigation(workspace: Workspace) -> dict:
     service = workspace.service
-    with service.catalog_connection() as db:
+    locale = normalize_locale(getattr(workspace, "locale", None) or current_locale())
+    with use_locale(locale), _read_conn(service) as db:
         vis = visible_where("r")
         count = db.execute(
             f"""SELECT count(*) AS total, count(*) FILTER (WHERE s.pinned=1) AS pinned,
@@ -498,12 +566,52 @@ def navigation(workspace: Workspace) -> dict:
             else None
         )
         plugins = iter_platform_plugins()
+        embed_rules: list[dict[str, str]] = []
+        seen_embeds: set[tuple[str, str, str]] = set()
+        for p in plugins:
+            candidates = []
+            if p.embed_rule is not None:
+                candidates.append(p.embed_rule)
+            if p.embed_rules:
+                candidates.extend(p.embed_rules)
+            for rule in candidates:
+                key = (rule.provider, rule.host, rule.path)
+                if key in seen_embeds:
+                    continue
+                seen_embeds.add(key)
+                embed_rules.append(
+                    {
+                        "provider": rule.provider,
+                        "host": rule.host,
+                        "path": rule.path,
+                    }
+                )
+        sync_provider = get_sync_provider()
+        license_ctx = get_license_context()
+        edition_badge = (
+            resolve_localized(license_ctx.badge_labels, license_ctx.edition, locale=locale)
+            if license_ctx.tier != "oss"
+            else None
+        )
+        workbench_actions = [
+            {
+                "id": act.id,
+                "bridge_op": act.bridge_op,
+                "placement": act.placement,
+                "label": act.localized_label(locale),
+                "icon_key": act.icon_key,
+                "readonly": bool(act.readonly),
+                "requires_confirmation": bool(act.requires_confirmation),
+                "platforms": sorted(act.platforms),
+            }
+            for act in iter_workbench_actions()
+        ]
         features = {
             "vault_enabled": vault_enabled,
             "vault_label": (
-                vault_provider.display_name
-                if vault_enabled and vault_provider is not None and vault_provider.display_name
-                else "归档资料"
+                vault_provider.localized_display_name(locale)
+                if vault_enabled and vault_provider is not None
+                else t(locale, "归档资料", "Archived Items")
             ),
             "vault_workbench_prefix": vault_prefix,
             "external_url_prefixes": [
@@ -513,36 +621,35 @@ def navigation(workspace: Workspace) -> dict:
                 if isinstance(prefix, str) and prefix.startswith("https://")
             ],
             "asr_platforms": [
-                {"id": p.id, "title": p.label, "count": 0}
+                {"id": p.id, "title": p.localized_label(locale), "count": 0}
                 for p in plugins
                 if p.supports_local_asr
             ],
-            "embed_rules": [
-                {
-                    "provider": p.embed_rule.provider,
-                    "host": p.embed_rule.host,
-                    "path": p.embed_rule.path,
-                }
-                for p in plugins
-                if p.embed_rule is not None
-            ],
+            "embed_rules": embed_rules,
+            "sync_enabled": sync_provider is not None,
+            "sync_label": (
+                sync_provider.localized_display_name(locale) if sync_provider is not None else None
+            ),
+            "edition_badge": edition_badge,
+            "workbench_actions": workbench_actions,
             "library_root": str(service.cfg.library_root),
             "sample": bool(workspace.sample),
         }
         return {
             **dict(count),
+            "ui_language": locale,
             "notebook_count": db.execute(
                 """SELECT count(*) FROM user_notes n
                    LEFT JOIN resource_user_state s USING(resource_id)
                    WHERE n.kind='note' AND n.status='active' AND n.author='user'
                      AND s.removed_at IS NULL"""
             ).fetchone()[0],
-            "sources": _source_counts(db),
+            "sources": _source_counts(db, locale=locale),
             "source_meta": source_meta_map(),
             "features": features,
             "topics": [
-                {"id": t.topic_id, "title": t.title, "count": t.member_count}
-                for t in topics.list_topics(db)
+                {"id": tp.topic_id, "title": tp.title, "count": tp.member_count}
+                for tp in topics.list_topics(db)
             ],
             "chats": [
                 {"id": item["session_id"], "title": item["title"]} for item in store.recent(db, {})
@@ -582,7 +689,7 @@ def shelf(
     order: Literal["asc", "desc"] = "desc",
 ) -> dict:
     root = workspace.service.cfg.library_root
-    with workspace.service.catalog_connection() as db:
+    with _read_conn(workspace.service) as db:
         matched_ids = _matching_source_ids(db, source) if source is not None else None
         cleaned_tag = tag.strip() if isinstance(tag, str) and tag.strip() else None
         filters = organize.ResourceFilters(
@@ -615,6 +722,9 @@ def shelf(
         )
         post_tag_set = set(post_tags)
         all_cids = list(dict.fromkeys(cid for cid in capture_by_rid.values() if cid))
+        images_by_cid = (
+            batch_capture_display_images(db, root, all_cids) if all_cids else {}
+        )
         avatar_by_cid: dict[str, str] = {}
         if all_cids:
             for art in db.execute(
@@ -643,7 +753,7 @@ def shelf(
                            WHERE jt.value IN (SELECT value FROM json_each(:post_tags))
                        )
                    ), excerpts AS (
-                     SELECT d.capture_id, substr(d.text,1,170) AS excerpt,
+                     SELECT d.capture_id, substr(d.text,1,1024) AS excerpt,
                             row_number() OVER (
                                 PARTITION BY d.capture_id
                                 ORDER BY CASE json_extract(d.meta,'$.x_role')
@@ -723,8 +833,14 @@ def shelf(
             host = source_label(native_id, item.platform)
             source_kind = classify_source(native_id, item.platform, item.content_type)
             badge = source_badge(source_kind, host)
-            title = item.effective_title or x_status_label(native_id) or host
-            sample = " ".join((preview["excerpt"] or "").split())
+            raw_title = item.effective_title or x_status_label(native_id) or host
+            title = sanitize_urls_in_text(raw_title, root)
+            safe_override = (
+                sanitize_urls_in_text(item.title_override, root) if item.title_override else None
+            )
+            raw_excerpt = preview["excerpt"] or ""
+            redacted_excerpt = safe_excerpt(raw_excerpt, 0, min(len(raw_excerpt), 220), root)
+            sample = " ".join(redacted_excerpt.split())[:170].rstrip()
             missing = (
                 _parse_missing(preview["capture_missing"])
                 if preview["capture_missing"] is not None
@@ -734,15 +850,15 @@ def shelf(
             if is_post and sample:
                 # The stored title contains the opening words for search. In a
                 # two-line shelf they already appear directly under the byline.
-                title = item.title_override or item.author or title
+                title = safe_override or sanitize_urls_in_text(item.author, root) or title
                 sample = re.sub(r"\s+https://t\.co/[A-Za-z0-9]+$", "", sample)
             if sample == " ".join(title.split()):
                 sample = ""
             handle = extract_x_handle(native_id, item.author) if source_kind == "x" else None
             author = item.author or (f"@{handle}" if handle else None)
             if source_kind == "x":
-                if item.title_override:
-                    headline = item.title_override
+                if safe_override:
+                    headline = safe_override
                 elif sample:
                     headline = sample[:72].rstrip() + ("…" if len(sample) > 72 else "")
                 else:
@@ -770,6 +886,7 @@ def shelf(
                 sample=workspace.sample,
                 is_video=is_video_resource(item.content_type, item.platform),
                 adapter=preview["capture_adapter"] or "",
+                pictures=images_by_cid.get(cid, ()) if cid else (),
             )
             sp = progress_by_rid.get(item.resource_id) or {}
             card_status = "" if workspace.sample else str(sp.get("status") or "")
@@ -801,7 +918,11 @@ def shelf(
                     "reply_count": int(preview["reply_count"] or 0),
                     "x_bookmark": bool(preview["x_bookmark"]),
                     "kind": "post" if is_post else item.content_type,
-                    "excerpt": "本地图片" if item.content_type == "image" else sample,
+                    "excerpt": (
+                        tr("本地图片", "Local image")
+                        if item.content_type == "image"
+                        else sample
+                    ),
                     "read": item.read_status == "read",
                     "pinned": item.pinned,
                     "summary": bool(preview["capture_has_summary"]),
@@ -825,6 +946,7 @@ def search(
     tag: str | None = None,
 ) -> dict:
     service = workspace.service
+    root = service.cfg.library_root
     scope, _, _ = search_context(service, {"topic": topic})
     if any((platform, read_status, tag)):
         from dataclasses import replace
@@ -841,8 +963,8 @@ def search(
     outcome = service.search(
         text, scope=scope, cursor=cursor, limit=30, keyword_only=not semantic or workspace.sample
     )
-    with service.catalog_connection() as db:
-        names = _display_names(db, (h.resource_id for h in outcome.hits))
+    with _read_conn(service) as db:
+        names = _display_names(db, (h.resource_id for h in outcome.hits), library_root=root)
         # A site note can be indexed twice. Follow the personal note, never label it as source.
         personal = [
             (h.resource_id, h.locator, h.doc_id) for h in outcome.hits if h.origin == "user_note"
@@ -869,15 +991,17 @@ def search(
     hits = []
     for hit in outcome.hits:
         note = notes.get((hit.resource_id, hit.locator, hit.doc_id))
+        raw_title = names.get(hit.resource_id) or sanitize_urls_in_text(hit.title or "", root)
+        raw_snip = hit.snippet or ""
         hits.append(
             {
                 "id": hit.resource_id,
-                "title": names.get(hit.resource_id) or hit.title or "未命名收藏",
+                "title": raw_title or tr("未命名收藏", "Untitled"),
                 "capture": (note["capture_id"] or hit.capture_id) if note else hit.capture_id,
                 "doc": note["doc_id"] if note else hit.doc_id,
                 "note": note["note_id"] if note else None,
                 "tag": hit.origin == "user_note" and hit.channel == "metadata",
-                "excerpt": hit.snippet,
+                "excerpt": safe_excerpt(raw_snip, 0, len(raw_snip), root),
                 "origin": hit.origin,
             }
         )
@@ -896,10 +1020,16 @@ def _sample_status(item: dict) -> None:
         item.update(
             status="ready",
             tone="green",
-            label="附示例摘要" if has_summary else "可阅读",
-            message="原文和手写摘要已保存在体验库。"
+            label=tr("附示例摘要", "Sample Summary") if has_summary else tr("可阅读", "Ready"),
+            message=tr(
+                "原文和手写摘要已保存在体验库。",
+                "Original text and editorial summary are saved in the sample library.",
+            )
             if has_summary
-            else "原文已保存，可以阅读和做笔记。",
+            else tr(
+                "原文已保存，可以阅读和做笔记。",
+                "Original text is saved and ready for reading and notes.",
+            ),
             action="read",
         )
 
@@ -937,7 +1067,9 @@ def _action_card_view(
         "action_kind": row["action_kind"],
         "resource_id": row["resource_id"] or "",
         "capture_id": row["capture_id"] or "",
-        "title": (title_row["title"] if title_row and title_row["title"] else "视频"),
+        "title": (
+            title_row["title"] if title_row and title_row["title"] else tr("视频", "Video")
+        ),
         "caller": row["caller"],
         "state": row["state"],
         "summary_text": row["summary_text"] or "",
@@ -992,6 +1124,76 @@ def _pending_action_views(db: sqlite3.Connection, workspace: Workspace) -> list[
     ]
 
 
+def _active_candidate_rids(db: sqlite3.Connection, vis: str) -> list[str]:
+    """SQL prefilter for resources that can possibly be active in ``batch_stage_progress``."""
+    from siftark.service.resource_state import video_platforms
+
+    vid_plats_json = json.dumps(sorted(video_platforms()))
+    legacy_json = json.dumps(sorted(LEGACY_BROWSER_ADAPTERS))
+    has_actions = (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='action_requests'"
+        ).fetchone()
+        is not None
+    )
+    action_clause = (
+        "OR EXISTS ("
+        "  SELECT 1 FROM action_requests a "
+        "  WHERE a.resource_id = r.resource_id "
+        "    AND a.state IN ('pending_confirmation','confirmed','queued','running','failed')"
+        ")"
+        if has_actions
+        else ""
+    )
+    rows = db.execute(
+        f"""WITH latest_jobs AS (
+              SELECT j.resource_id, j.kind, j.state,
+                     ROW_NUMBER() OVER (
+                       PARTITION BY j.resource_id, j.kind
+                       ORDER BY j.created_at DESC, j.job_id DESC
+                     ) AS rn
+              FROM jobs j
+              WHERE j.kind IN ('capture','asr','summarize','translate','index')
+                AND NOT (j.state='completed' AND coalesce(j.last_error,'')='duplicate')
+            )
+            SELECT r.resource_id
+            FROM resources r
+            LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id
+            WHERE s.removed_at IS NULL AND {vis}
+              AND coalesce(r.save_intent, '') NOT IN ('site_entry', 'file_register')
+              AND coalesce(r.content_type, '') NOT IN ('site', 'file')
+              AND (
+                EXISTS (
+                  SELECT 1 FROM latest_jobs lj
+                  WHERE lj.resource_id = r.resource_id
+                    AND lj.rn = 1
+                    AND lj.state NOT IN ('completed', 'cancelled')
+                )
+                {action_clause}
+                OR (
+                  (
+                    r.content_type = 'video'
+                    OR (
+                      coalesce(r.content_type, '') IN ('', 'unknown')
+                      AND r.platform IN (SELECT value FROM json_each(:vid_plats))
+                    )
+                  )
+                  AND EXISTS (SELECT 1 FROM captures c WHERE c.resource_id = r.resource_id)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM captures c
+                    WHERE c.resource_id = r.resource_id
+                      AND coalesce(c.adapter, '') NOT IN (SELECT value FROM json_each(:legacy))
+                      AND c.coverage_mode IN ('platform_subtitle', 'local_transcript')
+                      AND EXISTS (SELECT 1 FROM documents d WHERE d.capture_id = c.capture_id)
+                  )
+                )
+              )
+            ORDER BY r.created_at DESC, r.resource_id DESC""",
+        {"vid_plats": vid_plats_json, "legacy": legacy_json},
+    ).fetchall()
+    return [row["resource_id"] for row in rows]
+
+
 def activity(
     workspace: Workspace,
     page: PageNumber = 1,
@@ -1003,46 +1205,122 @@ def activity(
     local_ready = cached_local_asr_ready(
         workspace.service.policy, sample=workspace.sample
     )
-    with workspace.service.catalog_connection() as db:
-        all_rids = [
-            row["resource_id"]
-            for row in db.execute(
-                f"SELECT r.resource_id FROM resources r "
+    with _read_conn(workspace.service) as db:
+        total_all = int(
+            db.execute(
+                f"SELECT COUNT(*) FROM resources r "
                 f"LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id "
-                f"WHERE s.removed_at IS NULL AND {vis} "
-                f"ORDER BY r.created_at DESC, r.resource_id DESC"
-            ).fetchall()
-        ]
-        progress_map = batch_stage_progress(
-            db,
-            workspace.service,
-            all_rids,
-            local_ready=local_ready,
-            worker_running=worker_running,
-            paused=paused,
-            sample=workspace.sample,
+                f"WHERE s.removed_at IS NULL AND {vis}"
+            ).fetchone()[0]
         )
-        active_rids = [rid for rid in all_rids if progress_map.get(rid, {}).get("is_active")]
-        completed_rids = [
-            rid for rid in all_rids if not progress_map.get(rid, {}).get("is_active")
-        ]
+        if workspace.sample:
+            active_progress: dict[str, dict] = {}
+            active_rids: list[str] = []
+        else:
+            candidate_rids = _active_candidate_rids(db, vis)
+            active_progress = (
+                batch_stage_progress(
+                    db,
+                    workspace.service,
+                    candidate_rids,
+                    local_ready=local_ready,
+                    worker_running=worker_running,
+                    paused=paused,
+                    sample=False,
+                )
+                if candidate_rids
+                else {}
+            )
+            active_rids = [
+                rid for rid in candidate_rids if active_progress.get(rid, {}).get("is_active")
+            ]
+        active_count = len(active_rids)
+        completed_count = max(0, total_all - active_count)
         counts = {
-            "active": len(active_rids),
-            "completed": len(completed_rids),
-            "all": len(all_rids),
+            "active": active_count,
+            "completed": completed_count,
+            "all": total_all,
         }
-        pool = (
-            active_rids
+        total = (
+            active_count
             if filter == "active"
-            else completed_rids
+            else completed_count
             if filter == "completed"
-            else all_rids
+            else total_all
         )
-        total = len(pool)
         pages = max(1, -(-total // PAGE_SIZE))
         page = min(page, pages)
-        page_rids = pool[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]
-        selections = select_captures(db, page_rids, library_root=workspace.service.cfg.library_root)
+        offset = (page - 1) * PAGE_SIZE
+        if filter == "active":
+            page_rids = active_rids[offset : offset + PAGE_SIZE]
+            progress_map = active_progress
+        elif filter == "completed":
+            if active_rids:
+                page_rids = [
+                    row["resource_id"]
+                    for row in db.execute(
+                        f"SELECT r.resource_id FROM resources r "
+                        f"LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id "
+                        f"WHERE s.removed_at IS NULL AND {vis} "
+                        f"AND r.resource_id NOT IN (SELECT value FROM json_each(?)) "
+                        f"ORDER BY r.created_at DESC, r.resource_id DESC LIMIT ? OFFSET ?",
+                        (json.dumps(active_rids), PAGE_SIZE, offset),
+                    ).fetchall()
+                ]
+            else:
+                page_rids = [
+                    row["resource_id"]
+                    for row in db.execute(
+                        f"SELECT r.resource_id FROM resources r "
+                        f"LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id "
+                        f"WHERE s.removed_at IS NULL AND {vis} "
+                        f"ORDER BY r.created_at DESC, r.resource_id DESC LIMIT ? OFFSET ?",
+                        (PAGE_SIZE, offset),
+                    ).fetchall()
+                ]
+            progress_map = (
+                batch_stage_progress(
+                    db,
+                    workspace.service,
+                    page_rids,
+                    local_ready=local_ready,
+                    worker_running=worker_running,
+                    paused=paused,
+                    sample=workspace.sample,
+                )
+                if page_rids
+                else {}
+            )
+        else:
+            page_rids = [
+                row["resource_id"]
+                for row in db.execute(
+                    f"SELECT r.resource_id FROM resources r "
+                    f"LEFT JOIN resource_user_state s ON s.resource_id=r.resource_id "
+                    f"WHERE s.removed_at IS NULL AND {vis} "
+                    f"ORDER BY r.created_at DESC, r.resource_id DESC LIMIT ? OFFSET ?",
+                    (PAGE_SIZE, offset),
+                ).fetchall()
+            ]
+            missing_rids = [rid for rid in page_rids if rid not in active_progress]
+            progress_map = dict(active_progress)
+            if missing_rids:
+                progress_map.update(
+                    batch_stage_progress(
+                        db,
+                        workspace.service,
+                        missing_rids,
+                        local_ready=local_ready,
+                        worker_running=worker_running,
+                        paused=paused,
+                        sample=workspace.sample,
+                    )
+                )
+        selections = (
+            select_captures(db, page_rids, library_root=workspace.service.cfg.library_root)
+            if page_rids
+            else {}
+        )
         items = [
             resource_experience(
                 db,
@@ -1202,7 +1480,23 @@ def reading_language(
         return None, None
     if row["saved"] or row["job"]:
         if row["job"] in ("unavailable", "retryable_failure", "cancelled"):
-            reason = translation.failure_message(row["job_error"])
+            if current_locale() == "en-US":
+                err = row["job_error"]
+                reason = (
+                    {
+                        "too_long": "This article is too long for automatic translation.",
+                        "key_invalid": "API key is invalid or unauthorized. Check AI Settings.",
+                        "key_missing": "API key is missing. Check AI Settings.",
+                        "timeout": "Translation request timed out. You can retry later.",
+                        "rate_limited": "Translation was rate-limited. You can retry later.",
+                        "permission_denied": "Cloud processing is disabled in AI Settings.",
+                        "cancelled": "Translation was cancelled.",
+                    }.get(err or "", "Translation did not finish. Original text is preserved.")
+                    if err
+                    else None
+                )
+            else:
+                reason = translation.failure_message(row["job_error"])
             if reason:
                 return {"state": "failed", "reason": reason}, None
         return {"state": "failed"}, None
@@ -1224,7 +1518,7 @@ def article(
         raise ValueError("A conversation requires its pinned article version")
     service = workspace.service
     root = service.cfg.library_root
-    with service.catalog_connection() as db:
+    with _read_conn(service) as db:
         item = resource_experience(
             db,
             service,
@@ -1290,6 +1584,22 @@ def article(
         author_name = (res_row["author"] if res_row and res_row["author"] else None) or (
             f"@{author_handle}" if author_handle else None
         )
+        # Single batched lookup of per-capture artifact metadata to avoid 4+ redundant queries.
+        cap_artifacts: dict[str, str] = {}
+        has_img_artifact = False
+        if cid:
+            for arow in db.execute(
+                "SELECT kind, path FROM artifacts WHERE capture_id=? "
+                "AND kind IN ('image','x_avatar','embedded_media','x_discussion',"
+                "'post_discussion','repository_profile') "
+                "ORDER BY created_at DESC, artifact_id DESC",
+                (cid,),
+            ):
+                akind = arow["kind"]
+                if akind == "image":
+                    has_img_artifact = True
+                elif akind not in cap_artifacts:
+                    cap_artifacts[akind] = arow["path"]
         avatar = (
             resolve_x_avatar(
                 author_handle,
@@ -1298,11 +1608,17 @@ def article(
                 root=root,
                 rid=rid,
                 cid=cid,
+                avatar_rel_path=cap_artifacts.get("x_avatar"),
             )
             if src_kind == "x"
             else None
         )
-        comments = _load_discussion_comments(db, root, rid, cid)
+        discussion_path = cap_artifacts.get("x_discussion") or cap_artifacts.get("post_discussion")
+        comments = (
+            _load_discussion_comments(db, root, rid, cid, artifact_path=discussion_path)
+            if discussion_path
+            else []
+        )
         reply_count = (
             db.execute(
                 """SELECT COUNT(DISTINCT json_extract(meta,'$.x_post')) FROM documents
@@ -1313,7 +1629,7 @@ def article(
                          WHERE capture_id=? AND kind='extraction' AND is_current=1))""",
                 (cid, cid),
             ).fetchone()[0]
-            if cid
+            if (cid and src_kind == "x")
             else 0
         )
         versions = db.execute(
@@ -1337,7 +1653,13 @@ def article(
         )
         saved = progress.get_progress(db, cid, "article") if cid else None
         raw_plugin = get_platform_plugin(raw_platform)
-        embedded_media = _load_embedded_media(db, root, rid, cid) if cid else []
+        embedded_media = (
+            _load_embedded_media(
+                db, root, rid, cid, artifact_path=cap_artifacts.get("embedded_media")
+            )
+            if cid
+            else []
+        )
         cap_meta = (
             db.execute(
                 "SELECT access_state, coverage_mode, missing, adapter FROM captures "
@@ -1372,13 +1694,28 @@ def article(
             if raw_video_meta is not None
             else None
         )
-        local_ready = cached_local_asr_ready(
-            workspace.service.policy, sample=workspace.sample
+        local_ready = (
+            cached_local_asr_ready(workspace.service.policy, sample=workspace.sample)
+            if is_video
+            else False
+        )
+        sel_map = (
+            {
+                rid: SelectedCapture(
+                    capture_id=cid,
+                    resource_id=rid,
+                    tier=1 if item["readable"] else 3,
+                    body_available=bool(item["readable"]),
+                )
+            }
+            if cid
+            else None
         )
         sp_map = batch_stage_progress(
             db,
             workspace.service,
             [rid],
+            selections=sel_map,
             local_ready=local_ready,
             worker_running=workspace.stages.running(),
             paused=workspace.runner.paused(),
@@ -1402,12 +1739,9 @@ def article(
             raw_plugin is not None and raw_plugin.repair_saved_html is not None
         )
         if cid and can_repair_platform and not workspace.sample:
-            has_img = db.execute(
-                "SELECT 1 FROM artifacts WHERE capture_id=? AND kind='image' LIMIT 1", (cid,)
-            ).fetchone()
             cap_missing_raw = str(cap_meta["missing"] or "") if cap_meta else ""
-            if has_img is None or "image_" in cap_missing_raw or "img_" in cap_missing_raw:
-                repair_key = (str(root), rid, cid, cap_missing_raw, bool(has_img))
+            if not has_img_artifact or "image_" in cap_missing_raw or "img_" in cap_missing_raw:
+                repair_key = (str(root), rid, cid, cap_missing_raw, bool(has_img_artifact))
                 with _REPAIR_CACHE_LOCK:
                     cached_repair = _REPAIR_CACHE.get(repair_key)
                     if cached_repair is not None:
@@ -1416,7 +1750,7 @@ def article(
                     repairable_images = cached_repair
                 else:
                     _schedule_image_repair_check(
-                        root, service.cfg.catalog_path, rid, cid, repair_key
+                        service, root, service.cfg.catalog_path, rid, cid, repair_key
                     )
         archetype = classify_archetype(
             src_kind,
@@ -1434,12 +1768,17 @@ def article(
         playback = (
             playback_descriptor(db, rid, cid, library_root=root) if can_playback else None
         )
-        repo_profile = _load_repo_profile(db, root, rid, cid) if raw_platform == "web" else None
+        repo_path = cap_artifacts.get("repository_profile")
+        repo_profile = (
+            _load_repo_profile(db, root, rid, cid, artifact_path=repo_path)
+            if (raw_platform == "web" and repo_path)
+            else None
+        )
         scope = item.get("coverage_note") if item["status"] in ("ready", "needs_ai") else None
         notices = (docs.version_note if docs else None, scope)
         return {
             "id": rid,
-            "title": item["title"],
+            "title": sanitize_urls_in_text(item["title"], root),
             "post_author": None if state.title_override else item.get("post_author"),
             "threads": [
                 {"id": chat["session_id"], "title": chat["title"]}
@@ -1468,7 +1807,7 @@ def article(
             "comments": comments,
             "transcription": (
                 None
-                if workspace.sample or not cid
+                if workspace.sample or not cid or not is_video
                 else _article_transcription(
                     db,
                     workspace,
@@ -1608,7 +1947,7 @@ def _article_transcription(
 def history(
     workspace: Workspace, text: Annotated[str, Field(max_length=1000)], page: PageNumber
 ) -> dict:
-    with workspace.service.catalog_connection() as db:
+    with _read_conn(workspace.service) as db:
         total, rows = store.conversation_history(
             db, text, offset=(page - 1) * PAGE_SIZE, limit=PAGE_SIZE
         )
@@ -1633,7 +1972,7 @@ def history(
 
 
 def conversation(workspace: Workspace, session: str, capture: str | None = None) -> dict:
-    with workspace.service.catalog_connection() as db:
+    with _read_conn(workspace.service) as db:
         return _conversation(db, workspace, session, capture)
 
 
@@ -1658,7 +1997,10 @@ def _conversation(
         if active["state"] in store.ACTIVE:
             active["can_stop"] = store.run(db, active["run_id"])["owner"] == workspace.agent.owner
             if not active["can_stop"]:
-                active["detail"] = "这次回答由另一个客户端发起，请在那里停止。"
+                active["detail"] = tr(
+                    "这次回答由另一个客户端发起，请在那里停止。",
+                    "This response was started by another client; stop it from there.",
+                )
         elif href == "/settings":
             active["recovery"] = {"kind": "settings"}
         elif href == "/resources":
@@ -1670,7 +2012,11 @@ def _conversation(
     sources = [src for msg in data["messages"] for src in msg["sources"]]
     for source in sources:
         source["target"] = reference(source.pop("href", ""))
-    names = _display_names(db, (s["target"]["id"] for s in sources if s["target"]))
+    names = _display_names(
+        db,
+        (s["target"]["id"] for s in sources if s["target"]),
+        library_root=workspace.service.cfg.library_root,
+    )
     for source in sources:
         if target := source["target"]:
             source["title"] = names.get(target["id"], source["title"])
@@ -1704,11 +2050,21 @@ def _conversation(
     last = store.last_selection(db, session)
     if cid := scope.get("capture"):
         row = db.execute("SELECT captured_at FROM captures WHERE capture_id=?", (cid,)).fetchone()
-        detail = f"仅本篇 · {row[0][:10]} 的原文版本。" if row and row[0] else "沿用本篇原文版本。"
+        detail = (
+            tr(
+                f"仅本篇 · {row[0][:10]} 的原文版本。",
+                f"This article only · {row[0][:10]} snapshot.",
+            )
+            if row and row[0]
+            else tr("沿用本篇原文版本。", "Using this article's saved snapshot.")
+        )
     elif scope.get("topic"):
-        detail = "仅在这个专题的收藏中查找。"
+        detail = tr("仅在这个专题的收藏中查找。", "Searching within this topic only.")
     else:
-        detail = "在全部收藏中查找与本次问题相关的资料。"
+        detail = tr(
+            "在全部收藏中查找与本次问题相关的资料。",
+            "Searching across your entire library for relevant passages.",
+        )
     return {
         "id": session,
         "scope_detail": detail,
@@ -1734,7 +2090,7 @@ def usage(
     timezone: str | None = None,
 ) -> dict:
     tz = (timezone or "").strip() or default_timezone()
-    with workspace.service.catalog_connection() as db:
+    with _read_conn(workspace.service) as db:
         data = report(db, days=days, currency=currency, timezone=tz)
         prices: list[dict] = []
         if db.execute(
